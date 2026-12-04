@@ -35,13 +35,26 @@ check:
     @just check-adapters
     @python3 -B -m unittest discover -s scripts -p 'test_*.py'
     @cargo fmt --check
-    @cargo clippy --all-targets --all-features -- -D warnings
-    @cargo test
+    @cargo clippy --locked --all-targets --all-features -- -D warnings
+    @cargo test --locked
 
 # Release artifacts + SHA256SUMS in dist/. Pass targets to build a subset.
 [positional-arguments]
 build-release *TARGETS:
     @bash scripts/build-release.sh "$@"
+
+# Assemble dist/ from <binaries>/binary-<target>/hooklinesinker and check its version against Cargo.toml.
+check-dist binaries="binaries":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bash scripts/build-release.sh --binaries "{{binaries}}"
+    expected="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+    actual="$(./dist/hooklinesinker-macos-universal version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+    if [ "$actual" != "$expected" ]; then
+        echo "assembled binary version $actual does not match Cargo.toml version $expected" >&2
+        exit 1
+    fi
+    echo "dist verified at version $expected"
 
 [positional-arguments]
 release *args:

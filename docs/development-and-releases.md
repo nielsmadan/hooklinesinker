@@ -11,6 +11,7 @@ anything. This is distinct from `hooklinesinker doctor`, which diagnoses an inst
 | Command | Coverage |
 |---|---|
 | `just check` | Adapter checks, Python development/release-tool tests, Rust formatting, Clippy and Cargo tests. |
+| `just check-dist` | Assemble `dist/` from downloaded build artifacts and check the binary version. |
 | `just check-adapters` | TypeScript type checking and adapter lint. |
 | `just test` | Cargo unit, CLI, integration, example and adapter tests. |
 | `just lint` | Clippy for all targets/features with warnings denied, plus adapter lint. |
@@ -19,8 +20,9 @@ anything. This is distinct from `hooklinesinker doctor`, which diagnoses an inst
 The [Lefthook configuration](../lefthook.yml) checks formatting and Clippy for staged Rust changes;
 pre-push runs `just check` through `curtains run`, so pushing needs `curtains` on `PATH` and
 lets `just release` skip the check when the push already passed it. The
-[main/PR CI workflow](../.github/workflows/ci.yml) runs the same full checks and additionally
-builds the four release targets.
+[CI workflow](../.github/workflows/ci.yml) runs `just check` on pushes to `main` and pull
+requests and builds the four release targets; on pushes to `main` and manual dispatch it
+also uploads those binaries and runs `just check-dist`.
 
 [`Cargo.toml`](../Cargo.toml) enables Clippy's nursery and pedantic groups with lower
 priority than individual overrides. `missing_errors_doc` and `must_use_candidate` are
@@ -60,6 +62,9 @@ run hook installation separately when those change. See [installation](installat
 Install the requested Rust targets and appropriate cross linkers first; a complete local
 build also needs Apple's tooling. Pass targets to build only what the host supports, e.g.
 `just build-release x86_64-unknown-linux-gnu`. A macOS artifact requires both Apple targets.
+`just check-dist [binaries]` assembles the same files from downloaded
+`binaries/binary-<target>/hooklinesinker` build artifacts (`scripts/build-release.sh --binaries`)
+and checks that the universal binary's version equals `Cargo.toml`'s; CI and the publish job both use it.
 Verify a staged/downloaded artifact against its `SHA256SUMS` before executing or bundling it.
 
 ## Prepare and publish a release
@@ -102,7 +107,7 @@ It prints a tag-filtered Actions URL and returns after the push.
 The [tag workflow](../.github/workflows/release.yml) installs `curtains` with the
 `nielsmadan/curtaincall` action and runs `curtains ci validate-tag`, which requires an annotated
 tag whose commit is on `origin/main`. It then runs adapter, Python, formatting, Clippy, and Rust
-tests with locked dependencies, while a build matrix compiles all four targets in parallel. The
+tests with `just check`, while a build matrix compiles all four targets in parallel. The
 publish job waits for both, assembles the three artifacts and checksum manifest, verifies the
 macOS binary's compiled version matches the tag, revalidates the tag, takes the release notes
 from the version's `CHANGELOG.md` entry as tagged plus a compare link (`curtains ci notes`), and

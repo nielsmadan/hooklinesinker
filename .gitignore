@@ -1,6 +1,7 @@
 /target
 /.superpowers/
 /dist
+/binaries
 /node_modules
 /AGENTS.md
 /CLAUDE.md

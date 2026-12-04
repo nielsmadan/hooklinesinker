@@ -3,10 +3,13 @@
 # per Linux architecture, and the SHA-256 manifest everything downstream verifies against.
 #
 #   scripts/build-release.sh [target...]
+#   scripts/build-release.sh --binaries DIR
 #
 # With no arguments it builds all four supported targets, which needs both Apple targets
 # and both Linux targets installed (`rustup target add`) plus a cross linker for Linux.
-# Pass a subset to build only what this host can produce.
+# Pass a subset to build only what this host can produce. With --binaries DIR nothing is
+# built: all four targets are assembled from DIR/binary-<target>/hooklinesinker, the layout
+# the CI and release workflows download their build artifacts into.
 
 set -euo pipefail
 
@@ -29,7 +32,18 @@ ALL_TARGETS=(
 )
 
 targets=("${ALL_TARGETS[@]}")
-if [ "$#" -gt 0 ]; then
+binaries=""
+if [ "${1:-}" = "--binaries" ]; then
+    if [ "$#" -ne 2 ]; then
+        echo "usage: build-release.sh --binaries DIR" >&2
+        exit 1
+    fi
+    if [ ! -d "$2" ]; then
+        echo "binaries directory not found: $2" >&2
+        exit 1
+    fi
+    binaries="$(cd "$2" && pwd)"
+elif [ "$#" -gt 0 ]; then
     targets=("$@")
 fi
 
@@ -54,23 +68,31 @@ else
 fi
 
 built_path() {
-    echo "$repo_root/target/$1/release/hooklinesinker"
+    if [ -n "$binaries" ]; then
+        echo "$binaries/binary-$1/hooklinesinker"
+    else
+        echo "$repo_root/target/$1/release/hooklinesinker"
+    fi
 }
 
-installed="$(rustup target list --installed)"
-for target in "${targets[@]}"; do
-    if ! grep -qx "$target" <<<"$installed"; then
-        echo "target $target is not installed — run: rustup target add $target" >&2
-        exit 1
-    fi
-done
+if [ -z "$binaries" ]; then
+    installed="$(rustup target list --installed)"
+    for target in "${targets[@]}"; do
+        if ! grep -qx "$target" <<<"$installed"; then
+            echo "target $target is not installed — run: rustup target add $target" >&2
+            exit 1
+        fi
+    done
+fi
 
 stage="$(mktemp -d "$repo_root/.dist-stage.XXXXXX")"
 
-for target in "${targets[@]}"; do
-    echo "Building $target..."
-    cargo build --release --target "$target"
-done
+if [ -z "$binaries" ]; then
+    for target in "${targets[@]}"; do
+        echo "Building $target..."
+        cargo build --release --target "$target"
+    done
+fi
 
 has() {
     [[ " ${targets[*]} " == *" $1 "* ]]
