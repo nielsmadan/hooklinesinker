@@ -62,8 +62,8 @@ Verify a staged/downloaded artifact against its `SHA256SUMS` before executing or
 
 ## Prepare and publish a release
 
-Releases use [`curtains`](https://github.com/nielsmadan/curtaincall); install it first, as
-its README describes. Run from clean `main` with complete Git history, Git 2.45+, and Git
+Releases use [`curtains`](https://github.com/nielsmadan/curtaincall) 2.4 or later; install it
+first, as its README describes. Run from clean `main` with complete Git history, Git 2.45+, and Git
 credentials able to push. The fetched `origin/main` must be an ancestor of `HEAD`; local
 commits ahead of origin are allowed and included in the push, but curtains never fetches.
 Every `vMAJOR.MINOR.PATCH` tag must exist both locally and on origin and point to the same
@@ -90,16 +90,20 @@ to proceed, a version or `patch`/`minor`/`major` to revise it, or Enter to cance
 
 After confirmation, it rechecks the checkout and remote state. Then
 [`prepare_release.py`](../scripts/prepare_release.py) updates `Cargo.toml` and uses offline
-Cargo metadata to update `Cargo.lock` with the existing resolution. Curtains commits
-changed release files, creates an annotated tag and atomically pushes `main` and that tag.
+Cargo metadata to update `Cargo.lock` with the existing resolution, and curtains adds the
+release's entry to the top of `CHANGELOG.md`: the `feat`, `fix` and `perf` commits since the
+previous release, and breaking changes. `--dry-run` prints that entry; earlier entries are never
+rewritten. Curtains commits changed release files, creates an annotated tag and atomically pushes
+`main` and that tag.
 It prints a tag-filtered Actions URL and returns after the push.
 The [tag workflow](../.github/workflows/release.yml) installs `curtains` with the
 `nielsmadan/curtaincall` action and runs `curtains ci validate-tag`, which requires an annotated
 tag whose commit is on `origin/main`. It then runs adapter, Python, formatting, Clippy, and Rust
 tests with locked dependencies, while a build matrix compiles all four targets in parallel. The
 publish job waits for both, assembles the three artifacts and checksum manifest, verifies the
-macOS binary's compiled version matches the tag, revalidates the tag, writes release notes from
-the commit subjects since `curtains ci previous-tag`, and publishes with `curtains ci publish` using a job-scoped
+macOS binary's compiled version matches the tag, revalidates the tag, takes the release notes
+from the version's `CHANGELOG.md` entry as tagged plus a compare link (`curtains ci notes`), and
+publishes with `curtains ci publish` using a job-scoped
 contents-write token. Publication goes through a draft that becomes public only once every asset
 is uploaded. Local success confirms the push, not finished artifacts.
 
