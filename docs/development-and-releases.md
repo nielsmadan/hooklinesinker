@@ -17,8 +17,10 @@ anything. This is distinct from `hooklinesinker doctor`, which diagnoses an inst
 | `just format` | Rust formatting. |
 
 The [Lefthook configuration](../lefthook.yml) checks formatting and Clippy for staged Rust changes;
-pre-push runs `just check`. The [main/PR CI workflow](../.github/workflows/ci.yml) runs the
-same full checks and additionally builds the four release targets.
+pre-push runs `just check` through `curtains run`, so pushing needs `curtains` on `PATH` and
+lets `just release` skip the check when the push already passed it. The
+[main/PR CI workflow](../.github/workflows/ci.yml) runs the same full checks and additionally
+builds the four release targets.
 
 [`Cargo.toml`](../Cargo.toml) enables Clippy's nursery and pedantic groups with lower
 priority than individual overrides. `missing_errors_doc` and `must_use_candidate` are
@@ -84,7 +86,8 @@ Curtains derives its base from the latest numeric `vMAJOR.MINOR.PATCH` tag, not 
 major (minor during `0.x`); maintenance-only changes need an explicit bump. The initial
 proposal is `1.0.0`. Editing the Cargo version alone does not advance the release baseline.
 
-The normal command runs `just check`, then shows the proposal for confirmation. Enter `y`
+The normal command runs `just check` (skipped when the pre-push hook passed it on the same tree
+in the last four hours), then shows the proposal for confirmation. Enter `y`
 to proceed, a version or `patch`/`minor`/`major` to revise it, or Enter to cancel.
 `--dry-run` reads local/origin state, but skips the tool check, tests, edits and publication. `--yes` confirms unattended use; other nonterminal invocations fail.
 
