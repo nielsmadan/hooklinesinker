@@ -407,7 +407,7 @@ impl HookManager {
 
     fn toml_hooks(&self) -> TomlHooks<'_> {
         TomlHooks {
-            binary_path: &self.roots.binary_path,
+            binary: self.binary_location(),
         }
     }
 
@@ -584,7 +584,7 @@ impl JsonHooks<'_> {
 }
 
 struct TomlHooks<'a> {
-    binary_path: &'a Path,
+    binary: BinaryLocation<'a>,
 }
 
 impl TomlHooks<'_> {
@@ -633,8 +633,13 @@ impl TomlHooks<'_> {
                 .expect("non-array-of-tables shape rejected above");
             for table in array {
                 let command = table.get("command").and_then(Item::as_str);
-                let is_ours = events.iter().any(|spec| {
-                    Some(canonical_command(self.binary_path, agent, spec.name).as_str()) == command
+                let is_ours = command.is_some_and(|command| {
+                    events.iter().any(|spec| {
+                        matches!(
+                            classify_command(command, self.binary, agent, spec.name),
+                            GroupOwnership::Ours { .. }
+                        )
+                    })
                 });
                 if is_ours {
                     any_found = true;
@@ -657,7 +662,7 @@ impl TomlHooks<'_> {
             }
             ReconcileMode::Install => {
                 for spec in events {
-                    kept.push(kimi_hook_table(self.binary_path, agent, spec));
+                    kept.push(kimi_hook_table(self.binary.path, agent, spec));
                 }
                 doc["hooks"] = Item::ArrayOfTables(kept);
                 true
@@ -709,21 +714,26 @@ impl TomlHooks<'_> {
         let mut entries = Vec::new();
         let mut installed_events: HashSet<&str> = HashSet::new();
         for spec in events {
-            let canonical = canonical_command(self.binary_path, agent, spec.name);
+            let canonical = canonical_command(self.binary.path, agent, spec.name);
             let mut owned_count = 0;
             let mut exact_count = 0;
             for (index, table) in array.iter().enumerate() {
-                if table.get("command").and_then(Item::as_str) != Some(canonical.as_str()) {
+                let Some(command) = table.get("command").and_then(Item::as_str) else {
                     continue;
-                }
+                };
+                let GroupOwnership::Ours { exact } =
+                    classify_command(command, self.binary, agent, spec.name)
+                else {
+                    continue;
+                };
                 owned_count += 1;
-                if kimi_table_is_exact(table, spec, &canonical) {
+                if exact && kimi_table_is_exact(table, spec, &canonical) {
                     exact_count += 1;
                 }
                 entries.push(HookEntry {
                     event: spec.name.to_string(),
                     group_index: index,
-                    command: canonical.clone(),
+                    command: command.to_string(),
                 });
             }
             if owned_count == 1 && exact_count == 1 {

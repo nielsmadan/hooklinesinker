@@ -326,8 +326,9 @@ is dead. Consumer registrations, the health log, hooks and the installed binarie
 
 Reset announces dead sessions the way the ingest sweep would. After releasing the lock it sends
 a `swept` event with `running: false` for each removed record the sweep would have removed and
-announced, so no push consumer keeps a dead row that no later event would clear. A sink that
-fails is recorded in the health log, as during ingest, and does not fail the reset.
+announced, so no push consumer keeps a dead row that no later event would clear. These are
+attempted even while a sink backs off. A sink that fails is recorded in the health log, as
+during ingest, and does not fail the reset.
 
 Reset sends nothing for live sessions. A `running:false` carries the session's terminal, and a
 consumer keyed on terminal identity would delete a live row that the session's next hook
@@ -373,14 +374,26 @@ consumers with the `status` capability and a sink. Delivery is best effort and
 never retried. Registration accepts plain HTTP only for loopback hosts; remote
 sinks require HTTPS. Ureq configures separate 200 ms connection, response-receive, and
 body-receive timeouts, plus a request-wide limit of at most 600 ms, capped by the
-remaining delivery budget. A failed sink
-does not undo ledger updates or stop delivery attempts while budget remains.
+remaining delivery budget. A failed sink does not undo ledger updates.
+
+A failed delivery starts a backoff for that consumer's sink, kept per consumer in
+`sinks.json` with the sink URL, failure count and next attempt: 10 seconds, doubling to
+at most 60. While it lasts, live events are not sent to that sink, and within one ingest
+a sink that has failed is not tried again. `swept` events still get one attempt per
+ingest, because each is sent only once and a consumer that recovered inside the window
+would otherwise keep the dead row. When the window ends, the first ingest to read the
+state claims the retry by pushing it one window forward, so concurrent hooks do not all
+pay the timeout. The first success clears the backoff; a changed sink URL or a new
+`install` for the consumer starts it afresh. Events skipped by the backoff are not
+recorded; `doctor` reports each failing sink in `sink_state`. See
+[decision 0008](decisions/0008-sink-backoff.md).
 
 Live and swept events share a one-second fan-out budget, with the live event attempted
 first. Ingest also has a 1.5-second cooperative deadline from dispatch: storage lock
 waits, consumer lookup, delivery, convergence and health recording all use its remaining
-time. Error reporting cannot restart a wait after the budget expires. Skipped deliveries
-are reported as health problems when the remaining time permits persistence.
+time, and delivery stops 100 ms before it so the sink state and health writes still fit.
+Error reporting cannot restart a wait after the budget expires. Deliveries skipped for
+lack of budget are reported as health problems when the remaining time permits persistence.
 Stalled stdin or filesystem operations still rely on
 the host's outer timeout. The OpenCode and Pi adapters retain at most 32 pending ingest calls.
 
@@ -411,8 +424,8 @@ consumer name, `ingest`, `sweep`, or `other` — which is what `doctor` classifi
 last-sink-error check on; records written before the field read back as `other`.
 `observedAt` is parsed once, at deserialization, so an unparseable timestamp fails the
 health read and is reported rather than replaying forever as a current fault.
-`sessions --json` includes problems from the last ten minutes; `doctor` can still report an
-older last sink failure.
+`sessions --json` includes problems from the last ten minutes except sink failures, which
+`doctor` reports as each sink's state alongside the last sink failure.
 Ledger writes use a lock and atomic replacement, with private state permissions.
 Session envelopes retain valid records and report unreadable or malformed records in
 `problems`; malformed health JSON is also reported, rather than treated as an empty log.

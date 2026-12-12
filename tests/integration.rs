@@ -3,7 +3,7 @@ use hooklinesinker::consumers::ConsumerStore;
 use hooklinesinker::environment::{self, EnvSource};
 use hooklinesinker::hooks::{HookManager, HookRoots, HookState};
 use hooklinesinker::ingest;
-use hooklinesinker::install::{Candidate, Installer, SemVer};
+use hooklinesinker::install::{Candidate, InstallRoots, Installer, SemVer};
 use hooklinesinker::normalize::{HookEnvironment, Normalized, normalize};
 use hooklinesinker::processes::{ProcessLiveness, ProcessLookup};
 use hooklinesinker::protocol::{
@@ -111,6 +111,42 @@ struct FailingHttpClient;
 impl HttpClient for FailingHttpClient {
     fn post_json(&self, _url: &str, _body: &[u8], _: std::time::Duration) -> Result<u16, String> {
         Err("connection refused".to_string())
+    }
+}
+
+struct SweptFailingHttpClient;
+
+impl HttpClient for SweptFailingHttpClient {
+    fn post_json(&self, _url: &str, body: &[u8], _: std::time::Duration) -> Result<u16, String> {
+        let event: serde_json::Value = serde_json::from_slice(body).unwrap();
+        if event["event"] == "swept" {
+            Err("connection refused".to_string())
+        } else {
+            Ok(200)
+        }
+    }
+}
+
+#[derive(Default)]
+struct CountingHttpClient {
+    calls: std::sync::atomic::AtomicUsize,
+    fail: std::sync::atomic::AtomicBool,
+    events: Mutex<Vec<String>>,
+}
+
+impl HttpClient for CountingHttpClient {
+    fn post_json(&self, _url: &str, body: &[u8], _: std::time::Duration) -> Result<u16, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let event: serde_json::Value = serde_json::from_slice(body).unwrap();
+        self.events
+            .lock()
+            .unwrap()
+            .push(event["event"].as_str().unwrap().to_string());
+        if self.fail.load(Ordering::Relaxed) {
+            Err("timeout: receive response".to_string())
+        } else {
+            Ok(200)
+        }
     }
 }
 
@@ -382,6 +418,7 @@ fn codex_interrupt_keeps_the_session_live_and_pushes_idle_to_consumers() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     let input = include_str!("fixtures/codex-interrupt.json");
 
@@ -646,6 +683,7 @@ fn background_task_descriptions_never_reach_sinks_or_the_ledger() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     let input = r#"{
         "session_id": "claude-bg-session",
@@ -1151,6 +1189,7 @@ fn unrelated_ingest_sweeps_a_dead_binding() {
             liveness: &dying_liveness,
             consumers: None,
             http_client: &RecordingHttpClient::default(),
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "SessionStart",
@@ -1175,6 +1214,7 @@ fn unrelated_ingest_sweeps_a_dead_binding() {
             liveness: &other_liveness,
             consumers: None,
             http_client: &RecordingHttpClient::default(),
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Codex,
         "SessionStart",
@@ -1198,6 +1238,7 @@ fn ingest_records_a_health_problem_on_malformed_input_and_still_succeeds() {
             liveness: &liveness,
             consumers: None,
             http_client: &RecordingHttpClient::default(),
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "PreToolUse",
@@ -1233,6 +1274,7 @@ fn a_type_mismatched_scalar_in_native_json_never_reaches_the_health_record() {
             liveness: &liveness,
             consumers: None,
             http_client: &RecordingHttpClient::default(),
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "PreToolUse",
@@ -1806,6 +1848,7 @@ fn ingest_fans_out_the_recorded_event_to_registered_status_sinks() {
             liveness: &liveness,
             consumers: Some(&consumers),
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "SessionStart",
@@ -1863,6 +1906,7 @@ fn claude_replacement_uses_tmux_pane_identity_when_session_names_change() {
             liveness: &liveness,
             consumers: Some(&consumers),
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         };
         for (event, input, env) in [
             (
@@ -1934,6 +1978,7 @@ fn claude_replacement_retires_across_tmux_attachment_changes() {
             liveness: &liveness,
             consumers: Some(&consumers),
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         };
         for (event, input, report) in [
             ("PermissionRequest", r#"{"session_id":"a"}"#, old_report),
@@ -1991,6 +2036,7 @@ fn claude_session_start_immediately_replaces_every_foreground_phase() {
             liveness: &liveness,
             consumers: Some(&consumers),
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         };
         for (event, input) in [
             (previous_event, r#"{"session_id":"a"}"#),
@@ -2036,6 +2082,7 @@ fn claude_activity_retires_an_abandoned_startup_in_the_same_process() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
 
     // Seed a pre-upgrade record, which has no private lifecycle metadata.
@@ -2107,6 +2154,7 @@ fn claude_parallel_conversations_preserve_foreground_startups() {
             liveness: &liveness,
             consumers: None,
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         };
         for input in [
             r#"{"session_id":"foreground","source":"startup"}"#,
@@ -2162,6 +2210,7 @@ fn claude_foreground_activity_preserves_fork_startups() {
         liveness: &liveness,
         consumers: None,
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     for (event, input) in [
         ("SessionStart", r#"{"session_id":"fork","source":"fork"}"#),
@@ -2254,6 +2303,7 @@ fn claude_replacement_preserves_other_bindings() {
             liveness: &liveness,
             consumers: None,
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "PermissionRequest",
@@ -2321,6 +2371,7 @@ impl RenameFixture {
                 liveness: &liveness,
                 consumers: Some(&self.consumers),
                 http_client: &self.client,
+                now: crate::processes::Timestamp::now(),
             },
             agent,
             event,
@@ -2560,6 +2611,7 @@ fn claude_replacement_requires_identified_foreground_activity() {
                 liveness: &liveness,
                 consumers: None,
                 http_client: &client,
+                now: crate::processes::Timestamp::now(),
             },
             agent,
             event,
@@ -2602,6 +2654,7 @@ fn retired_claude_hooks_neither_resurrect_the_session_nor_reach_sinks() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     for (event, input) in [
         ("PreToolUse", r#"{"session_id":"a"}"#),
@@ -2659,6 +2712,7 @@ fn claude_can_explicitly_resume_a_retired_or_forked_conversation() {
             liveness: &liveness,
             consumers: None,
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         };
         let initial = serde_json::json!({"session_id": "a", "source": source}).to_string();
         for (event, input) in [
@@ -2702,6 +2756,7 @@ fn claude_end_retains_a_guard_until_process_exit_without_duplicate_removals() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     for event in ["SessionStart", "SessionEnd"] {
         assert!(
@@ -2764,6 +2819,7 @@ fn claude_subagent_hooks_do_not_change_the_parent_binding_to_parallel() {
         liveness: &liveness,
         consumers: None,
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     for (event, input) in [
         ("SessionStart", r#"{"session_id":"a","source":"startup"}"#),
@@ -2807,6 +2863,7 @@ fn failed_claude_status_write_preserves_the_startup() {
             liveness: &liveness,
             consumers: None,
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "PermissionRequest",
@@ -2846,6 +2903,7 @@ fn a_dead_binding_swept_during_an_unrelated_ingest_produces_a_running_false_post
             liveness: &dying_liveness,
             consumers: Some(&consumers),
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "SessionStart",
@@ -2869,6 +2927,7 @@ fn a_dead_binding_swept_during_an_unrelated_ingest_produces_a_running_false_post
             liveness: &other_liveness,
             consumers: Some(&consumers),
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Codex,
         "SessionStart",
@@ -2913,6 +2972,7 @@ fn a_read_between_the_kill_and_the_next_ingest_still_lets_the_sweep_fan_out() {
             liveness: &dying_liveness,
             consumers: Some(&consumers),
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "SessionStart",
@@ -2939,6 +2999,7 @@ fn a_read_between_the_kill_and_the_next_ingest_still_lets_the_sweep_fan_out() {
             liveness: &other_liveness,
             consumers: Some(&consumers),
             http_client: &client,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Codex,
         "SessionStart",
@@ -2978,6 +3039,7 @@ fn an_event_without_a_session_id_reaches_sinks_but_never_the_ledger() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
 
     let outcome = ingest(&ctx, Agent::Opencode, "session.created", "{}", 740);
@@ -3034,6 +3096,7 @@ fn every_agent_drops_an_empty_session_id_from_the_ledger() {
                 liveness: &liveness,
                 consumers: None,
                 http_client: &RecordingHttpClient::default(),
+                now: crate::processes::Timestamp::now(),
             },
             agent,
             event,
@@ -3069,7 +3132,8 @@ fn a_sink_failure_during_sweep_fan_out_is_reported_without_disturbing_the_ledger
             store: &store,
             liveness: &dying_liveness,
             consumers: Some(&consumers),
-            http_client: &FailingHttpClient,
+            http_client: &SweptFailingHttpClient,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Claude,
         "SessionStart",
@@ -3090,7 +3154,8 @@ fn a_sink_failure_during_sweep_fan_out_is_reported_without_disturbing_the_ledger
             store: &store,
             liveness: &other_liveness,
             consumers: Some(&consumers),
-            http_client: &FailingHttpClient,
+            http_client: &SweptFailingHttpClient,
+            now: crate::processes::Timestamp::now(),
         },
         Agent::Codex,
         "SessionStart",
@@ -3117,6 +3182,214 @@ fn a_sink_failure_during_sweep_fan_out_is_reported_without_disturbing_the_ledger
         problems
             .iter()
             .any(|p| p.message.starts_with("sink juggler failed"))
+    );
+}
+
+fn at(seconds: u64) -> crate::processes::Timestamp {
+    crate::processes::Timestamp::parse("2026-12-11T00:00:00Z")
+        .unwrap()
+        .after_seconds(seconds)
+}
+
+fn ingest_with_sink(
+    store: &StatusStore,
+    consumers: &ConsumerStore,
+    client: &CountingHttpClient,
+    pid: u32,
+    now: crate::processes::Timestamp,
+) -> ingest::IngestOutcome {
+    let process = ProcessIdentity {
+        pid,
+        started_at: "75".into(),
+        host: "host-a".into(),
+    };
+    let liveness = FakeProcessLookup::with_owner(process);
+    liveness.set_alive(pid, "75");
+    ingest(
+        &ingest::IngestContext {
+            store,
+            liveness: &liveness,
+            consumers: Some(consumers),
+            http_client: client,
+            now,
+        },
+        Agent::Claude,
+        "SessionStart",
+        &format!(r#"{{"session_id":"sink-session-{pid}"}}"#),
+        pid,
+    )
+}
+
+fn juggler_with_sink() -> ConsumerStore {
+    let consumers = consumer_store();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:7483/hook"),
+        ))
+        .unwrap();
+    consumers
+}
+
+fn failing_client() -> CountingHttpClient {
+    let client = CountingHttpClient::default();
+    client.fail.store(true, Ordering::Relaxed);
+    client
+}
+
+fn sent_events(client: &CountingHttpClient) -> Vec<String> {
+    client.events.lock().unwrap().clone()
+}
+
+#[test]
+fn an_unreachable_sink_is_skipped_until_its_backoff_expires() {
+    let store = store();
+    let consumers = juggler_with_sink();
+    let client = failing_client();
+
+    let first = ingest_with_sink(&store, &consumers, &client, 730, at(0));
+    let skipped = ingest_with_sink(&store, &consumers, &client, 730, at(5));
+
+    assert_eq!(client.calls.load(Ordering::Relaxed), 1);
+    assert!(
+        first
+            .problem
+            .is_some_and(|p| p.contains("sink juggler failed"))
+    );
+    assert_eq!(skipped.problem, None);
+    let state = store.sink_states().unwrap()["juggler"].clone();
+    assert_eq!(
+        (state.failures, state.retry_after, state.last_error.as_str()),
+        (1, Some(at(10)), "timeout: receive response")
+    );
+
+    client.fail.store(false, Ordering::Relaxed);
+    ingest_with_sink(&store, &consumers, &client, 730, at(11));
+
+    assert_eq!(client.calls.load(Ordering::Relaxed), 2);
+    let recovered = &store.sink_states().unwrap()["juggler"];
+    assert!(!recovered.is_failing());
+    assert_eq!(recovered.last_error, "timeout: receive response");
+}
+
+#[test]
+fn a_failed_forward_skips_the_swept_events_of_the_same_hook() {
+    let store = store();
+    let consumers = juggler_with_sink();
+    ingest_with_sink(
+        &store,
+        &consumers,
+        &CountingHttpClient::default(),
+        740,
+        at(0),
+    );
+    let client = failing_client();
+
+    ingest_with_sink(&store, &consumers, &client, 741, at(1));
+
+    assert_eq!(sent_events(&client), ["SessionStart"]);
+    assert_eq!(store.sink_states().unwrap()["juggler"].failures, 1);
+}
+
+#[test]
+fn a_swept_event_is_still_attempted_while_its_sink_backs_off() {
+    let store = store();
+    let consumers = juggler_with_sink();
+    ingest_with_sink(&store, &consumers, &failing_client(), 750, at(0));
+    let client = CountingHttpClient::default();
+
+    ingest_with_sink(&store, &consumers, &client, 751, at(2));
+
+    assert_eq!(sent_events(&client), ["swept"]);
+    assert!(!store.sink_states().unwrap()["juggler"].is_failing());
+}
+
+#[test]
+fn only_one_hook_claims_a_due_retry() {
+    let store = store();
+    let consumers = juggler_with_sink();
+    ingest_with_sink(&store, &consumers, &failing_client(), 760, at(0));
+    let registered = consumers.list().unwrap();
+    let sink = "http://127.0.0.1:7483/hook";
+
+    let claimant = store.claim_sink_retries(&registered, at(10)).unwrap();
+    let concurrent = store.claim_sink_retries(&registered, at(10)).unwrap();
+
+    assert_eq!(
+        [
+            hooklinesinker::sinks::sink_backing_off(claimant.get("juggler"), sink, at(10)),
+            hooklinesinker::sinks::sink_backing_off(concurrent.get("juggler"), sink, at(10)),
+        ],
+        [false, true]
+    );
+}
+
+#[test]
+fn a_sink_state_update_keeps_the_states_it_did_not_touch() {
+    let store = store();
+    let consumers = juggler_with_sink();
+    ingest_with_sink(&store, &consumers, &failing_client(), 770, at(0));
+    let juggler = store.sink_states().unwrap()["juggler"].clone();
+    let other = hooklinesinker::sinks::SinkState {
+        sink: "http://127.0.0.1:9000/hook".into(),
+        ..juggler
+    };
+    store
+        .update_sink_states(&std::collections::BTreeMap::from([(
+            "other".to_string(),
+            Some(other.clone()),
+        )]))
+        .unwrap();
+
+    store.forget_sink_state("juggler").unwrap();
+
+    assert_eq!(
+        store.sink_states().unwrap(),
+        hooklinesinker::sinks::SinkStates::from([("other".to_string(), other)])
+    );
+}
+
+#[test]
+fn a_corrupt_sink_state_file_still_delivers_and_is_reported() {
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    std::fs::write(root.join("sinks.json"), "{").unwrap();
+    let consumers = juggler_with_sink();
+    let client = CountingHttpClient::default();
+
+    let outcome = ingest_with_sink(&store, &consumers, &client, 780, at(0));
+
+    assert_eq!(sent_events(&client), ["SessionStart"]);
+    assert!(
+        outcome
+            .problem
+            .is_some_and(|p| p.contains("failed to read sink states")),
+    );
+}
+
+#[test]
+fn sessions_report_no_sink_failures_while_the_health_log_keeps_them() {
+    let store = store();
+    let consumers = juggler_with_sink();
+    ingest_with_sink(&store, &consumers, &failing_client(), 790, at(0));
+
+    let envelope = store.sessions_envelope(&FakeProcessLookup::new());
+
+    assert!(
+        store
+            .health_problems()
+            .unwrap()
+            .iter()
+            .any(HealthProblem::is_sink_failure)
+    );
+    assert_eq!(
+        envelope
+            .problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect::<Vec<_>>(),
+        Vec::<&str>::new()
     );
 }
 
@@ -3197,7 +3470,11 @@ fn hook_manager_at(base: &std::path::Path, binary_path: PathBuf) -> HookManager 
 #[test]
 fn two_consumers_share_one_activation_and_both_still_receive_sink_fanout() {
     let base = temp_home();
-    let install = Installer::open(base.join("data")).unwrap();
+    let install = Installer::open(InstallRoots {
+        data: base.join("data"),
+        state: base.join("state"),
+    })
+    .unwrap();
     let consumers = consumer_store();
 
     let installed = install
@@ -3246,9 +3523,13 @@ fn two_consumers_share_one_activation_and_both_still_receive_sink_fanout() {
 #[test]
 fn last_consumer_uninstall_removes_installed_claude_hooks_and_the_active_symlink() {
     let base = temp_home();
-    let install = Installer::open(base.join("data")).unwrap();
+    let install = Installer::open(InstallRoots {
+        data: base.join("data"),
+        state: base.join("state"),
+    })
+    .unwrap();
     let consumers = consumer_store();
-    let hooks = hook_manager_at(&base, install.binary_path());
+    let hooks = hook_manager_at(&base, install.active_executable().unwrap().path);
 
     install
         .install_candidate(&Candidate {
@@ -3271,7 +3552,7 @@ fn last_consumer_uninstall_removes_installed_claude_hooks_and_the_active_symlink
         hooks.status(Agent::Claude).unwrap().state,
         HookState::Missing
     );
-    assert!(!install.binary_path().exists());
+    assert!(!install.private_binary_path().exists());
     assert!(
         base.join("data/versions/0.1.0/hooklinesinker").exists(),
         "version directories must survive last-consumer cleanup"
@@ -3363,6 +3644,7 @@ fn partial_sweep_failure_still_delivers_successful_removals() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     let outcome = ingest(&ctx, Agent::Claude, "ignored", "{}", 999);
     assert!(
@@ -3417,6 +3699,7 @@ fn damaged_consumer_record_reports_health_while_valid_sink_receives_event() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     ingest(
         &ctx,
@@ -3575,6 +3858,7 @@ fn a_slow_sink_cannot_stretch_a_sweep_backlog_past_the_fanout_budget() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
 
     let started = std::time::Instant::now();
@@ -3691,6 +3975,7 @@ fn reset_announces_dead_sessions_and_sends_nothing_for_live_ones() {
         liveness: &liveness,
         consumers: Some(&fixture.consumers),
         http_client: &fixture.client,
+        now: crate::processes::Timestamp::now(),
     })
     .unwrap();
 
@@ -3716,6 +4001,7 @@ fn reset_records_an_unreachable_sink_in_the_health_log_and_still_succeeds() {
         liveness: &FakeProcessLookup::new(),
         consumers: Some(&fixture.consumers),
         http_client: &FailingHttpClient,
+        now: crate::processes::Timestamp::now(),
     })
     .unwrap();
 
@@ -3781,6 +4067,7 @@ fn forwarded_bodies(agent: Agent, steps: &[(&str, String)]) -> Vec<serde_json::V
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     for (event, input) in steps {
         ingest(&ctx, agent, event, input, 1);
@@ -3971,6 +4258,7 @@ fn codex_index_names_reach_snapshots_and_sinks_and_refresh_after_rename() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     let env = HookEnvironment {
         codex_home: Some(home.clone()),
@@ -4259,6 +4547,7 @@ fn goose_native_lifecycle_preserves_privacy_and_sweeps_dead_owner() {
         liveness: &liveness,
         consumers: Some(&consumers),
         http_client: &client,
+        now: crate::processes::Timestamp::now(),
     };
     let input = include_str!("fixtures/goose-tool.json");
     for event in [
@@ -4324,6 +4613,7 @@ fn goose_foreign_host_is_ignored_but_manual_fixture_is_retained() {
             liveness: &lookup,
             consumers: None,
             http_client: &FailingHttpClient,
+            now: crate::processes::Timestamp::now(),
         };
         assert!(
             ingest(

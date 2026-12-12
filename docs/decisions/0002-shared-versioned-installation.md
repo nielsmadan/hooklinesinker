@@ -1,6 +1,7 @@
 # 0002 — Share one active binary across consumers
 
-**Status:** accepted
+**Status:** accepted; amended by [0007](0007-declared-active-executable.md), which lets a deployed
+binary be declared the active executable in place of the private copy.
 **Recorded:** 2026-09-11, extracted from the implemented consumer installation flow.
 
 ## Context

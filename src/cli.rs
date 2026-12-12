@@ -55,6 +55,18 @@ pub(super) enum Command {
         sink: Option<String>,
         #[arg(long, help = "Clear the registered event sink")]
         no_sink: bool,
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "no_executable",
+            help = "Use this deployed binary as the active executable instead of a private copy; omit to keep the declared one"
+        )]
+        executable: Option<std::path::PathBuf>,
+        #[arg(
+            long,
+            help = "Drop the declared executable and activate this binary as a private copy"
+        )]
+        no_executable: bool,
     },
     #[command(about = "Remove a registered consumer")]
     Uninstall {

@@ -1,8 +1,127 @@
+use crate::processes::Timestamp;
 use crate::protocol::{Capability, Consumer, StatusEvent};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 // Phase timeouts leave DNS resolution unbounded, which no fan-out deadline can contain.
 const SINK_REQUEST_BUDGET: Duration = Duration::from_millis(600);
+// A dead SSH forward accepts connections but never answers; backoff caps it at one timeout per window.
+const BACKOFF_INITIAL_SECS: u64 = 10;
+const BACKOFF_MAX_SECS: u64 = 60;
+
+pub(crate) type SinkStates = BTreeMap<String, SinkState>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SinkState {
+    pub sink: String,
+    pub failures: u32,
+    pub failing_since: Option<Timestamp>,
+    pub retry_after: Option<Timestamp>,
+    pub last_error: String,
+    pub last_failure_at: Timestamp,
+}
+
+impl SinkState {
+    pub(crate) const fn is_failing(&self) -> bool {
+        self.failures > 0
+    }
+
+    pub(crate) fn describe(&self, consumer: &str) -> String {
+        let since = self
+            .failing_since
+            .map_or_default(|since| format!(" since {since}"));
+        let retry = self
+            .retry_after
+            .map_or_default(|retry| format!(", next attempt after {retry}"));
+        let attempts = if self.failures == 1 {
+            "attempt"
+        } else {
+            "attempts"
+        };
+        format!(
+            "{consumer} unreachable{since} ({} failed {attempts}{retry}): {}",
+            self.failures, self.last_error
+        )
+    }
+}
+
+pub(crate) fn sink_backing_off(state: Option<&SinkState>, sink: &str, now: Timestamp) -> bool {
+    state.is_some_and(|state| {
+        state.is_failing()
+            && state.sink == sink
+            && state
+                .retry_after
+                .is_some_and(|retry_after| now < retry_after)
+    })
+}
+
+pub(crate) fn next_sink_state(
+    previous: Option<&SinkState>,
+    sink: &str,
+    result: Result<(), &str>,
+    now: Timestamp,
+) -> Option<SinkState> {
+    let previous = previous.filter(|state| state.sink == sink);
+    match result {
+        Ok(()) => previous.map(|state| SinkState {
+            failures: 0,
+            failing_since: None,
+            retry_after: None,
+            ..state.clone()
+        }),
+        Err(error) => {
+            let continuing = previous.filter(|state| state.is_failing());
+            let failures = continuing.map_or(1, |state| state.failures.saturating_add(1));
+            Some(SinkState {
+                sink: sink.to_string(),
+                failures,
+                failing_since: Some(
+                    continuing
+                        .and_then(|state| state.failing_since)
+                        .unwrap_or(now),
+                ),
+                retry_after: Some(now.after_seconds(backoff_seconds(failures))),
+                last_error: error.to_string(),
+                last_failure_at: now,
+            })
+        }
+    }
+}
+
+// Pushing a due retry forward before trying it leaves concurrent hooks backing off, so only the
+// hook that claimed it pays the timeout.
+pub(crate) fn claim_due_retries(
+    states: &SinkStates,
+    consumers: &[Consumer],
+    now: Timestamp,
+) -> SinkStates {
+    states
+        .iter()
+        .map(|(name, state)| {
+            let due = state.is_failing()
+                && !sink_backing_off(Some(state), &state.sink, now)
+                && consumers
+                    .iter()
+                    .any(|c| &c.name == name && c.sink.as_deref() == Some(state.sink.as_str()));
+            let state = if due {
+                SinkState {
+                    retry_after: Some(now.after_seconds(backoff_seconds(state.failures))),
+                    ..state.clone()
+                }
+            } else {
+                state.clone()
+            };
+            (name.clone(), state)
+        })
+        .collect()
+}
+
+fn backoff_seconds(failures: u32) -> u64 {
+    let doublings = failures.saturating_sub(1).min(16);
+    (BACKOFF_INITIAL_SECS << doublings).min(BACKOFF_MAX_SECS)
+}
 
 pub(crate) trait HttpClient {
     fn post_json(&self, url: &str, body: &[u8], timeout: Duration) -> Result<u16, String>;
@@ -22,6 +141,7 @@ pub(crate) struct SinkProblem {
 
 pub(crate) struct FanoutOutcome {
     pub problems: Vec<SinkProblem>,
+    pub delivered: Vec<String>,
     pub undelivered: usize,
 }
 
@@ -47,6 +167,7 @@ impl<C: HttpClient> SinkFanout<C> {
     ) -> FanoutOutcome {
         let mut outcome = FanoutOutcome {
             problems: Vec::new(),
+            delivered: Vec::new(),
             undelivered: 0,
         };
         let body = match serde_json::to_vec(event) {
@@ -73,7 +194,9 @@ impl<C: HttpClient> SinkFanout<C> {
                 break;
             }
             match self.client.post_json(sink, &body, timeout) {
-                Ok(status) if (200..300).contains(&status) => {}
+                Ok(status) if (200..300).contains(&status) => {
+                    outcome.delivered.push(consumer.name.clone());
+                }
                 Ok(status) => outcome.problems.push(SinkProblem {
                     consumer: consumer.name.clone(),
                     message: format!("sink responded with status {status}"),
@@ -229,6 +352,136 @@ mod tests {
             self.calls.borrow_mut().push(url.to_string());
             self.response.clone()
         }
+    }
+
+    fn at(seconds: u64) -> Timestamp {
+        Timestamp::parse("2026-12-11T00:00:00Z")
+            .unwrap()
+            .after_seconds(seconds)
+    }
+
+    fn failed_times(count: u32) -> SinkState {
+        (0..count)
+            .fold(None, |state: Option<SinkState>, attempt| {
+                next_sink_state(
+                    state.as_ref(),
+                    "http://sink",
+                    Err("timeout: receive response"),
+                    at(u64::from(attempt) * 100),
+                )
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn repeated_failures_double_the_backoff_up_to_a_minute() {
+        let waits: Vec<u64> = (1..=5)
+            .map(|count| {
+                let state = failed_times(count);
+                state
+                    .retry_after
+                    .unwrap()
+                    .seconds_since(state.last_failure_at)
+            })
+            .collect();
+        assert_eq!(waits, [10, 20, 40, 60, 60]);
+        let state = failed_times(3);
+        assert_eq!(state.failing_since, Some(at(0)));
+        assert_eq!(state.failures, 3);
+    }
+
+    #[test]
+    fn a_success_marks_a_failing_sink_reachable_and_keeps_its_last_error() {
+        let failing = failed_times(2);
+        let recovered = next_sink_state(Some(&failing), "http://sink", Ok(()), at(500)).unwrap();
+        assert_eq!(
+            recovered,
+            SinkState {
+                failures: 0,
+                failing_since: None,
+                retry_after: None,
+                ..failing
+            }
+        );
+        assert_eq!(
+            next_sink_state(None, "http://sink", Ok(()), at(500)),
+            None,
+            "a sink that never failed needs no state"
+        );
+    }
+
+    #[test]
+    fn a_reregistered_sink_starts_with_a_fresh_backoff() {
+        let failing = failed_times(4);
+        let state =
+            next_sink_state(Some(&failing), "http://other", Err("refused"), at(900)).unwrap();
+        assert_eq!(state.failures, 1);
+        assert_eq!(state.failing_since, Some(at(900)));
+        assert_eq!(
+            next_sink_state(Some(&failing), "http://other", Ok(()), at(900)),
+            None
+        );
+    }
+
+    #[test]
+    fn a_sink_backs_off_only_until_retry_after_and_only_while_failing() {
+        let state = failed_times(1);
+        let recovered = SinkState {
+            failures: 0,
+            ..state.clone()
+        };
+        assert_eq!(
+            [
+                sink_backing_off(Some(&state), "http://sink", at(9)),
+                sink_backing_off(Some(&state), "http://sink", at(10)),
+                sink_backing_off(Some(&state), "http://other", at(9)),
+                sink_backing_off(Some(&recovered), "http://sink", at(9)),
+            ],
+            [true, false, false, false]
+        );
+    }
+
+    #[test]
+    fn only_a_due_retry_of_a_registered_sink_is_claimed() {
+        let failing = failed_times(2);
+        let now = failing.retry_after.unwrap();
+        let waiting = SinkState {
+            retry_after: Some(now.after_seconds(5)),
+            ..failing.clone()
+        };
+        let states = SinkStates::from([
+            ("due".to_string(), failing.clone()),
+            ("moved".to_string(), failing),
+            ("waiting".to_string(), waiting),
+        ]);
+        let consumers = [
+            consumer("due", &["status"], Some("http://sink")),
+            consumer("moved", &["status"], Some("http://other")),
+            consumer("waiting", &["status"], Some("http://sink")),
+        ];
+
+        let claimed = claim_due_retries(&states, &consumers, now);
+
+        assert_eq!(
+            claimed["due"].retry_after,
+            Some(now.after_seconds(20)),
+            "the claim holds the retry for one backoff window"
+        );
+        assert_eq!(claimed["moved"], states["moved"]);
+        assert_eq!(claimed["waiting"], states["waiting"]);
+    }
+
+    #[test]
+    fn a_failing_sink_describes_its_outage() {
+        assert_eq!(
+            failed_times(1).describe("juggler"),
+            "juggler unreachable since 2026-12-11T00:00:00Z (1 failed attempt, next attempt after 2026-12-11T00:00:10Z): timeout: receive response"
+        );
+        assert!(
+            failed_times(3)
+                .describe("juggler")
+                .contains("(3 failed attempts,")
+        );
     }
 
     #[test]

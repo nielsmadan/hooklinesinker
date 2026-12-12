@@ -1,14 +1,14 @@
 use crate::normalize::HookEnvironment;
-use crate::processes::local_hostname;
+use crate::processes::{local_hostname, wait_with_deadline};
 use crate::protocol::{GitIdentity, StatusEvent, TerminalIdentity, TmuxIdentity};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::thread;
 use std::time::{Duration, Instant};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(250);
+const COMMAND_OUTPUT_CAP: u64 = 1024 * 1024;
 
 // Apps launched from Finder get launchd's PATH, which leaves out Homebrew.
 const FALLBACK_BIN_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"];
@@ -50,28 +50,15 @@ impl EnvSource for SystemEnv {
     }
 
     fn command_output(&self, program: &str, args: &[&str]) -> Option<String> {
-        let mut child = spawn_with_fallback(program, args).ok()?;
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Ok(None) | Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        };
-        if !status.success() {
-            return None;
-        }
-        child
-            .wait_with_output()
-            .ok()
-            .and_then(|output| String::from_utf8(output.stdout).ok())
+        let child = spawn_with_fallback(program, args).ok()?;
+        let output =
+            wait_with_deadline(child, Instant::now() + COMMAND_TIMEOUT, COMMAND_OUTPUT_CAP)
+                .ok()??;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8(output.stdout).ok())
+            .flatten()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     }

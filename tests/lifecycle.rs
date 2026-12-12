@@ -250,11 +250,13 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    for (lock, after_delivery, expected_deliveries, expected_records) in [
-        ("status.lock", false, 0, 0),
-        ("consumers.lock", false, 0, 1),
-        ("status.lock", true, 1, 1),
-        ("consumers.lock", true, 1, 1),
+    // Delivery stops short of the store deadline, so health is still recorded unless the status
+    // lock itself is held.
+    for (lock, after_delivery, expected_deliveries, expected_records, health_recorded) in [
+        ("status.lock", false, 0, 0, false),
+        ("consumers.lock", false, 0, 1, true),
+        ("status.lock", true, 1, 1, false),
+        ("consumers.lock", true, 1, 1, true),
     ] {
         let mut f = Fixture::new();
         f.owner.nearest = Some(Agent::Cursor);
@@ -290,6 +292,7 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
                 consumers: Some(&f.consumers),
                 liveness: &f.owner,
                 http_client: &f.sink,
+                now: crate::processes::Timestamp::now(),
             },
             Agent::Cursor,
             "beforeSubmitPrompt",
@@ -301,10 +304,21 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
         held.lock().unwrap().take();
         let problem = outcome.problem.unwrap();
         assert!(problem.contains(lock), "{problem}");
-        assert!(
-            problem.contains("failed to record health problems"),
-            "{problem}"
-        );
+        if health_recorded {
+            assert!(
+                store
+                    .health_problems()
+                    .unwrap()
+                    .iter()
+                    .any(|recorded| recorded.message.contains(lock)),
+                "{lock} after_delivery={after_delivery}: {problem}"
+            );
+        } else {
+            assert!(
+                problem.contains("failed to record health problems"),
+                "{problem}"
+            );
+        }
         assert!(
             elapsed < Duration::from_secs(1),
             "{lock} after_delivery={after_delivery}: {elapsed:?}"
@@ -416,6 +430,7 @@ impl Fixture {
                 consumers: Some(&self.consumers),
                 liveness: &self.owner,
                 http_client: &self.sink,
+                now: crate::processes::Timestamp::now(),
             },
             agent,
             event,
@@ -471,6 +486,7 @@ impl Fixture {
                 consumers: Some(&self.consumers),
                 liveness: &self.owner,
                 http_client: &self.sink,
+                now: crate::processes::Timestamp::now(),
             },
             agent,
             event,
@@ -968,6 +984,7 @@ fn a_wrongly_typed_lifecycle_hint_still_records_the_session() {
                 consumers: Some(&fixture.consumers),
                 liveness: &fixture.owner,
                 http_client: &fixture.sink,
+                now: crate::processes::Timestamp::now(),
             },
             agent,
             events(agent).0,
@@ -2746,6 +2763,7 @@ fn invalid_devin_session_records_health_and_preserves_state() {
                 consumers: Some(&f.consumers),
                 liveness: &f.owner,
                 http_client: &f.sink,
+                now: crate::processes::Timestamp::now(),
             },
             Agent::Devin,
             "Stop",
@@ -2988,6 +3006,7 @@ fn antigravity_invalid_stop_keeps_state_and_records_health() {
                 consumers: Some(&f.consumers),
                 liveness: &f.owner,
                 http_client: &f.sink,
+                now: crate::processes::Timestamp::now(),
             },
             Agent::Antigravity,
             "Stop",

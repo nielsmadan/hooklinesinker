@@ -1,12 +1,19 @@
 use crate::consumers::{ConsumerStore, RemoveOutcome};
 use crate::hooks::HookManager;
-use crate::persistence::{LockGuard, write_private_atomic};
+use crate::persistence::{LockGuard, read_json_file, write_json_private, write_private_atomic};
+use crate::processes::wait_with_deadline;
 #[cfg(test)]
 use crate::protocol::Capability;
-use crate::protocol::{Agent, Consumer};
+use crate::protocol::{Agent, Consumer, VersionResponse};
+use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_OUTPUT_CAP: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SemVer {
@@ -64,6 +71,31 @@ impl Candidate {
 pub(crate) struct InstalledVersion {
     pub active_version: String,
     pub protocol_major: u16,
+    pub executable: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutableSource {
+    Declared,
+    Private,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveExecutable {
+    pub path: PathBuf,
+    pub source: ExecutableSource,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExecutableChoice {
+    Keep,
+    Declare(PathBuf),
+    Private,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Declaration {
+    executable: PathBuf,
 }
 
 struct ActiveVersion {
@@ -75,18 +107,27 @@ struct ActiveVersion {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct UninstallOutcome {
     pub was_last_consumer: bool,
-    pub active_version: Option<String>,
     pub leftover_hooks: Vec<String>,
+}
+
+pub(crate) struct InstallRoots {
+    pub data: PathBuf,
+    pub state: PathBuf,
 }
 
 pub(crate) struct Installer {
     data_root: PathBuf,
+    // In the state root, so deleting the private copy under the data root cannot revert to it.
+    declaration_path: PathBuf,
 }
 
 impl Installer {
-    pub(crate) fn open(data_root: PathBuf) -> io::Result<Self> {
-        crate::paths::ensure_private_dir(&data_root)?;
-        Ok(Self { data_root })
+    pub(crate) fn open(roots: InstallRoots) -> io::Result<Self> {
+        crate::paths::ensure_private_dir(&roots.data)?;
+        Ok(Self {
+            data_root: roots.data,
+            declaration_path: roots.state.join("executable.json"),
+        })
     }
 
     fn versions_dir(&self) -> PathBuf {
@@ -97,12 +138,12 @@ impl Installer {
         self.data_root.join("bin")
     }
 
-    pub(crate) fn binary_path(&self) -> PathBuf {
+    pub(crate) fn private_binary_path(&self) -> PathBuf {
         self.bin_dir().join("hooklinesinker")
     }
 
     fn active_version(&self) -> io::Result<Option<ActiveVersion>> {
-        let target = match fs::read_link(self.binary_path()) {
+        let target = match fs::read_link(self.private_binary_path()) {
             Ok(target) => target,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -133,24 +174,87 @@ impl Installer {
     }
 
     fn active_binary_is_usable(&self, active: &ActiveVersion) -> bool {
-        let binary = self
-            .versions_dir()
-            .join(&active.version_str)
-            .join("hooklinesinker");
-        let Ok(metadata) = fs::metadata(binary) else {
-            return false;
+        is_executable_file(
+            &self
+                .versions_dir()
+                .join(&active.version_str)
+                .join("hooklinesinker"),
+        )
+    }
+
+    pub(crate) fn active_executable(&self) -> io::Result<ActiveExecutable> {
+        Ok(self.declared_executable()?.map_or_else(
+            || ActiveExecutable {
+                path: self.private_binary_path(),
+                source: ExecutableSource::Private,
+            },
+            |path| ActiveExecutable {
+                path,
+                source: ExecutableSource::Declared,
+            },
+        ))
+    }
+
+    fn declared_executable(&self) -> io::Result<Option<PathBuf>> {
+        let Some(declaration) = read_json_file::<Declaration>(&self.declaration_path)? else {
+            return Ok(None);
         };
-        if !metadata.is_file() {
-            return false;
+        if let Some(writable) = writable_by_others(&self.declaration_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing the declaration in {}: {} is writable by other users",
+                    self.declaration_path.display(),
+                    writable.display()
+                ),
+            ));
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
-                return false;
-            }
+        if !declaration.executable.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} declares a relative executable {}",
+                    self.declaration_path.display(),
+                    declaration.executable.display()
+                ),
+            ));
         }
-        true
+        Ok(Some(declaration.executable))
+    }
+
+    fn write_declaration(&self, executable: &Path) -> io::Result<()> {
+        if let Some(parent) = self.declaration_path.parent() {
+            crate::paths::ensure_private_dir(parent)?;
+        }
+        write_json_private(
+            &self.declaration_path,
+            &Declaration {
+                executable: executable.to_path_buf(),
+            },
+        )
+    }
+
+    fn remove_declaration(&self) -> io::Result<()> {
+        match fs::remove_file(&self.declaration_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn declare_locked(&self, path: &Path, protocol_major: u16) -> io::Result<InstalledVersion> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "a declared executable must be an absolute path, got {}",
+                    path.display()
+                ),
+            ));
+        }
+        let installed = compatible_declared(path, protocol_major)?;
+        self.write_declaration(path)?;
+        Ok(installed)
     }
 
     fn read_protocol(&self, version_str: &str) -> io::Result<u16> {
@@ -165,7 +269,11 @@ impl Installer {
     }
 
     pub(crate) fn active_version_summary(&self) -> io::Result<Option<InstalledVersion>> {
-        let _guard = self.lock()?;
+        let guard = self.lock()?;
+        if let Some(path) = self.declared_executable()? {
+            drop(guard);
+            return probe_declared(&path).map(Some);
+        }
         let Some(active) = self.active_version()? else {
             return Ok(None);
         };
@@ -178,10 +286,18 @@ impl Installer {
                 ),
             ));
         }
-        Ok(Some(InstalledVersion {
-            active_version: active.version_str,
-            protocol_major: active.protocol_major,
-        }))
+        Ok(Some(self.private_installed(
+            active.version_str,
+            active.protocol_major,
+        )))
+    }
+
+    fn private_installed(&self, active_version: String, protocol_major: u16) -> InstalledVersion {
+        InstalledVersion {
+            active_version,
+            protocol_major,
+            executable: self.private_binary_path(),
+        }
     }
 
     fn lock(&self) -> io::Result<LockGuard> {
@@ -213,10 +329,7 @@ impl Installer {
                 if candidate.version > active.version {
                     self.activate(candidate)
                 } else {
-                    Ok(InstalledVersion {
-                        active_version: active.version_str,
-                        protocol_major: active.protocol_major,
-                    })
+                    Ok(self.private_installed(active.version_str, active.protocol_major))
                 }
             }
         }
@@ -239,10 +352,7 @@ impl Installer {
 
         self.switch_symlink(&version_str)?;
 
-        Ok(InstalledVersion {
-            active_version: version_str,
-            protocol_major: candidate.protocol_major,
-        })
+        Ok(self.private_installed(version_str, candidate.protocol_major))
     }
 
     fn switch_symlink(&self, version_str: &str) -> io::Result<()> {
@@ -255,7 +365,7 @@ impl Installer {
         let tmp_link = bin_dir.join(format!(".hooklinesinker.tmp-{}", std::process::id()));
         let _ = fs::remove_file(&tmp_link);
         symlink(&target, &tmp_link)?;
-        fs::rename(&tmp_link, self.binary_path())?;
+        fs::rename(&tmp_link, self.private_binary_path())?;
         Ok(())
     }
 
@@ -263,14 +373,34 @@ impl Installer {
         &self,
         consumers: &ConsumerStore,
         consumer: &Consumer,
+        executable: &ExecutableChoice,
     ) -> io::Result<InstalledVersion> {
         consumer.validate()?;
         let current_exe = std::env::current_exe()?;
         let candidate = Candidate::current(current_exe)?;
         let _guard = self.lock()?;
-        let installed = self.install_candidate_locked(&candidate)?;
+        let installed = self.select_executable_locked(&candidate, executable)?;
         consumers.register(consumer)?;
         Ok(installed)
+    }
+
+    fn select_executable_locked(
+        &self,
+        candidate: &Candidate,
+        executable: &ExecutableChoice,
+    ) -> io::Result<InstalledVersion> {
+        match executable {
+            ExecutableChoice::Declare(path) => self.declare_locked(path, candidate.protocol_major),
+            ExecutableChoice::Private => {
+                let installed = self.install_candidate_locked(candidate)?;
+                self.remove_declaration()?;
+                Ok(installed)
+            }
+            ExecutableChoice::Keep => self.declared_executable()?.map_or_else(
+                || self.install_candidate_locked(candidate),
+                |path| compatible_declared(&path, candidate.protocol_major),
+            ),
+        }
     }
 
     pub(crate) fn uninstall_consumer(
@@ -290,10 +420,8 @@ impl Installer {
         if registered.len() > 1 {
             let removed = consumers.remove(name)?;
             debug_assert_eq!(removed, RemoveOutcome::Removed);
-            let active_version = self.active_version()?.map(|a| a.version_str);
             return Ok(UninstallOutcome {
                 was_last_consumer: false,
-                active_version,
                 leftover_hooks: Vec::new(),
             });
         }
@@ -319,17 +447,17 @@ impl Installer {
             }
         }
 
-        match fs::remove_file(self.binary_path()) {
+        match fs::remove_file(self.private_binary_path()) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        self.remove_declaration()?;
         let removed = consumers.remove(name)?;
         debug_assert_eq!(removed, RemoveOutcome::Removed);
 
         Ok(UninstallOutcome {
             was_last_consumer: true,
-            active_version: None,
             leftover_hooks,
         })
     }
@@ -346,6 +474,121 @@ fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "hooklinesinker self-install requires a unix symlink-capable filesystem",
     ))
+}
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn compatible_declared(path: &Path, protocol_major: u16) -> io::Result<InstalledVersion> {
+    let installed = probe_declared(path)?;
+    if installed.protocol_major != protocol_major {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "declared executable {} speaks protocol {}, incompatible with protocol {protocol_major}",
+                path.display(),
+                installed.protocol_major
+            ),
+        ));
+    }
+    Ok(installed)
+}
+
+// Hooks run the declared path on every agent event, so anyone who can replace it must already be
+// trusted; a sticky directory such as /tmp only lets its owners replace entries.
+fn writable_by_others(path: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(path).ok();
+    path.ancestors()
+        .chain(canonical.iter().flat_map(|path| path.ancestors()))
+        .find(|candidate| fs::metadata(candidate).is_ok_and(|meta| others_can_replace(&meta)))
+        .map(Path::to_path_buf)
+}
+
+#[cfg(unix)]
+fn others_can_replace(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = metadata.permissions().mode();
+    mode & 0o022 != 0 && !(metadata.is_dir() && mode & 0o1000 != 0)
+}
+
+#[cfg(not(unix))]
+fn others_can_replace(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+fn probe_declared(path: &Path) -> io::Result<InstalledVersion> {
+    probe_declared_within(path, PROBE_TIMEOUT)
+}
+
+fn probe_declared_within(path: &Path, timeout: Duration) -> io::Result<InstalledVersion> {
+    let response = probe_executable(path, timeout).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("declared executable {} is not usable: {e}", path.display()),
+        )
+    })?;
+    Ok(InstalledVersion {
+        active_version: response.version,
+        protocol_major: response.protocol,
+        executable: path.to_path_buf(),
+    })
+}
+
+fn probe_executable(path: &Path, timeout: Duration) -> io::Result<VersionResponse> {
+    if !is_executable_file(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "it is missing or not an executable file",
+        ));
+    }
+    if let Some(writable) = writable_by_others(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is writable by other users", writable.display()),
+        ));
+    }
+    let child = Command::new(path)
+        .args(["version", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let output = wait_with_deadline(child, Instant::now() + timeout, PROBE_OUTPUT_CAP)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "version --json did not finish within {}ms",
+                    timeout.as_millis()
+                ),
+            )
+        })?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "version --json exited with {}",
+            output.status
+        )));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("version --json printed no version envelope: {e}"),
+        )
+    })
 }
 
 fn copy_executable_and_fsync(src: &Path, dst: &Path) -> io::Result<()> {
@@ -395,7 +638,23 @@ mod tests {
     }
 
     fn installation() -> Installer {
-        Installer::open(temp_root("installer")).unwrap()
+        Installer::open(InstallRoots {
+            data: temp_root("installer"),
+            state: temp_root("installer-state"),
+        })
+        .unwrap()
+    }
+
+    fn reopen(install: &Installer) -> impl Fn() -> Installer + Send + 'static {
+        let data = install.data_root.clone();
+        let state = install.declaration_path.parent().unwrap().to_path_buf();
+        move || {
+            Installer::open(InstallRoots {
+                data: data.clone(),
+                state: state.clone(),
+            })
+            .unwrap()
+        }
     }
 
     fn installation_with_active(version: &str, protocol_major: u16) -> Installer {
@@ -407,7 +666,10 @@ mod tests {
     }
 
     fn hook_manager_for(install: &Installer) -> HookManager {
-        let base = temp_root("hooks-for-uninstall");
+        hook_manager_in(&temp_root("hooks-for-uninstall"), install)
+    }
+
+    fn hook_manager_in(base: &Path, install: &Installer) -> HookManager {
         HookManager::new(HookRoots {
             claude_dir: base.join("claude"),
             codex_dir: base.join("codex"),
@@ -419,9 +681,326 @@ mod tests {
             kimi_code_dir: base.join("kimi-code"),
             goose_root: base.join("goose"),
             copilot_home: base.join("copilot"),
-            binary_path: install.binary_path(),
+            binary_path: install.active_executable().unwrap().path,
             home: base.join("home"),
         })
+    }
+
+    fn deployed_binary(version: &str, protocol: u16) -> PathBuf {
+        deployed_script(&format!(
+            "echo '{{\"protocol\":{protocol},\"version\":\"{version}\"}}'"
+        ))
+    }
+
+    fn deployed_script(body: &str) -> PathBuf {
+        let path = temp_root("deployed").join("opt/bin/hooklinesinker");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        set_mode(&path, 0o755);
+        path
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+    }
+
+    fn declare(install: &Installer, path: &Path) -> io::Result<InstalledVersion> {
+        install.select_executable_locked(
+            &candidate("0.1.0", 1),
+            &ExecutableChoice::Declare(path.to_path_buf()),
+        )
+    }
+
+    #[test]
+    fn without_a_declaration_the_private_copy_is_active() {
+        let install = installation_with_active("0.2.0", 1);
+        assert_eq!(
+            install.active_executable().unwrap(),
+            ActiveExecutable {
+                path: install.private_binary_path(),
+                source: ExecutableSource::Private,
+            }
+        );
+    }
+
+    #[test]
+    fn a_declared_executable_becomes_active_without_a_private_copy() {
+        let install = installation();
+        let deployed = deployed_binary("1.6.0", 1);
+
+        let installed = declare(&install, &deployed).unwrap();
+
+        assert_eq!(installed.executable, deployed);
+        assert_eq!(installed.active_version, "1.6.0");
+        assert_eq!(
+            install.active_executable().unwrap(),
+            ActiveExecutable {
+                path: deployed.clone(),
+                source: ExecutableSource::Declared,
+            }
+        );
+        assert_eq!(
+            install.active_version_summary().unwrap(),
+            Some(InstalledVersion {
+                active_version: "1.6.0".into(),
+                protocol_major: 1,
+                executable: deployed,
+            })
+        );
+        assert!(fs::symlink_metadata(install.private_binary_path()).is_err());
+    }
+
+    #[test]
+    fn a_later_install_keeps_the_declared_executable() {
+        let install = installation();
+        let deployed = deployed_binary("1.6.0", 1);
+        declare(&install, &deployed).unwrap();
+
+        let installed = install
+            .select_executable_locked(&candidate("9.0.0", 1), &ExecutableChoice::Keep)
+            .unwrap();
+
+        assert_eq!(installed.executable, deployed);
+        assert_eq!(install.active_executable().unwrap().path, deployed);
+        assert!(fs::symlink_metadata(install.private_binary_path()).is_err());
+    }
+
+    #[test]
+    fn choosing_the_private_copy_drops_the_declaration() {
+        let install = installation();
+        declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
+
+        let installed = install
+            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private)
+            .unwrap();
+
+        assert_eq!(installed.active_version, "0.3.0");
+        assert_eq!(
+            install.active_executable().unwrap(),
+            ActiveExecutable {
+                path: install.private_binary_path(),
+                source: ExecutableSource::Private,
+            }
+        );
+    }
+
+    #[test]
+    fn an_incompatible_or_unusable_executable_is_not_declared() {
+        let install = installation();
+        let incompatible = deployed_binary("2.0.0", 2);
+        let missing = temp_root("missing").join("hooklinesinker");
+
+        let refused = [
+            declare(&install, &incompatible).unwrap_err(),
+            declare(&install, &missing).unwrap_err(),
+            declare(&install, Path::new("relative/hooklinesinker")).unwrap_err(),
+        ];
+
+        assert!(refused[0].to_string().contains("speaks protocol 2"));
+        assert!(refused[1].to_string().contains("not usable"));
+        assert!(refused[2].to_string().contains("absolute"));
+        assert_eq!(
+            install.active_executable().unwrap().source,
+            ExecutableSource::Private
+        );
+    }
+
+    #[test]
+    fn a_declared_executable_that_disappears_fails_the_active_version() {
+        let install = installation();
+        let deployed = deployed_binary("1.6.0", 1);
+        declare(&install, &deployed).unwrap();
+        fs::remove_file(&deployed).unwrap();
+
+        let error = install.active_version_summary().unwrap_err();
+
+        assert!(error.to_string().contains("not usable"), "{error}");
+        let refused = install
+            .select_executable_locked(&candidate("9.0.0", 1), &ExecutableChoice::Keep)
+            .unwrap_err();
+        assert!(refused.to_string().contains("not usable"), "{refused}");
+    }
+
+    #[test]
+    fn hooks_pointing_at_the_declared_executable_are_installed() {
+        for agent in [Agent::Claude, Agent::Kimi] {
+            let install = installation();
+            let deployed = deployed_binary("1.6.0", 1);
+            let base = temp_root("hooks-declared");
+            hook_manager_in(&base, &install).install(agent).unwrap();
+            declare(&install, &deployed).unwrap();
+            let hooks = hook_manager_in(&base, &install);
+
+            let before = hooks.status(agent).unwrap();
+            hooks.install(agent).unwrap();
+            let after = hooks.status(agent).unwrap();
+
+            assert_eq!(
+                (before.state, after.state),
+                (HookState::Drifted, HookState::Installed),
+                "{agent:?}"
+            );
+            assert!(
+                after
+                    .entries
+                    .iter()
+                    .all(|entry| entry.command.starts_with(&deployed.display().to_string())),
+                "{agent:?} kept hooks for the private copy: {:?}",
+                after.entries
+            );
+        }
+    }
+
+    #[test]
+    fn switching_back_to_the_private_copy_leaves_one_kimi_hook_per_event() {
+        let install = installation_with_active("0.2.0", 1);
+        let base = temp_root("hooks-kimi-switch");
+        declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
+        hook_manager_in(&base, &install)
+            .install(Agent::Kimi)
+            .unwrap();
+        install
+            .select_executable_locked(&candidate("0.2.0", 1), &ExecutableChoice::Private)
+            .unwrap();
+        let hooks = hook_manager_in(&base, &install);
+
+        hooks.install(Agent::Kimi).unwrap();
+        let uninstalled = hooks.uninstall(Agent::Kimi).unwrap();
+
+        assert_eq!(uninstalled.state, HookState::Missing);
+        assert!(
+            !fs::read_to_string(base.join("kimi-code/config.toml"))
+                .unwrap_or_default()
+                .contains("hooklinesinker"),
+        );
+    }
+
+    #[test]
+    fn a_broken_declared_binary_names_why_it_is_unusable() {
+        let not_executable = deployed_binary("1.6.0", 1);
+        set_mode(&not_executable, 0o644);
+        let cases = [
+            (not_executable, "missing or not an executable file"),
+            (deployed_script("exit 3"), "exited with"),
+            (deployed_script("echo nope"), "printed no version envelope"),
+        ];
+        for (path, cause) in cases {
+            let error = declare(&installation(), &path).unwrap_err();
+            assert!(error.to_string().contains("not usable"), "{error}");
+            assert!(error.to_string().contains(cause), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_probe_gives_up_at_its_deadline_even_when_a_child_keeps_stdout_open() {
+        let hung = deployed_script("sleep 5");
+        let lingering =
+            deployed_script("(sleep 5) &\necho '{\"protocol\":1,\"version\":\"1.6.0\"}'");
+        for path in [hung, lingering] {
+            let started = Instant::now();
+            let error = probe_declared_within(&path, Duration::from_millis(300)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_declared_binary_others_can_replace_is_refused() {
+        let deployed = deployed_binary("1.6.0", 1);
+        let bin_dir = deployed.parent().unwrap().to_path_buf();
+        set_mode(&bin_dir, 0o775);
+        let install = installation();
+
+        let error = declare(&install, &deployed).unwrap_err();
+
+        assert!(
+            error.to_string().contains("writable by other users"),
+            "{error}"
+        );
+        assert!(error.to_string().contains(&bin_dir.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_declaration_others_can_write_is_not_followed() {
+        let install = installation();
+        declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
+        set_mode(&install.declaration_path, 0o622);
+
+        let error = install.active_executable().unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_refused_declaration_keeps_the_earlier_one() {
+        let install = installation();
+        let first = deployed_binary("1.6.0", 1);
+        declare(&install, &first).unwrap();
+
+        declare(&install, &deployed_binary("2.0.0", 2)).unwrap_err();
+
+        assert_eq!(install.active_executable().unwrap().path, first);
+    }
+
+    #[test]
+    fn removing_one_of_two_consumers_keeps_the_declaration() {
+        let install = installation();
+        let deployed = deployed_binary("1.6.0", 1);
+        declare(&install, &deployed).unwrap();
+        let consumers = ConsumerStore::open(temp_root("consumers-declared-two")).unwrap();
+        for name in ["rollout", "ringleader"] {
+            consumers
+                .register(&Consumer {
+                    name: name.into(),
+                    protocol: 1,
+                    capabilities: vec![Capability::Status],
+                    sink: None,
+                })
+                .unwrap();
+        }
+
+        install
+            .uninstall_consumer(&consumers, &hook_manager_for(&install), "rollout")
+            .unwrap();
+
+        assert_eq!(
+            install.active_executable().unwrap(),
+            ActiveExecutable {
+                path: deployed,
+                source: ExecutableSource::Declared,
+            }
+        );
+    }
+
+    #[test]
+    fn last_consumer_uninstall_drops_the_declaration() {
+        let install = installation();
+        declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
+        let consumers = ConsumerStore::open(temp_root("consumers-declared")).unwrap();
+        consumers
+            .register(&Consumer {
+                name: "rollout".into(),
+                protocol: 1,
+                capabilities: vec![Capability::Status],
+                sink: None,
+            })
+            .unwrap();
+        let hooks = hook_manager_for(&install);
+
+        install
+            .uninstall_consumer(&consumers, &hooks, "rollout")
+            .unwrap();
+
+        assert_eq!(
+            install.active_executable().unwrap().source,
+            ExecutableSource::Private
+        );
     }
 
     #[test]
@@ -430,7 +1009,7 @@ mod tests {
         let result = install.install_candidate(&candidate("0.1.0", 1)).unwrap();
         assert_eq!(result.active_version, "0.1.0");
         assert_eq!(result.protocol_major, 1);
-        assert!(install.binary_path().exists());
+        assert!(install.private_binary_path().exists());
     }
 
     #[test]
@@ -457,7 +1036,7 @@ mod tests {
         let result = install.install_candidate(&candidate).unwrap();
         assert_eq!(result.active_version, "0.1.0");
         assert_eq!(
-            fs::read(install.binary_path()).unwrap(),
+            fs::read(install.private_binary_path()).unwrap(),
             fs::read(candidate.binary_path).unwrap()
         );
     }
@@ -481,9 +1060,9 @@ mod tests {
     #[test]
     fn activation_switches_a_relative_symlink_atomically() {
         let install = installation_with_active("0.4.0", 1);
-        let link_meta = fs::symlink_metadata(install.binary_path()).unwrap();
+        let link_meta = fs::symlink_metadata(install.private_binary_path()).unwrap();
         assert!(link_meta.file_type().is_symlink());
-        let target = fs::read_link(install.binary_path()).unwrap();
+        let target = fs::read_link(install.private_binary_path()).unwrap();
         assert!(!target.is_absolute());
         assert_eq!(
             target,
@@ -494,7 +1073,7 @@ mod tests {
         );
 
         install.install_candidate(&candidate("0.5.0", 1)).unwrap();
-        let target = fs::read_link(install.binary_path()).unwrap();
+        let target = fs::read_link(install.private_binary_path()).unwrap();
         assert_eq!(
             target,
             PathBuf::from("..")
@@ -522,8 +1101,10 @@ mod tests {
             capabilities: vec![Capability::Status],
             sink: None,
         };
-        install.install_current(&consumers, &consumer).unwrap();
-        assert!(install.binary_path().exists());
+        install
+            .install_current(&consumers, &consumer, &ExecutableChoice::Keep)
+            .unwrap();
+        assert!(install.private_binary_path().exists());
         assert_eq!(consumers.list().unwrap().len(), 1);
     }
 
@@ -537,8 +1118,12 @@ mod tests {
             capabilities: vec![Capability::Status],
             sink: None,
         };
-        assert!(install.install_current(&consumers, &consumer).is_err());
-        assert!(!install.binary_path().exists());
+        assert!(
+            install
+                .install_current(&consumers, &consumer, &ExecutableChoice::Keep)
+                .is_err()
+        );
+        assert!(!install.private_binary_path().exists());
     }
 
     #[test]
@@ -554,6 +1139,7 @@ mod tests {
                     capabilities: vec![Capability::Status],
                     sink: None,
                 },
+                &ExecutableChoice::Keep,
             )
             .unwrap();
         install
@@ -565,6 +1151,7 @@ mod tests {
                     capabilities: vec![Capability::Status],
                     sink: None,
                 },
+                &ExecutableChoice::Keep,
             )
             .unwrap();
         assert_eq!(consumers.list().unwrap().len(), 2);
@@ -596,7 +1183,7 @@ mod tests {
             .uninstall_consumer(&consumers, &hooks, "juggler")
             .unwrap();
         assert!(!outcome.was_last_consumer);
-        assert!(install.binary_path().exists());
+        assert!(install.private_binary_path().exists());
     }
 
     #[test]
@@ -618,7 +1205,7 @@ mod tests {
             .uninstall_consumer(&consumers, &hooks, "juggler")
             .unwrap();
         assert!(outcome.was_last_consumer);
-        assert!(!install.binary_path().exists());
+        assert!(!install.private_binary_path().exists());
         assert!(
             install
                 .versions_dir()
@@ -664,7 +1251,7 @@ mod tests {
         for agent in agents {
             assert_eq!(hooks.status(agent).unwrap().state, HookState::Missing);
         }
-        assert!(!install.binary_path().exists());
+        assert!(!install.private_binary_path().exists());
     }
 
     #[test]
@@ -717,11 +1304,11 @@ mod tests {
         let older = candidate("1.0.3", 1);
         let newer = candidate("1.0.4", 1);
         let guard = install.lock().unwrap();
-        let root = install.data_root.clone();
+        let open = reopen(&install);
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let installer = Installer::open(root).unwrap();
+            let installer = open();
             started_tx.send(()).unwrap();
             let result = installer.install_candidate(&older);
             done_tx.send(result).unwrap();
@@ -734,7 +1321,7 @@ mod tests {
         assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
         assert_eq!(done_rx.recv().unwrap().unwrap().active_version, "1.0.4");
         assert_eq!(
-            fs::read(install.binary_path()).unwrap(),
+            fs::read(install.private_binary_path()).unwrap(),
             fs::read(&newer.binary_path).unwrap()
         );
     }
@@ -747,11 +1334,11 @@ mod tests {
         let install = installation_with_active("1.0.2", 1);
         let newer = candidate("1.0.3", 1);
         let guard = install.lock().unwrap();
-        let root = install.data_root.clone();
+        let open = reopen(&install);
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let reader = std::thread::spawn(move || {
-            let installer = Installer::open(root).unwrap();
+            let installer = open();
             started_tx.send(()).unwrap();
             done_tx.send(installer.active_version_summary()).unwrap();
         });
@@ -766,6 +1353,7 @@ mod tests {
             Some(InstalledVersion {
                 active_version: "1.0.3".into(),
                 protocol_major: 1,
+                executable: install.private_binary_path(),
             })
         );
     }
@@ -795,17 +1383,15 @@ mod tests {
         let current_binary_len = fs::metadata(std::env::current_exe().unwrap())
             .unwrap()
             .len();
-        let root = install.data_root.clone();
+        let open = reopen(&install);
         let registering_store = ConsumerStore::open(&state_root).unwrap();
         let installer = std::thread::spawn(move || {
-            Installer::open(root)
-                .unwrap()
-                .install_current(&registering_store, &registering)
+            open().install_current(&registering_store, &registering, &ExecutableChoice::Keep)
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match fs::metadata(install.binary_path()) {
+            match fs::metadata(install.private_binary_path()) {
                 Ok(metadata) if metadata.len() == current_binary_len => break,
                 Ok(_) => {}
                 Err(e)
@@ -832,14 +1418,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        let root = install.data_root.clone();
+        let open = reopen(&install);
         let removing_store = ConsumerStore::open(&state_root).unwrap();
         let uninstaller = std::thread::spawn(move || {
-            let outcome = Installer::open(root).unwrap().uninstall_consumer(
-                &removing_store,
-                &hooks,
-                "existing",
-            );
+            let outcome = open().uninstall_consumer(&removing_store, &hooks, "existing");
             (outcome, hooks)
         });
         drop(registration_guard);
@@ -849,7 +1431,7 @@ mod tests {
         );
         let (outcome, hooks) = uninstaller.join().unwrap();
         assert!(!outcome.unwrap().was_last_consumer);
-        assert!(install.binary_path().exists());
+        assert!(install.private_binary_path().exists());
         assert_eq!(consumers.list().unwrap()[0].name, "registering");
         assert_eq!(
             hooks.status(Agent::Claude).unwrap().state,
@@ -875,11 +1457,11 @@ mod tests {
         let hooks = hook_manager_for(&install);
         hooks.install(Agent::Claude).unwrap();
         let guard = install.lock().unwrap();
-        let root = install.data_root.clone();
+        let open = reopen(&install);
         let (started_tx, started_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let installer = Installer::open(root).unwrap();
+            let installer = open();
             let store = ConsumerStore::open(state_root).unwrap();
             started_tx.send(()).unwrap();
             let result = installer.uninstall_consumer(&store, &hooks, "one");
@@ -900,7 +1482,7 @@ mod tests {
         assert!(matches!(premature, Err(mpsc::RecvTimeoutError::Timeout)));
         let (result, hooks) = done_rx.recv().unwrap();
         assert!(!result.unwrap().was_last_consumer);
-        assert!(install.binary_path().exists());
+        assert!(install.private_binary_path().exists());
         assert_eq!(
             hooks.status(Agent::Claude).unwrap().state,
             crate::hooks::HookState::Installed

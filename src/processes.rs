@@ -1,7 +1,12 @@
 use crate::agents::profile;
 use crate::protocol::{Agent, ProcessIdentity};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::io::{self, Read};
 use std::path::Path;
+use std::process::{Child, ExitStatus};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub(crate) trait ProcessLiveness {
@@ -39,6 +44,10 @@ impl Timestamp {
     pub(crate) const fn seconds_since(self, earlier: Self) -> u64 {
         self.0.saturating_sub(earlier.0)
     }
+
+    pub(crate) const fn after_seconds(self, seconds: u64) -> Self {
+        Self(self.0.saturating_add(seconds))
+    }
 }
 
 impl std::fmt::Display for Timestamp {
@@ -59,6 +68,47 @@ impl<'de> Deserialize<'de> for Timestamp {
         Self::parse(&text).ok_or_else(|| {
             serde::de::Error::custom("expected an RFC 3339 timestamp in UTC seconds")
         })
+    }
+}
+
+pub(crate) struct CommandOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+}
+
+// Stdout is drained on its own thread so a full pipe, or a descendant holding it open after the
+// child exits, still returns at the deadline. `Ok(None)` means the deadline passed.
+pub(crate) fn wait_with_deadline(
+    mut child: Child,
+    deadline: Instant,
+    stdout_cap: u64,
+) -> io::Result<Option<CommandOutput>> {
+    let (tx, rx) = mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(stdout_cap).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return other.map(|_| None);
+            }
+        }
+    };
+    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(stdout) => Ok(Some(CommandOutput { status, stdout })),
+        Err(RecvTimeoutError::Disconnected) => Ok(Some(CommandOutput {
+            status,
+            stdout: Vec::new(),
+        })),
+        Err(RecvTimeoutError::Timeout) => Ok(None),
     }
 }
 

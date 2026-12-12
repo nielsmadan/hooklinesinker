@@ -8,9 +8,13 @@ use crate::details::{
     merged_session, running_children, subagent_count,
 };
 use crate::lifecycle::{ChildClaim, SessionContext};
-use crate::persistence::{LockGuard, json_record_paths, read_json_records, write_private_atomic};
+use crate::persistence::{
+    LockGuard, json_record_paths, read_json_file, read_json_records, write_json_private,
+    write_private_atomic,
+};
 use crate::processes::{ProcessLiveness, Timestamp};
-use crate::protocol::{Activity, Phase, ProcessIdentity, SessionIdentity, StatusEvent};
+use crate::protocol::{Activity, Consumer, Phase, ProcessIdentity, SessionIdentity, StatusEvent};
+use crate::sinks::{SinkState, SinkStates, claim_due_retries};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -207,6 +211,7 @@ pub(crate) struct StatusStore {
     bindings_dir: PathBuf,
     lock_path: PathBuf,
     health_path: PathBuf,
+    sinks_path: PathBuf,
     deadline: Option<Instant>,
 }
 
@@ -219,6 +224,7 @@ impl StatusStore {
         Ok(Self {
             lock_path: root.join("status.lock"),
             health_path: root.join("health.json"),
+            sinks_path: root.join("sinks.json"),
             bindings_dir,
             deadline: None,
         })
@@ -769,9 +775,7 @@ impl StatusStore {
             let excess = problems.len() - MAX_HEALTH_PROBLEMS;
             problems.drain(0..excess);
         }
-        let bytes = serde_json::to_vec_pretty(&problems)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_private_atomic(&self.health_path, &bytes)
+        write_json_private(&self.health_path, &problems)
     }
 
     pub(crate) fn health_problems(&self) -> io::Result<Vec<HealthProblem>> {
@@ -780,16 +784,51 @@ impl StatusStore {
     }
 
     fn read_health_locked(&self) -> io::Result<Vec<HealthProblem>> {
-        match fs::read(&self.health_path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("failed to parse {}: {e}", self.health_path.display()),
-                )
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
+        read_json_file(&self.health_path).map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn sink_states(&self) -> io::Result<SinkStates> {
+        let _guard = self.lock()?;
+        self.read_sink_states_locked()
+    }
+
+    // Returns the states as read, so the caller tries the retries it claimed for itself.
+    pub(crate) fn claim_sink_retries(
+        &self,
+        consumers: &[Consumer],
+        now: Timestamp,
+    ) -> io::Result<SinkStates> {
+        let _guard = self.lock()?;
+        let states = self.read_sink_states_locked()?;
+        let claimed = claim_due_retries(&states, consumers, now);
+        if claimed != states {
+            write_json_private(&self.sinks_path, &claimed)?;
         }
+        Ok(states)
+    }
+
+    // Writes only the touched consumers so a concurrent ingest's changes to others survive.
+    pub(crate) fn update_sink_states(
+        &self,
+        changes: &BTreeMap<String, Option<SinkState>>,
+    ) -> io::Result<()> {
+        let _guard = self.lock()?;
+        let mut states = self.read_sink_states_locked()?;
+        for (consumer, change) in changes {
+            match change {
+                Some(state) => states.insert(consumer.clone(), state.clone()),
+                None => states.remove(consumer),
+            };
+        }
+        write_json_private(&self.sinks_path, &states)
+    }
+
+    pub(crate) fn forget_sink_state(&self, consumer: &str) -> io::Result<()> {
+        self.update_sink_states(&BTreeMap::from([(consumer.to_string(), None)]))
+    }
+
+    fn read_sink_states_locked(&self) -> io::Result<SinkStates> {
+        read_json_file(&self.sinks_path).map(Option::unwrap_or_default)
     }
 
     pub(crate) fn parse_problems(&self) -> io::Result<Vec<String>> {
@@ -835,11 +874,15 @@ impl StatusStore {
             .into_iter()
             .map(|message| HealthProblem::new(HealthKind::Other, message))
             .collect();
-        // Doctor reads the full health log for its last-known sink error.
+        // Sink failures belong to doctor's sink checks, not to every sessions caller.
         let now = Timestamp::now();
         match self.read_health_locked() {
             Ok(recorded) => {
-                problems.extend(recorded.into_iter().filter(|p| p.is_recent(now)));
+                problems.extend(
+                    recorded
+                        .into_iter()
+                        .filter(|p| p.is_recent(now) && !p.is_sink_failure()),
+                );
             }
             Err(e) => problems.push(HealthProblem::new(
                 HealthKind::Other,

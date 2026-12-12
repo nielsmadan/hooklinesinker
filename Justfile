@@ -68,13 +68,19 @@ refresh-active:
     set -euo pipefail
     data="${XDG_DATA_HOME:-$HOME/.local/share}/hooklinesinker"
     link="$data/bin/hooklinesinker"
+    cargo build --release
+    active="$(target/release/hooklinesinker doctor --json || true)"
+    if printf '%s' "$active" | python3 -c 'import json,sys; checks={c["name"]: c for c in json.load(sys.stdin)["checks"]}; sys.exit(0 if "declared with" in checks["active_executable"]["detail"] else 1)'; then
+        echo "an executable is declared; hooks do not use the private copy" >&2
+        echo "replace the declared binary instead, or run install --consumer <name> --no-executable" >&2
+        exit 1
+    fi
     if [ ! -L "$link" ]; then
         echo "no active hooklinesinker install at $link" >&2
         echo "activate one first: hooklinesinker install --consumer <name>" >&2
         exit 1
     fi
     target="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$link")"
-    cargo build --release
     tmp="$(mktemp "$(dirname "$target")/hooklinesinker.XXXXXX")"
     cp target/release/hooklinesinker "$tmp"
     chmod +x "$tmp"

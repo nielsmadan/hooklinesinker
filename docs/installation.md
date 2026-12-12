@@ -66,6 +66,48 @@ Removal validates the same name rules as registration before constructing any fi
 Capabilities are a closed wire enum in [`protocol.rs`](../src/protocol.rs); adding one requires
 an explicit protocol and delivery review rather than accepting arbitrary strings.
 
+## Declare a deployed executable
+
+When something else owns the binary (a pinned release under `/opt`, a package manager),
+declare it instead of copying it into the private installation:
+
+```sh
+/opt/bin/hooklinesinker install --consumer rollout --executable /opt/bin/hooklinesinker
+/opt/bin/hooklinesinker hooks install --agent claude
+```
+
+`--executable PATH` takes an executable whose `version --json` reports the registering CLI's
+protocol major; anything else is refused before the consumer is registered. A relative path is
+made absolute against the current directory without resolving symlinks, and recorded in
+`$XDG_STATE_HOME/hooklinesinker/executable.json`, so a symlink such as `/opt/bin/hooklinesinker`
+keeps working when the release behind it changes. Nothing is copied and the private `bin/`
+symlink is left as it is.
+
+Hooks run the declared binary on every agent event, so whoever can replace it must be trusted
+as much as the user. The binary, the target it resolves to, and every directory above either
+must not be writable by group or others (a sticky directory such as `/tmp` is exempt); the
+declaration file itself must not be either. A path that fails this is refused, and a
+declaration that later fails it fails `doctor` and every `install`.
+
+While an executable is declared:
+
+- `hooks install` writes the declared path, and `hooks status` and `doctor` treat hooks that
+  name it as installed. Hooks that still name the private copy report drifted until
+  `hooks install` rewrites them.
+- `install --consumer NAME` without `--executable` keeps the declaration: it checks the declared
+  binary's protocol and registers the consumer without promoting its own binary.
+- `doctor` reports the declared path and its version (`active_executable`,
+  `active_version_target`). A missing or non-executable declared binary fails both checks; one
+  that does not answer `version --json` within five seconds fails `active_version_target`. The
+  probe runs outside the installation lock except during `install`.
+- `just refresh-active` refuses to run; replace the declared binary instead.
+
+`install --consumer NAME --no-executable` drops the declaration and activates the invoking binary
+as the private copy, as if nothing had been declared. It never reads the declaration, so it also
+recovers from a declaration file that cannot be read. With a declaration in place, the private
+`bin/` and `versions/` directories can be deleted; the declaration itself lives in the state root.
+[Decision 0007](decisions/0007-declared-active-executable.md) records why.
+
 ## Install or refresh hooks
 
 `install --consumer` does not install or refresh hooks. Existing command hooks follow the
@@ -90,7 +132,8 @@ the shared installation. While another consumer remains, hooks
 and the active binary stay. If any remaining registration cannot be read or parsed, cleanup
 stops with an error and preserves the shared hooks and binary. After a complete registry
 read confirms the last consumer has left, removal attempts hook cleanup for every supported
-agent, then removes the registration and active symlink. An I/O failure before completion
+agent, then removes the registration, the active symlink and any declared executable (the
+declared binary itself is not touched). An I/O failure before completion
 keeps the last registration so a retry can finish cleanup;
 unsupported configurations remain untouched. Version directories, ledger/health files and
 installation directories remain. [`Installer::uninstall_consumer`](../src/install.rs) owns

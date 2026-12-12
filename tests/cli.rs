@@ -521,20 +521,239 @@ fn install_activates_a_versioned_binary_behind_a_stable_symlink() {
         .join("hooklinesinker");
     assert!(version_binary.exists());
 
-    let doctor_output = hooklinesinker_isolated(&temp)
+    let (_, checks) = doctor_checks(&temp);
+    assert_eq!(
+        check_detail(&checks, "active_version_target"),
+        format!("v{expected_version} (protocol 1)")
+    );
+}
+
+fn deployed_copy(temp: &std::path::Path) -> PathBuf {
+    let deployed = temp.join("opt/bin/hooklinesinker");
+    std::fs::create_dir_all(deployed.parent().unwrap()).unwrap();
+    std::fs::copy(assert_cmd::cargo::cargo_bin("hooklinesinker"), &deployed).unwrap();
+    deployed
+}
+
+fn doctor_checks(temp: &std::path::Path) -> (i64, Vec<Value>) {
+    let output = hooklinesinker_isolated(temp)
         .args(["doctor", "--json"])
         .output()
         .unwrap();
-    let doctor: Value = serde_json::from_slice(&doctor_output.stdout).unwrap();
-    let checks = doctor["checks"].as_array().unwrap();
-    let active_version_check = checks
-        .iter()
-        .find(|c| c["name"] == "active_version_target")
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    (
+        value["exitCode"].as_i64().unwrap(),
+        value["checks"].as_array().unwrap().clone(),
+    )
+}
+
+fn check_detail(checks: &[Value], name: &str) -> String {
+    checks.iter().find(|c| c["name"] == name).unwrap()["detail"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn install_declares_a_deployed_executable_that_hooks_and_doctor_accept() {
+    let temp = unique_temp_dir("install-executable");
+    let deployed = deployed_copy(&temp);
+    let install = hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "rollout", "--executable"])
+        .arg(&deployed)
+        .output()
         .unwrap();
+    assert!(install.status.success(), "{install:?}");
+    let hooks = hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "claude"])
+        .output()
+        .unwrap();
+    assert!(hooks.status.success(), "{hooks:?}");
+
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(temp.join("home/.claude/settings.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(
-        active_version_check["detail"],
-        format!("v{expected_version} (protocol 1)")
+        settings["hooks"]["Stop"][0]["hooks"][0]["command"],
+        format!("{} ingest --agent claude --event Stop", deployed.display())
     );
+    let status = hooklinesinker_isolated(&temp)
+        .args(["hooks", "status", "--agent", "claude", "--json"])
+        .output()
+        .unwrap();
+    let status: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["state"], "installed");
+
+    let (exit_code, checks) = doctor_checks(&temp);
+    assert_eq!(exit_code, 0, "{checks:?}");
+    assert_eq!(
+        check_detail(&checks, "active_executable"),
+        format!(
+            "{} (declared with install --executable)",
+            deployed.display()
+        )
+    );
+    assert_eq!(
+        check_detail(&checks, "active_version_target"),
+        format!("v{} (protocol 1)", env!("CARGO_PKG_VERSION"))
+    );
+    assert!(
+        std::fs::symlink_metadata(temp.join("data/hooklinesinker/bin/hooklinesinker")).is_err(),
+        "declaring an executable must not create a private copy"
+    );
+}
+
+#[test]
+fn a_consumer_installing_after_a_declaration_keeps_the_deployed_executable() {
+    let temp = unique_temp_dir("install-keeps-executable");
+    let deployed = deployed_copy(&temp);
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "rollout", "--executable"])
+        .arg(&deployed)
+        .assert()
+        .success();
+
+    let output = hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "ringleader"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains(&format!("executable {}", deployed.display()))
+    );
+    let (_, checks) = doctor_checks(&temp);
+    assert!(
+        check_detail(&checks, "active_executable").starts_with(&deployed.display().to_string())
+    );
+}
+
+#[test]
+fn hooks_from_the_private_copy_drift_once_an_executable_is_declared() {
+    let temp = unique_temp_dir("install-executable-drift");
+    install_isolated(&temp);
+    hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "claude"])
+        .assert()
+        .success();
+    let deployed = deployed_copy(&temp);
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "test", "--executable"])
+        .arg(&deployed)
+        .assert()
+        .success();
+
+    let (exit_code, checks) = doctor_checks(&temp);
+
+    assert_eq!(exit_code, 1);
+    assert!(check_detail(&checks, "hook_status").contains("claude hooks are drifted"));
+}
+
+#[test]
+fn no_executable_returns_to_the_private_copy() {
+    let temp = unique_temp_dir("install-no-executable");
+    let deployed = deployed_copy(&temp);
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "test", "--executable"])
+        .arg(&deployed)
+        .assert()
+        .success();
+
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "test", "--no-executable"])
+        .assert()
+        .success();
+
+    let private = temp.join("data/hooklinesinker/bin/hooklinesinker");
+    let (_, checks) = doctor_checks(&temp);
+    assert_eq!(
+        check_detail(&checks, "active_executable"),
+        format!(
+            "{} (private copy; no executable declared)",
+            private.display()
+        )
+    );
+    assert!(private.exists());
+}
+
+#[test]
+fn a_relative_executable_is_declared_by_its_absolute_path() {
+    let temp = unique_temp_dir("install-relative-executable");
+    deployed_copy(&temp);
+    let expected = std::fs::canonicalize(&temp)
+        .unwrap()
+        .join("opt/bin/hooklinesinker");
+    hooklinesinker_isolated(&temp)
+        .current_dir(&temp)
+        .args([
+            "install",
+            "--consumer",
+            "test",
+            "--executable",
+            "opt/bin/hooklinesinker",
+        ])
+        .assert()
+        .success();
+
+    let (_, checks) = doctor_checks(&temp);
+
+    assert_eq!(
+        check_detail(&checks, "active_executable"),
+        format!(
+            "{} (declared with install --executable)",
+            expected.display()
+        )
+    );
+}
+
+#[test]
+fn a_refused_executable_registers_no_consumer() {
+    let temp = unique_temp_dir("install-missing-executable");
+    let output = hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "test", "--executable"])
+        .arg(temp.join("missing/hooklinesinker"))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("not usable")
+    );
+    let consumers = hooklinesinker_isolated(&temp)
+        .args(["consumers", "--json"])
+        .output()
+        .unwrap();
+    let consumers: Value = serde_json::from_slice(&consumers.stdout).unwrap();
+    assert_eq!(consumers["consumers"], serde_json::json!([]));
+}
+
+#[test]
+fn doctor_fails_when_the_declared_executable_is_gone() {
+    let temp = unique_temp_dir("doctor-declared-gone");
+    let deployed = deployed_copy(&temp);
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "test", "--executable"])
+        .arg(&deployed)
+        .assert()
+        .success();
+    std::fs::remove_file(&deployed).unwrap();
+
+    let (exit_code, checks) = doctor_checks(&temp);
+
+    assert_eq!(exit_code, 1);
+    assert_eq!(
+        check_detail(&checks, "active_executable"),
+        format!(
+            "{} (declared with install --executable, but missing or not executable)",
+            deployed.display()
+        )
+    );
+    assert!(check_detail(&checks, "active_version_target").contains("not usable"));
 }
 
 #[test]
@@ -695,28 +914,24 @@ fn doctor_json_reports_ok_for_a_fresh_state_dir() {
         [
             "version",
             "permissions",
+            "active_executable",
             "active_version_target",
             "consumer_parse_problems",
             "hook_status",
             "status_parse_problems",
             "dead_records",
             "last_sink_error",
+            "sink_state",
             "ingest_problems",
         ]
     );
     assert!(checks.iter().all(|c| c["ok"] == true));
-    let active_version_check = checks
-        .iter()
-        .find(|c| c["name"] == "active_version_target")
-        .unwrap();
-    assert_eq!(active_version_check["detail"], "not installed");
-    let hook_status_check = checks.iter().find(|c| c["name"] == "hook_status").unwrap();
-    assert!(
-        hook_status_check["detail"]
-            .as_str()
-            .unwrap()
-            .contains("claude=missing")
+    assert_eq!(
+        check_detail(checks, "active_version_target"),
+        "not installed"
     );
+    assert_eq!(check_detail(checks, "sink_state"), "no failing sinks");
+    assert!(check_detail(checks, "hook_status").contains("claude=missing"));
 }
 
 #[test]
@@ -729,7 +944,7 @@ fn doctor_human_output_has_one_line_per_check() {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<_> = stdout.lines().collect();
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 11);
     assert!(lines.iter().all(|line| line.starts_with('[')));
 }
 
@@ -773,22 +988,109 @@ fn doctor_reads_a_health_record_that_predates_the_problem_kind() {
 }
 
 fn doctor_last_sink_error(temp: &std::path::Path) -> String {
-    let output = hooklinesinker_isolated(temp)
-        .args(["doctor", "--json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["exitCode"], 0);
-    value["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["name"] == "last_sink_error")
-        .unwrap()["detail"]
-        .as_str()
-        .unwrap()
-        .to_string()
+    let (exit_code, checks) = doctor_checks(temp);
+    assert_eq!(exit_code, 0);
+    check_detail(&checks, "last_sink_error")
+}
+
+fn write_sink_state(temp: &std::path::Path, consumer: &str, sink: &str) {
+    std::fs::write(
+        private_state_dir(temp).join("sinks.json"),
+        serde_json::json!({
+            consumer: {
+                "sink": sink,
+                "failures": 2,
+                "failingSince": "2026-12-11T00:00:00Z",
+                "retryAfter": "2026-12-11T00:00:30Z",
+                "lastError": "timeout: receive response",
+                "lastFailureAt": "2026-12-11T00:00:10Z",
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn doctor_reports_an_unreachable_registered_sink_without_failing() {
+    let temp = unique_temp_dir("doctor-sink-state");
+    hooklinesinker_isolated(&temp)
+        .args([
+            "install",
+            "--consumer",
+            "juggler",
+            "--sink",
+            "http://127.0.0.1:7483/hook",
+        ])
+        .assert()
+        .success();
+    write_sink_state(&temp, "juggler", "http://127.0.0.1:7483/hook");
+
+    let (exit_code, checks) = doctor_checks(&temp);
+
+    assert_eq!(exit_code, 0);
+    assert_eq!(
+        check_detail(&checks, "sink_state"),
+        "juggler unreachable since 2026-12-11T00:00:00Z (2 failed attempts, next attempt after 2026-12-11T00:00:30Z): timeout: receive response"
+    );
+}
+
+#[test]
+fn doctor_lists_no_sink_that_is_no_longer_registered_at_that_url() {
+    let temp = unique_temp_dir("doctor-sink-moved");
+    hooklinesinker_isolated(&temp)
+        .args([
+            "install",
+            "--consumer",
+            "juggler",
+            "--sink",
+            "http://127.0.0.1:7483/hook",
+        ])
+        .assert()
+        .success();
+    write_sink_state(&temp, "juggler", "http://127.0.0.1:9999/old");
+
+    let (_, checks) = doctor_checks(&temp);
+
+    assert_eq!(check_detail(&checks, "sink_state"), "no failing sinks");
+}
+
+#[test]
+fn reinstalling_a_consumer_clears_its_sink_backoff() {
+    let temp = unique_temp_dir("install-clears-sink-state");
+    let install = || {
+        hooklinesinker_isolated(&temp)
+            .args([
+                "install",
+                "--consumer",
+                "juggler",
+                "--sink",
+                "http://127.0.0.1:7483/hook",
+            ])
+            .assert()
+            .success();
+    };
+    install();
+    write_sink_state(&temp, "juggler", "http://127.0.0.1:7483/hook");
+
+    install();
+
+    let sinks: Value = serde_json::from_str(
+        &std::fs::read_to_string(temp.join("hooklinesinker/sinks.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(sinks, serde_json::json!({}));
+}
+
+#[test]
+fn a_corrupt_sink_state_file_fails_doctor() {
+    let temp = unique_temp_dir("doctor-sink-corrupt");
+    std::fs::write(private_state_dir(&temp).join("sinks.json"), "{").unwrap();
+
+    let (exit_code, checks) = doctor_checks(&temp);
+
+    assert_eq!(exit_code, 1);
+    assert!(check_detail(&checks, "sink_state").starts_with("failed to read sink states"));
 }
 
 fn private_state_dir(temp: &std::path::Path) -> PathBuf {

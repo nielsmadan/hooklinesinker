@@ -59,7 +59,7 @@ hooklinesinker sessions [--json]                 # every live session (the point
 hooklinesinker sessions reset [--json]           # delete every session record; hooks and consumers stay
 hooklinesinker consumers [--json]                # who is registered
 hooklinesinker doctor [--json]                   # every self-check; nonzero on a real fault
-hooklinesinker install --consumer NAME [--sink URL]
+hooklinesinker install --consumer NAME [--sink URL | --no-sink] [--executable PATH | --no-executable]
 hooklinesinker uninstall --consumer NAME
 hooklinesinker hooks install|status|uninstall --agent claude|codex|opencode|pi|droid|qwen|kimi|devin|goose|copilot|kilo|antigravity|cursor
 hooklinesinker ingest --agent AGENT --event EVENT   # what the installed hooks call
@@ -207,8 +207,14 @@ report an empty, healthy-looking result.
 
 **Sinks.** A consumer that registers with `--sink URL` gets each event POSTed as JSON to that URL
 as it happens, instead of polling. Plain HTTP is accepted only for loopback hosts; remote sinks
-must use HTTPS. Sink failures are recorded as problems and are not retried. Network timeouts
-bound each delivery phase; handled delivery failures do not fail the agent hook.
+must use HTTPS. A failed delivery is not retried; it is recorded in the health log and starts a
+backoff for that consumer's sink (10 seconds, doubling to at most a minute) during which live
+events are not sent to it; `swept` events still get one attempt. The first successful delivery
+clears the backoff, and so does a new `install` for the consumer. `doctor` reports each sink's
+state (`sink_state`) and the last failure (`last_sink_error`); sink failures are left out of
+`sessions --json` problems, which describe the ledger. Network timeouts bound each delivery
+phase; handled delivery failures do not fail the agent hook. See
+[decision 0008](docs/decisions/0008-sink-backoff.md).
 
 ## Integrating
 
@@ -237,14 +243,16 @@ Register a sink and receive every event as it happens.
 
 1. Start a loopback-only HTTP server. Each event arrives as one `POST` with a `StatusEvent` JSON
    body. Answer 2xx fast: the sender has separate 200 ms connection, response and body timeouts
-   and never retries. Do your real work after responding.
+   and never retries, and a failed or slow answer pauses deliveries to your sink for up to a
+   minute. Do your real work after responding.
 2. Register: `hooklinesinker install --consumer yourname --sink http://127.0.0.1:PORT/hook`.
 3. Hydrate: after your server is listening, run `sessions --json` once, applying the same
    protocol refusal, per-record skip, and `problems` handling as the Pull model, and feed the
    records through the same code path as live events, deduplicating by `bindingId` — a live
    event racing your hydration must not create two rows.
 4. A `running:false` event removes the binding it names. Missed events are recoverable by
-   re-running `sessions --json`; sink delivery is best-effort by design.
+   re-running `sessions --json`; sink delivery is best-effort by design. Re-run `install` and
+   hydrate whenever your server starts listening again: that clears any backoff on your sink.
 5. `sessions reset` sends a `swept` event for each dead session and nothing for live ones. A
    consumer that offers a reset drops its own rows once the command succeeds; other push
    consumers keep live rows until each session's next event or their next hydration.
@@ -275,6 +283,8 @@ This is Juggler's model (`juggler/Services/HooklinesinkerClient.swift`, `HookSer
 | `$XDG_STATE_HOME/hooklinesinker/status/` | latest recorded status per binding; dead records await ingest sweeping |
 | `$XDG_STATE_HOME/hooklinesinker/consumers/` | one JSON record per consumer |
 | `$XDG_STATE_HOME/hooklinesinker/health.json` | recent problems |
+| `$XDG_STATE_HOME/hooklinesinker/sinks.json` | per-consumer sink failures and backoff |
+| `$XDG_STATE_HOME/hooklinesinker/executable.json` | a declared active executable, when one is set |
 | `~/.factory/hooks.json` | Factory Droid hooks (top-level event map, no `hooks` wrapper) |
 | `$QWEN_HOME/settings.json` (default `~/.qwen`) | Qwen Code hooks |
 | `$KIMI_CODE_HOME/config.toml` (default `~/.kimi-code`) | Kimi Code CLI hooks (`[[hooks]]`) |
@@ -330,7 +340,9 @@ additive and removal is scoped:
 - `uninstall --consumer X` removes X. An unknown name is an error. Hooks and the active binary
   stay as long as **any** other consumer is registered.
 - Removing the last consumer uninstalls the hooks for every agent and drops the active
-  binary symlink.
+  binary symlink and any declared executable.
+- `install --consumer X --executable PATH` makes a deployed binary the active executable
+  instead of a private copy; see [declaring an executable](docs/installation.md#declare-a-deployed-executable).
 
 Removing one consumer preserves the installation used by the others. After the last consumer
 leaves, old version directories and stored state remain; see [removal](docs/installation.md#remove-a-consumer).
@@ -345,7 +357,7 @@ registered.
 ## Diagnostics
 
 ```sh
-hooklinesinker doctor           # version, permissions, active version, hook drift, parse faults
+hooklinesinker doctor           # version, permissions, active executable and version, hook drift, sinks, parse faults
 hooklinesinker doctor --json    # the same, machine-readable, with an exitCode field
 hooklinesinker hooks status --agent codex --json
 hooklinesinker consumers --json

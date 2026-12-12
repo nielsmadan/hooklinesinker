@@ -5,7 +5,9 @@ use crate::consumers::ConsumerStore;
 use crate::environment::{self, EnvSource, SystemEnv};
 use crate::hooks::{HookManager, HookRoots, HookState, HookStatus};
 use crate::ingest::{self, IngestContext};
-use crate::install::{InstalledVersion, Installer, UninstallOutcome};
+use crate::install::{
+    ExecutableChoice, ExecutableSource, InstallRoots, InstalledVersion, Installer, UninstallOutcome,
+};
 use crate::paths;
 use crate::processes::{SystemProcessLiveness, SystemProcessLookup};
 use crate::protocol::{
@@ -44,18 +46,29 @@ pub fn run() {
             consumer,
             sink,
             no_sink,
-        } => run_install(&consumer, sink.as_deref(), no_sink),
+            executable,
+            no_executable,
+        } => run_install(
+            &consumer,
+            sink.as_deref(),
+            no_sink,
+            executable.as_deref(),
+            no_executable,
+        ),
         Command::Uninstall { consumer } => run_uninstall(&consumer),
         Command::Hooks { command } => run_hooks(command),
     }
 }
 
 fn open_installer() -> io::Result<Installer> {
-    Installer::open(paths::data_root()?)
+    Installer::open(InstallRoots {
+        data: paths::data_root()?,
+        state: paths::state_root()?,
+    })
 }
 
 fn hook_manager(installer: &Installer) -> io::Result<HookManager> {
-    HookRoots::from_env(installer.binary_path()).map(HookManager::new)
+    HookRoots::from_env(installer.active_executable()?.path).map(HookManager::new)
 }
 
 fn print_version(json: bool) {
@@ -137,6 +150,7 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
         liveness: &liveness,
         consumers: consumers.as_ref(),
         http_client: &http_client,
+        now: crate::processes::Timestamp::now(),
     };
     let outcome = ingest::handle_ingest(&ctx, agent, event, &input, &env, hook_pid);
     // Agent hosts ignore hook stderr, so this surfaces the failure to a human running the
@@ -242,6 +256,7 @@ fn reset_ledger() -> Result<ResetOutcome, String> {
         liveness: &liveness,
         consumers: consumers.as_ref(),
         http_client: &http_client,
+        now: crate::processes::Timestamp::now(),
     };
     ingest::reset_sessions(&ctx).map_err(|e| e.to_string())
 }
@@ -298,7 +313,13 @@ fn run_consumers(json: bool) {
     }
 }
 
-fn run_install(consumer_name: &str, sink: Option<&str>, no_sink: bool) {
+fn run_install(
+    consumer_name: &str,
+    sink: Option<&str>,
+    no_sink: bool,
+    executable: Option<&std::path::Path>,
+    no_executable: bool,
+) {
     let mut registered_sink = None;
     let result = (|| -> io::Result<InstalledVersion> {
         let installer = open_installer()?;
@@ -312,21 +333,38 @@ fn run_install(consumer_name: &str, sink: Option<&str>, no_sink: bool) {
         };
         registered_sink.clone_from(&resolved);
         let consumer = Consumer::new(consumer_name, vec![Capability::Status], resolved)?;
-        installer.install_current(&consumers, &consumer)
+        let executable = match (executable, no_executable) {
+            (Some(path), _) => ExecutableChoice::Declare(std::path::absolute(path)?),
+            (None, true) => ExecutableChoice::Private,
+            (None, false) => ExecutableChoice::Keep,
+        };
+        installer.install_current(&consumers, &consumer, &executable)
     })();
     match result {
         Ok(installed) => {
+            forget_sink_state(consumer_name);
             let sink = registered_sink.as_deref().unwrap_or("poll");
             stdoutln!(
-                "registered consumer {consumer_name} (active version {}, protocol {}, sink {sink})",
+                "registered consumer {consumer_name} (active version {}, protocol {}, sink {sink}, executable {})",
                 installed.active_version,
-                installed.protocol_major
+                installed.protocol_major,
+                installed.executable.display()
             );
         }
         Err(e) => {
             eprintln!("failed to register consumer {consumer_name}: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+// A registration starts its sink with a clean slate, so a consumer that restarts is tried at once.
+fn forget_sink_state(consumer_name: &str) {
+    let forgotten = paths::state_root()
+        .and_then(StatusStore::open)
+        .and_then(|store| store.forget_sink_state(consumer_name));
+    if let Err(e) = forgotten {
+        eprintln!("problem: failed to clear the sink state of {consumer_name}: {e}");
     }
 }
 
@@ -337,6 +375,9 @@ fn run_uninstall(consumer_name: &str) {
         let hooks = hook_manager(&installer)?;
         installer.uninstall_consumer(&consumers, &hooks, consumer_name)
     })();
+    if result.is_ok() {
+        forget_sink_state(consumer_name);
+    }
     match result {
         Ok(outcome) if outcome.was_last_consumer => {
             stdoutln!(
@@ -483,93 +524,39 @@ fn parse_problems_check<T>(
 }
 
 fn run_doctor(json: bool) {
-    let mut checks = Vec::new();
-    let mut fatal = false;
-
-    checks.push(DoctorCheck {
-        name: "version".to_string(),
-        ok: true,
-        detail: format!(
-            "hooklinesinker {} (protocol {})",
-            env!("CARGO_PKG_VERSION"),
-            PROTOCOL_VERSION
-        ),
-    });
-
     let (permissions, status_store, consumer_store) = open_doctor_stores();
-    if !permissions.ok {
-        fatal = true;
-    }
-    checks.push(permissions);
-
-    let active_version_check = doctor_active_version();
-    if !active_version_check.ok {
-        fatal = true;
-    }
-    checks.push(active_version_check);
-
-    let consumer_parse_check = parse_problems_check(
-        "consumer_parse_problems",
-        "consumer store",
-        consumer_store.as_ref().map_err(ToString::to_string),
-        ConsumerStore::parse_problems,
-    );
-    if !consumer_parse_check.ok {
-        fatal = true;
-    }
-    checks.push(consumer_parse_check);
-
-    let hook_status_check = doctor_hook_status();
-    if !hook_status_check.ok {
-        fatal = true;
-    }
-    checks.push(hook_status_check);
-
-    let status_parse_check = parse_problems_check(
-        "status_parse_problems",
-        "status store",
-        status_store.as_ref().map_err(ToString::to_string),
-        StatusStore::parse_problems,
-    );
-    if !status_parse_check.ok {
-        fatal = true;
-    }
-    checks.push(status_parse_check);
-
-    match &status_store {
-        Ok(store) => match store.dead_records(&SystemProcessLiveness) {
-            Ok(count) => checks.push(DoctorCheck {
-                name: "dead_records".to_string(),
-                ok: true,
-                detail: count.to_string(),
-            }),
-            Err(e) => {
-                fatal = true;
-                checks.push(DoctorCheck {
-                    name: "dead_records".to_string(),
-                    ok: false,
-                    detail: format!("failed to count dead records: {e}"),
-                });
-            }
-        },
-        Err(_) => checks.push(DoctorCheck {
-            name: "dead_records".to_string(),
+    let checks = vec![
+        DoctorCheck {
+            name: "version".to_string(),
             ok: true,
-            detail: "unavailable".to_string(),
-        }),
-    }
-
-    let last_sink_error = doctor_last_sink_error(&status_store);
-    if !last_sink_error.ok {
-        fatal = true;
-    }
-    checks.push(last_sink_error);
-
-    let ingest_problems = doctor_recent_ingest_problems(&status_store);
-    if !ingest_problems.ok {
-        fatal = true;
-    }
-    checks.push(ingest_problems);
+            detail: format!(
+                "hooklinesinker {} (protocol {})",
+                env!("CARGO_PKG_VERSION"),
+                PROTOCOL_VERSION
+            ),
+        },
+        permissions,
+        doctor_active_executable(),
+        doctor_active_version(),
+        parse_problems_check(
+            "consumer_parse_problems",
+            "consumer store",
+            consumer_store.as_ref().map_err(ToString::to_string),
+            ConsumerStore::parse_problems,
+        ),
+        doctor_hook_status(),
+        parse_problems_check(
+            "status_parse_problems",
+            "status store",
+            status_store.as_ref().map_err(ToString::to_string),
+            StatusStore::parse_problems,
+        ),
+        doctor_dead_records(&status_store),
+        doctor_last_sink_error(&status_store),
+        doctor_sink_state(&status_store, &consumer_store),
+        doctor_recent_ingest_problems(&status_store),
+    ];
+    let fatal = checks.iter().any(|check| !check.ok);
 
     let exit_code = i32::from(fatal);
 
@@ -728,6 +715,58 @@ fn doctor_hook_status() -> DoctorCheck {
     }
 }
 
+fn doctor_dead_records(status_store: &io::Result<StatusStore>) -> DoctorCheck {
+    let name = "dead_records".to_string();
+    match status_store {
+        Ok(store) => match store.dead_records(&SystemProcessLiveness) {
+            Ok(count) => DoctorCheck {
+                name,
+                ok: true,
+                detail: count.to_string(),
+            },
+            Err(e) => DoctorCheck {
+                name,
+                ok: false,
+                detail: format!("failed to count dead records: {e}"),
+            },
+        },
+        Err(_) => DoctorCheck {
+            name,
+            ok: true,
+            detail: "unavailable".to_string(),
+        },
+    }
+}
+
+fn doctor_active_executable() -> DoctorCheck {
+    let name = "active_executable".to_string();
+    match open_installer().and_then(|i| i.active_executable()) {
+        Ok(active) => {
+            let usable = active.source == ExecutableSource::Private
+                || crate::install::is_executable_file(&active.path);
+            DoctorCheck {
+                name,
+                ok: usable,
+                detail: format!(
+                    "{} ({})",
+                    active.path.display(),
+                    match (active.source, usable) {
+                        (ExecutableSource::Declared, true) => "declared with install --executable",
+                        (ExecutableSource::Declared, false) =>
+                            "declared with install --executable, but missing or not executable",
+                        (ExecutableSource::Private, _) => "private copy; no executable declared",
+                    }
+                ),
+            }
+        }
+        Err(e) => DoctorCheck {
+            name,
+            ok: false,
+            detail: format!("failed to resolve the active executable: {e}"),
+        },
+    }
+}
+
 fn doctor_active_version() -> DoctorCheck {
     match open_installer().and_then(|i| i.active_version_summary()) {
         Ok(Some(installed)) => DoctorCheck {
@@ -788,6 +827,60 @@ fn doctor_recent_ingest_problems(status_store: &io::Result<StatusStore>) -> Doct
             name,
             ok: false,
             detail: format!("state store unavailable: {e}"),
+        },
+    }
+}
+
+// Sinks are best-effort, so an unreachable one is reported here without failing doctor. Only
+// sinks still registered under the same URL are listed.
+fn doctor_sink_state(
+    status_store: &io::Result<StatusStore>,
+    consumer_store: &io::Result<ConsumerStore>,
+) -> DoctorCheck {
+    let name = "sink_state".to_string();
+    let states = match status_store {
+        Ok(store) => store.sink_states(),
+        Err(e) => {
+            return DoctorCheck {
+                name,
+                ok: false,
+                detail: format!("state store unavailable: {e}"),
+            };
+        }
+    };
+    let registered = consumer_store
+        .as_ref()
+        .ok()
+        .and_then(|store| store.snapshot().ok())
+        .map(|snapshot| snapshot.consumers);
+    match states {
+        Ok(states) => {
+            let failing: Vec<String> = states
+                .iter()
+                .filter(|(_, state)| state.is_failing())
+                .filter(|(consumer, state)| {
+                    registered.as_ref().is_none_or(|registered| {
+                        registered.iter().any(|c| {
+                            &c.name == *consumer && c.sink.as_deref() == Some(state.sink.as_str())
+                        })
+                    })
+                })
+                .map(|(consumer, state)| state.describe(consumer))
+                .collect();
+            DoctorCheck {
+                name,
+                ok: true,
+                detail: if failing.is_empty() {
+                    "no failing sinks".to_string()
+                } else {
+                    failing.join("; ")
+                },
+            }
+        }
+        Err(e) => DoctorCheck {
+            name,
+            ok: false,
+            detail: format!("failed to read sink states: {e}"),
         },
     }
 }
