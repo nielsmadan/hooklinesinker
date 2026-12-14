@@ -19,7 +19,7 @@ jobs:
         run: curtains ci validate-tag "$RELEASE_TAG" "$GITHUB_SHA"
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2.9.3
-      - uses: actions/setup-node@v7.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: "24"
           cache: npm
