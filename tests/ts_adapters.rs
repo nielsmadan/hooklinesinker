@@ -76,6 +76,7 @@ struct Run {
     registered_channels: Vec<String>,
     subscribed_channels: Vec<String>,
     elapsed_ms: u64,
+    pulls_before_release: Option<u64>,
     warnings: Vec<String>,
 }
 
@@ -192,6 +193,7 @@ fn run_harness() -> Option<HashMap<String, Run>> {
                         registered_channels: string_list(&result["registeredChannels"]),
                         subscribed_channels: string_list(&result["subscribedChannels"]),
                         elapsed_ms: result["elapsedMs"].as_u64().unwrap_or_default(),
+                        pulls_before_release: result["pullsBeforeRelease"].as_u64(),
                         warnings: string_list(&result["warnings"]),
                     },
                 )
@@ -269,32 +271,10 @@ fn both_adapters_share_one_run_hook_implementation() {
         run_hook_body(&std::fs::read_to_string(repo_root().join(OPENCODE_ADAPTER)).unwrap());
     let pi = run_hook_body(&std::fs::read_to_string(repo_root().join(PI_ADAPTER)).unwrap());
 
-    let differing = opencode
-        .lines()
-        .zip(pi.lines())
-        .filter(|(a, b)| a != b)
-        .count();
     assert_eq!(
-        opencode.lines().count(),
-        pi.lines().count(),
-        "runHook bodies differ in length; they must stay line-for-line parallel"
-    );
-    assert_eq!(
-        differing, 3,
-        "runHook bodies differ on {differing} lines; only the agent name and the third \
-         parameter may differ, so reconcile them or update this guard deliberately"
-    );
-
-    let translated = opencode
-        .replace("HOST_CONFIG.agent", "\"pi\"")
-        .replace("  cwd,", "  fields,")
-        .replace(
-            "if (cwd) native.cwd = cwd;",
-            "Object.assign(native, fields);",
-        );
-    assert_eq!(
-        translated, pi,
-        "runHook bodies diverge beyond the agent name and the third parameter"
+        opencode.replace("HOST_CONFIG.agent", "\"pi\""),
+        pi,
+        "runHook bodies diverge beyond the agent name"
     );
 }
 
@@ -849,6 +829,145 @@ fn pi_manual_compaction_with_live_runs_holds_working() {
 }
 
 // MARK: - OpenCode
+
+#[test]
+fn opencode_v2_counts_only_delivered_root_user_prompts() {
+    let Some(run) = run("opencode2:turns") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session.created",
+            "session.status.busy",
+            "session.inbox.delivered",
+            "session.idle",
+            "session.status.busy",
+            "session.idle",
+            "session.status.busy",
+            "session.inbox.delivered",
+            "session.idle",
+            "session.plugin.unloaded",
+        ]
+    );
+    assert_eq!(run.session_ids(), ["R"; 10]);
+    assert_eq!(run.agents(), ["opencode"; 10]);
+    assert_eq!(
+        run.stdin(2),
+        &serde_json::json!({"session_id":"R","cwd":"/work/repo","server_managed":true,"phase":"working"}),
+    );
+}
+
+#[test]
+fn opencode_v2_aggregates_children_and_cleans_up_independent_roots() {
+    let Some(run) = run("opencode2:tree") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session.created",
+            "session.created",
+            "session.status.busy",
+            "session.status.busy",
+            "permission.asked",
+            "tui.session.select",
+            "session.status.busy",
+            "session.compaction.started",
+            "session.status.idle",
+            "session.execution.interrupted",
+            "session.deleted",
+            "session.plugin.unloaded",
+        ]
+    );
+    assert_eq!(
+        run.session_ids(),
+        ["R", "S", "R", "S", "R", "R", "R", "R", "R", "S", "R", "S"]
+    );
+}
+
+#[test]
+fn opencode_v2_recovers_resumed_session_ancestry_and_checks_location() {
+    let Some(run) = run("opencode2:resume") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session.status.busy",
+            "session.status.idle",
+            "session.status.busy",
+            "session.inbox.delivered",
+            "session.inbox.delivered",
+            "session.error",
+            "session.plugin.unloaded",
+        ]
+    );
+    assert_eq!(run.session_ids(), ["R"; 7]);
+}
+
+#[test]
+fn opencode_v2_recovers_prompt_type_after_inbox_cache_eviction() {
+    let Some(run) = run("opencode2:inbox_pressure") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session.created",
+            "session.created",
+            "session.inbox.delivered",
+            "session.deleted",
+            "session.plugin.unloaded"
+        ]
+    );
+    assert_eq!(run.session_ids(), ["R", "S", "R", "S", "R"]);
+}
+
+#[test]
+fn opencode_v2_delivers_turns_and_deletions_after_a_burst() {
+    let Some(run) = run("opencode2:burst") else {
+        return;
+    };
+    let mut expected = vec!["session.created", "session.created", "session.status.busy"];
+    expected.extend(["session.created"; 40]);
+    expected.extend(["session.inbox.delivered", "session.deleted"]);
+    expected.extend(["session.deleted"; 40]);
+    expected.extend(["session.idle", "session.plugin.unloaded"]);
+    assert_eq!(run.pulls_before_release, Some(4));
+    assert_eq!(run.events(), expected);
+    assert_eq!(run.stdin(43)["session_id"], "R");
+    assert_eq!(run.stdin(44)["session_id"], "S");
+}
+
+#[test]
+fn opencode_v2_moves_roots_and_reports_forks_separately() {
+    let Some(run) = run("opencode2:move_fork") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session.created",
+            "session.status.busy",
+            "session.moved",
+            "session.created",
+            "session.deleted",
+            "permission.asked",
+            "session.status.busy",
+            "session.idle",
+            "session.plugin.unloaded"
+        ]
+    );
+    assert_eq!(
+        run.session_ids(),
+        ["R", "R", "R", "F", "F", "R", "R", "R", "R"]
+    );
+    assert_eq!(
+        run.stdin(2),
+        &serde_json::json!({"session_id":"R","cwd":"/work/other","server_managed":true,"phase":"working","move_seq":10})
+    );
+}
 
 #[test]
 fn opencode_selection_and_status_hooks_keep_arrival_order() {

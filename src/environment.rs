@@ -95,16 +95,36 @@ fn spawn_with_fallback(program: &str, args: &[&str]) -> io::Result<Child> {
 
 pub(crate) fn gather_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment {
     let (tmux, attachment) = detect_tmux(env);
+    let git = detect_git(env, &cwd);
+    HookEnvironment {
+        terminal: displayed_terminal(detect_terminal(env), attachment),
+        tmux,
+        git,
+        ..gather_host_environment(env, cwd)
+    }
+}
+
+pub(crate) fn gather_server_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment {
+    let git = if cwd.is_empty() {
+        None
+    } else {
+        detect_git(env, &cwd)
+    };
+    HookEnvironment {
+        git,
+        ..gather_host_environment(env, cwd)
+    }
+}
+
+fn gather_host_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment {
     HookEnvironment {
         codex_home: nonempty(env.var("CODEX_HOME"))
             .map(std::path::PathBuf::from)
             .or_else(|| nonempty(env.var("HOME")).map(|home| Path::new(&home).join(".codex"))),
-        terminal: displayed_terminal(detect_terminal(env), attachment),
-        tmux,
-        git: detect_git(env, &cwd),
         remote_host: detect_remote_host(env),
         host: env.local_hostname(),
         cwd,
+        ..HookEnvironment::default()
     }
 }
 

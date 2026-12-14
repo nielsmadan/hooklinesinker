@@ -42,6 +42,25 @@ require their neutral responses before the five-second host deadline while the l
 held. SIGTERM produced no neutral output in the earlier probe. Host handling of termination
 and timeouts remains unverified. See [the Antigravity support gates](../hooks-and-adapters.md#antigravity-cli--provisional-support-blocked).
 
+## OpenCode 2.x adapter
+
+The generated plugin was exercised on OpenCode 2.5.1 and 1.19.6 with isolated
+configuration, a loopback model and a recording sink. These are tested versions, not
+minimum-version guarantees. Both use the same install command and plugin file.
+
+- **2.5.1:** polling and sink delivery agreed on phase and delivered root-user counts.
+  The check covered child work and resume, independent roots, compaction, interruption
+  and recovery, deletion, fork, move and in-process reload. A user prompt queued before
+  restart counted when delivered after restart; a synthetic item delivered alongside
+  it did not. One server serving two repositories reported each session's Git identity,
+  with no terminal or tmux attributed to either session.
+- **1.19.6:** a request through the native server reported working and idle, with zero
+  turns and the existing terminal attribution. Kilo 7.8.25 passed the same legacy
+  lifecycle check and removed its root on disposal.
+
+The adapter harness additionally exercises explicit selection, overlapping permissions,
+location filtering and hook backlog. Those are fixture checks, not native observations.
+
 ## What fixtures establish
 
 The built CLI was exercised for all twelve profiles: missing/install/status,

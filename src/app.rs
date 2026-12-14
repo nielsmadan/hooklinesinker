@@ -125,23 +125,28 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
         }
     };
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|p| p.to_str().map(str::to_string))
-        .unwrap_or_default();
-    let cwd = crate::normalize::effective_hook_cwd(
-        agent,
-        &input,
-        cwd,
-        std::env::var(if agent == Agent::Cursor {
-            "CURSOR_PROJECT_DIR"
-        } else {
-            "DEVIN_PROJECT_DIR"
-        })
-        .ok()
-        .as_deref(),
+    let env = crate::normalize::opencode_server_cwd(agent, &input).map_or_else(
+        || {
+            let cwd = std::env::current_dir()
+                .ok()
+                .and_then(|p| p.to_str().map(str::to_string))
+                .unwrap_or_default();
+            let cwd = crate::normalize::effective_hook_cwd(
+                agent,
+                &input,
+                cwd,
+                std::env::var(if agent == Agent::Cursor {
+                    "CURSOR_PROJECT_DIR"
+                } else {
+                    "DEVIN_PROJECT_DIR"
+                })
+                .ok()
+                .as_deref(),
+            );
+            environment::gather_environment(&SystemEnv, cwd)
+        },
+        |cwd| environment::gather_server_environment(&SystemEnv, cwd),
     );
-    let env = environment::gather_environment(&SystemEnv, cwd);
     let liveness = SystemProcessLookup::new();
     let http_client = UreqHttpClient::new();
     let hook_pid = std::process::id();

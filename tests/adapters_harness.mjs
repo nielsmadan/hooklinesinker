@@ -11,9 +11,9 @@
 //   { "<scenario>": { invocations: [{ args, stdin }], registeredChannels,
 //                     subscribedChannels, elapsedMs } }
 
-import { mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync, watch } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const [repoRoot, workdir] = process.argv.slice(2);
@@ -58,6 +58,11 @@ function stage(assetPath, scenario) {
   const recordLog = join(dir, "invocations.jsonl");
   const pidLog = join(dir, "pids.txt");
   const binPath = join(dir, "fake-hooklinesinker");
+  const gate = scenario === "opencode2:burst" ? join(dir, "release") : undefined;
+  const block = gate && `if [[ "$*" == *session.status.busy* ]]; then
+  touch ${JSON.stringify(gate + ".ready")}
+  while [[ ! -e ${JSON.stringify(gate)} ]]; do sleep 0.01; done
+fi`;
 
   // Shell, not node: a second node runtime boot is slow enough to trip the adapter's own
   // HOOK_TIMEOUT_MS. `stdin` is already JSON, so it is embedded as a nested value.
@@ -67,7 +72,7 @@ IFS= read -r stdin || true
 args=""
 for arg in "$@"; do args="$args\${args:+,}\\"$arg\\""; done
 printf '{"args":[%s],"stdin":%s}\\n' "$args" "\${stdin:-null}" >> ${JSON.stringify(recordLog)}
-${recorderTail(scenario)}
+${block ?? recorderTail(scenario)}
 `;
   writeFileSync(binPath, recorder);
   chmodSync(binPath, 0o755);
@@ -139,7 +144,7 @@ ${recorderTail(scenario)}
   };
   // A distinct path per scenario means a distinct module instance, so no adapter state leaks
   // between scenarios.
-  return { adapterPath, invocations, pids, home };
+  return { adapterPath, invocations, pids, home, gate };
 }
 
 function runningPids(pids) {
@@ -707,7 +712,7 @@ async function runOpenCode(scenario, adapterPath) {
       if (experimental) process.env.OPENCODE_EXPERIMENTAL = "true";
     }
   }
-  const plugin = await module.HooklinesinkerPlugin({
+  const plugin = await module.default.server({
     project: {},
     client: {},
     $: {},
@@ -1285,6 +1290,182 @@ async function runOpenCode(scenario, adapterPath) {
   return { registeredChannels: [], subscribedChannels: [] };
 }
 
+const v2Location = { directory: "/work/repo" };
+const v2Event = (type, sessionID, fields = {}, location) =>
+  ({ type, data: { sessionID, ...fields }, location });
+const createdV2 = (sessionID, parentID) =>
+  v2Event("session.created", sessionID, { location: v2Location, parentID }, v2Location);
+const enqueuedV2 = (sessionID, inboxID, type = "user") =>
+  v2Event("session.inbox.enqueued", sessionID, { inboxID, item: { type } }, v2Location);
+const deliveredV2 = (sessionID, inboxID, seq) => ({
+  ...v2Event("session.inbox.delivered", sessionID, { inboxID }, v2Location),
+  durable: { aggregateID: sessionID, seq },
+});
+const movedV2 = {
+  ...v2Event("session.moved", "R", { location: { directory: "/work/other" } }, v2Location),
+  durable: { aggregateID: "R", seq: 10 },
+};
+const createBurst = Array.from({ length: 40 }, (_, i) => createdV2(`burst-${i}`));
+
+const V2_SCENARIOS = {
+  "opencode2:turns": [
+    createdV2("R"),
+    createdV2("C", "R"),
+    enqueuedV2("R", "cancelled"),
+    v2Event("session.inbox.cancelled", "R", { inboxID: "cancelled" }),
+    enqueuedV2("R", "child-result", "synthetic"),
+    enqueuedV2("R", "user-1"),
+    v2Event("session.execution.started", "R"),
+    deliveredV2("R", "cancelled", 6),
+    deliveredV2("R", "child-result", 7),
+    deliveredV2("other", "user-1", 1),
+    deliveredV2("R", "user-1", 8),
+    deliveredV2("R", "user-1", 8),
+    enqueuedV2("C", "child"),
+    v2Event("session.execution.started", "C"),
+    deliveredV2("C", "child", 3),
+    v2Event("session.execution.succeeded", "C"),
+    v2Event("session.execution.succeeded", "R"),
+    v2Event("session.execution.started", "R"),
+    v2Event("session.execution.succeeded", "R"),
+    enqueuedV2("R", "user-2"),
+    v2Event("session.execution.started", "R"),
+    deliveredV2("R", "user-2", 12),
+    v2Event("session.execution.succeeded", "R"),
+  ],
+  "opencode2:tree": [
+    createdV2("R"),
+    createdV2("S"),
+    createdV2("C", "R"),
+    v2Event("session.execution.started", "C"),
+    v2Event("session.execution.started", "S"),
+    v2Event("permission.asked", "C", { id: "p1" }),
+    v2Event("permission.asked", "C", { id: "p2" }),
+    v2Event("permission.replied", "C", { requestID: "p2" }),
+    v2Event("tui.session.select", "R"),
+    v2Event("session.compaction.started", "C"),
+    v2Event("permission.replied", "C", { requestID: "p1" }),
+    v2Event("session.compaction.started", "R"),
+    v2Event("session.execution.succeeded", "C"),
+    v2Event("session.compaction.ended", "R"),
+    v2Event("session.execution.interrupted", "S"),
+    v2Event("session.deleted", "C"),
+    v2Event("session.deleted", "R"),
+  ],
+  "opencode2:resume": [
+    v2Event("session.created", "outside", { location: { directory: "/outside" } }),
+    v2Event("session.execution.started", "outside"),
+    v2Event("session.execution.started", "missing"),
+    v2Event("session.execution.started", "C"),
+    v2Event("session.execution.succeeded", "C"),
+    enqueuedV2("R", "user"),
+    v2Event("session.execution.started", "R"),
+    v2Event("session.execution.interrupted", "R", {}, { directory: "/outside" }),
+    { ...deliveredV2("outside-workspace", "previous-user", 21), location: undefined },
+    deliveredV2("R", "previous-synthetic", 22),
+    deliveredV2("R", "previous-control", 23),
+    deliveredV2("R", "previous-user", 24),
+    deliveredV2("R", "previous-user", 24),
+    deliveredV2("R", "user", 25),
+    v2Event("session.execution.failed", "R"),
+  ],
+  "opencode2:inbox_pressure": [
+    createdV2("R"),
+    createdV2("S"),
+    enqueuedV2("R", "previous-user"),
+    ...Array.from({ length: 257 }, (_, i) => enqueuedV2("S", `queued-${i}`)),
+    deliveredV2("R", "previous-user", 4),
+    v2Event("session.deleted", "S"),
+  ],
+  "opencode2:burst": [
+    createdV2("R"),
+    createdV2("S"),
+    enqueuedV2("R", "prompt"),
+    v2Event("session.execution.started", "R"),
+    ...createBurst,
+    deliveredV2("R", "prompt", 4),
+    v2Event("session.deleted", "S"),
+    ...createBurst.map(event => v2Event("session.deleted", event.data.sessionID)),
+    v2Event("session.execution.succeeded", "R"),
+  ],
+  "opencode2:move_fork": [createdV2("R"), v2Event("session.execution.started", "R"), movedV2],
+};
+
+async function driveOpenCodeV2(plugin, events, location, onPull = () => {}) {
+  const { promise: drained, resolve: finish } = Promise.withResolvers();
+  const { promise: stopped, resolve: close } = Promise.withResolvers();
+  let subscription;
+  const cleanup = await plugin.setup({
+    location,
+    event: {
+      async *subscribe(options) {
+        subscription = options;
+        try {
+          for (const event of events) {
+            if (options.types.includes(event.type)) {
+              onPull();
+              yield event;
+            }
+          }
+          finish();
+          if (!options.signal.aborted) {
+            await new Promise(resolve => options.signal.addEventListener("abort", resolve, { once: true }));
+          }
+          yield createdV2("AFTER");
+        } finally {
+          close();
+        }
+      },
+    },
+    session: {
+      async get({ sessionID }) {
+        if (sessionID === "missing") throw new Error("session not found");
+        return {
+          id: sessionID,
+          location: sessionID === "outside" ? { directory: "/outside" }
+            : sessionID === "outside-workspace" ? { ...location, workspaceID: "elsewhere" } : location,
+          parentID: sessionID === "C" ? "R" : undefined,
+          time: sessionID === "R" && location === movedV2.data.location ? { busy: 20, idle: 5 } : undefined,
+        };
+      },
+      async context({ sessionID }) {
+        return ["R", "outside-workspace"].includes(sessionID) ? [
+          { id: "previous-user", type: "user" },
+          { id: "previous-synthetic", type: "synthetic" },
+        ] : [];
+      },
+    },
+  });
+  await drained;
+  await Promise.all([cleanup(), cleanup(), stopped]);
+  return { subscribedChannels: subscription.types };
+}
+
+async function runOpenCodeV2(scenario, adapterPath, gate) {
+  const { default: plugin } = await import(pathToFileURL(adapterPath).href);
+  let pulls = 0;
+  let pullsBeforeRelease;
+  if (gate) {
+    const watcher = watch(dirname(gate), () => {
+      if (!existsSync(gate + ".ready")) return;
+      watcher.close();
+      pullsBeforeRelease = pulls;
+      writeFileSync(gate, "");
+    });
+  }
+  const result = await driveOpenCodeV2(plugin, V2_SCENARIOS[scenario], v2Location, () => { pulls += 1; });
+  if (scenario !== "opencode2:move_fork") return { ...result, pullsBeforeRelease };
+  const destination = movedV2.data.location;
+  return driveOpenCodeV2(plugin, [
+    movedV2,
+    v2Event("session.forked", "F", { parentID: "R" }),
+    v2Event("session.deleted", "F"),
+    v2Event("permission.asked", "R", { id: "ask-after-move" }),
+    v2Event("permission.replied", "R", { requestID: "ask-after-move" }),
+    v2Event("session.execution.succeeded", "R"),
+  ], destination);
+}
+
 const SCENARIOS = [
   [PI_ADAPTER, "pi:session_switches"],
   [PI_ADAPTER, "pi:start_without_reason"],
@@ -1379,13 +1560,15 @@ for (const scenario of ["dispose_full_queue", "dispose_many_roots", "dispose_pen
 }
 SCENARIOS.push([OPENCODE_ADAPTER, "kilo:background_child_completion_holds_the_root_until_its_wake:background:defaults"]);
 
+SCENARIOS.push(...Object.keys(V2_SCENARIOS).map(scenario => [OPENCODE_ADAPTER, scenario]));
+
 const report = {};
 for (const [assetPath, scenario] of SCENARIOS) {
   const watchdog = setTimeout(() => {
     process.stderr.write(`harness watchdog fired: ${scenario}\n`);
     process.exit(3);
   }, 60_000);
-  const { adapterPath, invocations, pids, home } = stage(assetPath, scenario);
+  const { adapterPath, invocations, pids, home, gate } = stage(assetPath, scenario);
   const started = Date.now();
   const previousHome = process.env.HOME;
   const warnings = [];
@@ -1394,7 +1577,9 @@ for (const [assetPath, scenario] of SCENARIOS) {
   if (home !== undefined) process.env.HOME = home;
   const result = scenario.startsWith("pi:")
     ? await runPi(scenario, adapterPath, invocations)
-    : await runOpenCode(scenario, adapterPath);
+    : scenario.startsWith("opencode2:")
+      ? await runOpenCodeV2(scenario, adapterPath, gate)
+      : await runOpenCode(scenario, adapterPath);
   process.env.HOME = previousHome;
   console.warn = previousWarn;
   const runningPids = await waitForPidsToExit(pids());

@@ -49,8 +49,8 @@ up to 24 hours. It is excluded from running results, then the next ingest sweep
 removes it without emitting a synthetic removal event.
 
 An empty session ID is different: `normalize` returns it as forward-only, so the event
-reaches sinks but cannot enter the ledger. OpenCode's load-time event uses this path so consumers can
-update a terminal row before a conversation ID becomes available.
+reaches sinks but cannot enter the ledger. OpenCode 1.x and Kilo use this path on plugin
+load so consumers can update a terminal row before a conversation ID becomes available.
 
 Foreground bindings replace one another within the same agent, PID, process start
 time, terminal, tmux pane, and remote-host context. The host is not compared, for the same
@@ -93,6 +93,10 @@ reach the ledger and sinks. Selection is navigation, not an exclusive-session li
 boundary. The backend plugin does not observe ordinary session-picker navigation; accurate
 display selection would require a separate TUI integration. See the
 [external identity and navigation evidence](reference/agent-hook-events.md#opencode-selection-is-navigation).
+OpenCode 2.x reports the server PID and session directory, but no client navigation identity.
+Plugin unload withdraws the live row without deleting the session; subsequent activity
+in the same server process can restore it. A delivered user prompt preserves the phase
+of a live row or starts one at the adapter's current phase if the ledger was reset.
 
 **Droid task children:** a child `SessionStart` whose `calling_session_id` differs from its own
 `session_id` (verified against a local capture, 2026-10-06, droid 0.218.2) attaches to that
@@ -394,8 +398,10 @@ waits, consumer lookup, delivery, convergence and health recording all use its r
 time, and delivery stops 100 ms before it so the sink state and health writes still fit.
 Error reporting cannot restart a wait after the budget expires. Deliveries skipped for
 lack of budget are reported as health problems when the remaining time permits persistence.
-Stalled stdin or filesystem operations still rely on
-the host's outer timeout. The OpenCode and Pi adapters retain at most 32 pending ingest calls.
+Stalled stdin or filesystem operations still rely on the host's outer timeout.
+The OpenCode 1.x, Kilo and Pi adapters retain at most 32 pending ingest calls. OpenCode 2.x
+waits for the hooks from one event to finish before consuming the next event, so a busy
+queue does not drop a turn increment or a deletion.
 
 ## Privacy and failures
 

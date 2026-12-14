@@ -4,16 +4,18 @@ use crate::children::{
     with_child,
 };
 use crate::details::{
-    DetailKind, Details, EventTraits, Transition, child_activity, kept_session, merged_activity,
-    merged_session, running_children, subagent_count,
+    DetailKind, Details, EventTraits, HookScope, Transition, child_activity, kept_session,
+    merged_activity, merged_session, running_children, subagent_count,
 };
-use crate::lifecycle::{ChildClaim, SessionContext};
+use crate::lifecycle::{ChildClaim, OPENCODE_PLUGIN_UNLOADED, SessionContext};
 use crate::persistence::{
     LockGuard, json_record_paths, read_json_file, read_json_records, write_json_private,
     write_private_atomic,
 };
 use crate::processes::{ProcessLiveness, Timestamp};
-use crate::protocol::{Activity, Consumer, Phase, ProcessIdentity, SessionIdentity, StatusEvent};
+use crate::protocol::{
+    Activity, Agent, Consumer, Phase, ProcessIdentity, SessionIdentity, StatusEvent,
+};
 use crate::sinks::{SinkState, SinkStates, claim_due_retries};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -99,6 +101,8 @@ struct StoredStatusWire {
     retired: bool,
     #[serde(default)]
     own_phase: Option<Phase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    move_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     children: Children,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -111,6 +115,7 @@ struct StoredStatusWire {
 struct StoredStatus {
     status: StatusEvent,
     own_phase: Phase,
+    move_seq: Option<u64>,
     children: Children,
     held: bool,
     parallel: bool,
@@ -124,6 +129,7 @@ impl From<StoredStatusWire> for StoredStatus {
             .unwrap_or_else(|| profile(wire.status.agent).event_source == EventSource::OpenCode);
         Self {
             own_phase: wire.own_phase.unwrap_or(wire.status.phase),
+            move_seq: wire.move_seq,
             children: wire.children,
             held: wire.held,
             status: wire.status,
@@ -134,12 +140,19 @@ impl From<StoredStatusWire> for StoredStatus {
 }
 
 impl StoredStatus {
+    fn is_withdrawn(&self) -> bool {
+        self.retired
+            && self.status.agent == Agent::Opencode
+            && self.status.event == OPENCODE_PLUGIN_UNLOADED
+    }
+
     fn write(&self, path: &Path) -> io::Result<()> {
         let wire = StoredStatusWire {
             status: self.status.clone(),
             parallel: Some(self.parallel),
             retired: self.retired,
             own_phase: Some(self.own_phase),
+            move_seq: self.move_seq,
             children: self.children.clone(),
             held: self.held,
         };
@@ -289,7 +302,8 @@ impl StatusStore {
                 let current = previous.filter(|stored| !stored.retired).cloned();
                 return self.ingest_annotation(current, signals, snapshot, liveness);
             }
-            DetailKind::Refresh => {
+            DetailKind::RefreshOrCreate if previous.is_none_or(StoredStatus::is_withdrawn) => {}
+            DetailKind::Refresh | DetailKind::RefreshOrCreate => {
                 let (target, update) =
                     refreshed_target(&snapshot.records, event, previous, signals);
                 return self.store_update(event, target.as_ref(), update, snapshot, liveness);
@@ -352,6 +366,9 @@ impl StatusStore {
         snapshot: StatusSnapshot,
         liveness: &(impl ProcessLiveness + ?Sized),
     ) -> io::Result<IngestSessionOutcome> {
+        if !matches_session_location(event, previous, signals) {
+            return self.store_update(event, previous, None, snapshot, liveness);
+        }
         let SessionDisposition::Store(mode) = session_disposition(event, previous, signals.context)
         else {
             // Ingest is the only sweeper, so a hook for a retired binding still owes the
@@ -386,6 +403,10 @@ impl StatusStore {
                 && let Some(previous) = previous
             {
                 previous.own_phase
+            } else if matches!(signals.context, SessionContext::Relocated(_))
+                && let Some(previous) = previous.filter(|stored| !stored.retired)
+            {
+                previous.own_phase
             } else {
                 event.phase
             };
@@ -405,7 +426,11 @@ impl StatusStore {
             from_child,
             signals,
         );
-        self.persist_session(event, own_phase, children, mode.is_parallel())?;
+        let move_seq = match signals.context {
+            SessionContext::Relocated(seq) => Some(seq),
+            _ => previous.and_then(|stored| stored.move_seq),
+        };
+        self.persist_session(event, own_phase, children, mode.is_parallel(), move_seq)?;
         let retired = Self::reconcile_existing_records(
             Some(event),
             snapshot.records,
@@ -567,10 +592,12 @@ impl StatusStore {
         own_phase: Phase,
         children: Children,
         parallel: bool,
+        move_seq: Option<u64>,
     ) -> io::Result<()> {
         let stored = StoredStatus {
             status: event.clone(),
             own_phase,
+            move_seq,
             children,
             held: false,
             parallel,
@@ -948,7 +975,7 @@ fn refreshed(
     event: &StatusEvent,
     signals: &IngestSignals<'_>,
 ) -> Option<ChildUpdate> {
-    let mut next = annotated(stored, signals.details, &signals.traits);
+    let mut next = merge_details(stored, signals.details, &signals.traits);
     if next.status == stored.status {
         return None;
     }
@@ -1018,6 +1045,7 @@ fn attach_child(
         stored: StoredStatus {
             status: child_labelled(&status, event),
             own_phase: root.own_phase,
+            move_seq: root.move_seq,
             children,
             held,
             parallel: root.parallel,
@@ -1028,28 +1056,35 @@ fn attach_child(
 }
 
 fn annotated(stored: &StoredStatus, details: &Details, traits: &EventTraits) -> StoredStatus {
-    let traits = EventTraits {
-        turn_start: false,
-        ..*traits
-    };
+    merge_details(
+        stored,
+        details,
+        &EventTraits {
+            turn_start: false,
+            ..*traits
+        },
+    )
+}
+
+fn merge_details(stored: &StoredStatus, details: &Details, traits: &EventTraits) -> StoredStatus {
     let mut status = stored.status.clone();
     status.session = merged_session(
         &status.session,
         Some(&stored.status.session),
         details,
-        &traits,
+        traits,
     );
     status.activity = merged_activity(
         Some(&stored.status.activity),
         details,
-        &traits,
+        traits,
         Transition::steady(stored.own_phase),
         Transition::steady(stored.status.phase),
         subagent_count(
             profile(status.agent).subagent_source,
             &stored.children,
             Some(&stored.status.activity),
-            &traits,
+            traits,
         ),
     );
     StoredStatus {
@@ -1217,6 +1252,27 @@ fn root_children(
     }
 }
 
+fn matches_session_location(
+    event: &StatusEvent,
+    previous: Option<&StoredStatus>,
+    signals: &IngestSignals<'_>,
+) -> bool {
+    match signals.context {
+        SessionContext::Relocated(seq) => previous
+            .and_then(|stored| stored.move_seq)
+            .is_none_or(|current| seq > current),
+        SessionContext::Withdrawn => previous.is_some_and(|stored| {
+            !stored.retired && stored.status.session.cwd == event.session.cwd
+        }),
+        _ => {
+            signals.traits.scope != HookScope::OpenCodeServer
+                || previous.is_none_or(|stored| {
+                    stored.move_seq.is_none() || stored.status.session.cwd == event.session.cwd
+                })
+        }
+    }
+}
+
 fn session_disposition(
     event: &StatusEvent,
     previous: Option<&StoredStatus>,
@@ -1226,17 +1282,19 @@ fn session_disposition(
         context,
         SessionContext::Selected | SessionContext::SelectedParallel
     );
-    if previous.is_some_and(|stored| stored.retired) && !resume {
+    if previous.is_some_and(|stored| stored.retired && !stored.is_withdrawn()) && !resume {
         return SessionDisposition::Ignore;
     }
-    let parallel = matches!(context, SessionContext::SelectedParallel)
-        || !resume
-            && (previous.is_some_and(|stored| stored.parallel)
-                || (previous.is_none() && matches!(context, SessionContext::Background))
-                || matches!(
-                    context,
-                    SessionContext::Parallel | SessionContext::StartedParallel
-                ));
+    let parallel = matches!(
+        context,
+        SessionContext::SelectedParallel | SessionContext::Relocated(_) | SessionContext::Withdrawn
+    ) || !resume
+        && (previous.is_some_and(|stored| stored.parallel)
+            || (previous.is_none() && matches!(context, SessionContext::Background))
+            || matches!(
+                context,
+                SessionContext::Parallel | SessionContext::StartedParallel
+            ));
     SessionDisposition::Store(if parallel {
         StoreMode::Parallel
     } else {

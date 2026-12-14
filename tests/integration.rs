@@ -1314,6 +1314,29 @@ fn iterm_takes_precedence_over_wezterm_when_kitty_absent() {
 }
 
 #[test]
+fn server_environment_checks_the_session_repository_without_probing_tmux() {
+    let source = FakeEnvSource::new()
+        .with_var("TMUX_PANE", "%3")
+        .with_var("ITERM_SESSION_ID", "server-tab")
+        .with_command(
+            "git",
+            &["-C", "/work/other", "rev-parse", "--show-toplevel"],
+            "/work/other",
+        )
+        .with_command(
+            "git",
+            &["-C", "/work/other", "rev-parse", "--abbrev-ref", "HEAD"],
+            "other-branch",
+        );
+    let env = environment::gather_server_environment(&source, "/work/other".to_string());
+    let git = env.git.unwrap();
+    assert_eq!(git.repo.as_deref(), Some("other"));
+    assert_eq!(git.branch.as_deref(), Some("other-branch"));
+    assert_eq!(source.calls_to("tmux"), 0);
+    assert_eq!((env.terminal, env.tmux), (None, None));
+}
+
+#[test]
 fn no_terminal_env_vars_means_no_terminal_identity() {
     let env = FakeEnvSource::new();
     let gathered = environment::gather_environment(&env, "/tmp".into());
@@ -3411,6 +3434,81 @@ fn opencode_adapter_stdin_shape_normalizes_with_its_explicit_cwd() {
     assert_eq!(event.phase, Phase::Working);
     assert_eq!(event.session.id, "opencode-session");
     assert_eq!(event.session.cwd, "/tmp/opencode-project");
+}
+
+#[test]
+fn opencode_v2_delivered_turns_agree_in_polling_and_the_sink() {
+    let store = store();
+    let consumers = juggler_with_sink();
+    let process = test_process();
+    let liveness = FakeProcessLookup::with_owner(process.clone());
+    liveness.set_alive(process.pid, &process.started_at);
+    let client = RecordingHttpClient::default();
+    let ctx = ingest::IngestContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &client,
+        now: crate::processes::Timestamp::now(),
+    };
+    let env = environment::gather_environment(
+        &FakeEnvSource::new()
+            .with_var("ITERM_SESSION_ID", "server-launch-tab")
+            .with_var("TMUX_PANE", "%42"),
+        "/server".into(),
+    );
+    let native = r#"{"session_id":"root","cwd":"/work/repo","server_managed":true,"phase":"idle"}"#;
+    let steps = [
+        ("session.created", Phase::Idle, 0),
+        ("session.status.busy", Phase::Working, 0),
+        ("session.inbox.delivered", Phase::Working, 1),
+        ("session.status.busy", Phase::Working, 1),
+        ("permission.asked", Phase::Permission, 1),
+        ("tui.session.select", Phase::Permission, 1),
+        ("session.inbox.delivered", Phase::Permission, 2),
+        ("session.status.busy", Phase::Working, 2),
+        ("session.compaction.started", Phase::Compacting, 2),
+        ("session.idle", Phase::Idle, 2),
+    ];
+    for (index, (event, phase, turns)) in steps.into_iter().enumerate() {
+        ingest::handle_ingest(&ctx, Agent::Opencode, event, native, &env, 1);
+        let sessions = store.sessions_envelope(&liveness).sessions;
+        let [status] = sessions.as_slice() else {
+            panic!("expected exactly one session after {event}: {sessions:?}");
+        };
+        assert_eq!(status.phase, phase, "{event}");
+        assert_eq!(status.activity.turns, turns, "{event}");
+        assert_eq!(status.session.cwd, "/work/repo");
+        assert_eq!(status.process.as_ref(), Some(&process));
+        assert_eq!((&status.terminal, &status.tmux), (&None, &None));
+        assert_eq!(
+            client.bodies()[index],
+            serde_json::to_value(status).unwrap()
+        );
+    }
+
+    ingest::handle_ingest(&ctx, Agent::Opencode, "session.deleted", native, &env, 1);
+    assert_eq!(
+        store.sessions_envelope(&liveness).sessions,
+        [] as [StatusEvent; 0]
+    );
+    assert_eq!(client.bodies()[steps.len()]["running"], false);
+
+    let legacy = normalize(
+        Agent::Opencode,
+        "session.status.busy",
+        r#"{"session_id":"legacy","cwd":"/work/repo"}"#,
+        &env,
+        Some(process),
+    )
+    .unwrap()
+    .into_event()
+    .unwrap();
+    assert_eq!(
+        legacy.terminal.unwrap().session_id.as_deref(),
+        Some("server-launch-tab")
+    );
+    assert_eq!(legacy.tmux.unwrap().pane.as_deref(), Some("%42"));
 }
 
 #[test]

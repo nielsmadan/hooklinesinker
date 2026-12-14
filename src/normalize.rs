@@ -1,9 +1,10 @@
 use crate::agents::{EventSource, SubagentSource, profile};
 use crate::details::{
-    DetailKind, Details, EventTraits, Field, effort_field, percent_field, problem_token, text_field,
+    DetailKind, Details, EventTraits, Field, HookScope, effort_field, percent_field, problem_token,
+    text_field,
 };
 use crate::events::{DetailRole, EventAction, EventLookup, native_event_lookup, native_event_role};
-use crate::lifecycle::subagent_id;
+use crate::lifecycle::{OPENCODE_PLUGIN_UNLOADED, subagent_id};
 use crate::processes::now_rfc3339;
 use crate::protocol::{
     Activity, Agent, GitIdentity, PROTOCOL_VERSION, Phase, ProcessIdentity, SessionIdentity,
@@ -220,6 +221,11 @@ fn read_traits(
     EventTraits {
         kind,
         turn_start: role == DetailRole::TurnStart,
+        scope: if agent == Agent::Opencode && server_directory(native).is_some() {
+            HookScope::OpenCodeServer
+        } else {
+            HookScope::Standard
+        },
         preserve_permission: matches!(agent, Agent::Devin | Agent::Copilot)
             && matches!(role, DetailRole::ToolStart | DetailRole::ToolEnd),
         subagent_origin: !matches!(agent, Agent::Devin | Agent::Copilot | Agent::Cursor)
@@ -236,6 +242,7 @@ enum MappedAction {
     Remove,
     Annotate,
     Refresh,
+    RefreshOrCreate(Phase),
     Ignore,
     Unrecognized,
 }
@@ -313,6 +320,9 @@ fn map_event(
                 }
                 "session.status.offline" if agent == Agent::Kilo => Update(Phase::Working),
                 "session.status.scheduled" if agent == Agent::Kilo => Update(Phase::Idle),
+                "session.compaction.started" if agent == Agent::Opencode => {
+                    Update(Phase::Compacting)
+                }
                 "session.compacted" => Update(Phase::Compacting),
                 "session.deleted" | "server.instance.disposed" => Remove,
                 _ => Unrecognized,
@@ -501,6 +511,75 @@ pub(crate) fn effective_hook_cwd(
         .map_or(launch_cwd, str::to_string)
 }
 
+fn server_directory(input: &serde_json::Value) -> Option<&str> {
+    (input
+        .get("server_managed")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true))
+    .then(|| {
+        input
+            .get("cwd")
+            .and_then(serde_json::Value::as_str)
+            .filter(|cwd| std::path::Path::new(cwd).is_absolute())
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn opencode_server_cwd(agent: Agent, input: &str) -> Option<String> {
+    if agent != Agent::Opencode {
+        return None;
+    }
+    let input = serde_json::from_str(input).ok()?;
+    server_directory(&input).map(str::to_string)
+}
+
+fn map_server_event(
+    event: &str,
+    input: &serde_json::Value,
+) -> io::Result<Option<(MappedAction, DetailRole)>> {
+    use MappedAction::{RefreshOrCreate, Remove, Update};
+    Ok(Some(match event {
+        "session.inbox.delivered" | "session.moved" => {
+            let phase = input
+                .get("phase")
+                .and_then(|value| Phase::deserialize(value).ok())
+                .filter(|phase| *phase != Phase::Unknown)
+                .ok_or_else(|| {
+                    invalid_native_event(": OpenCode delivery or move requires a phase")
+                })?;
+            if event == "session.inbox.delivered" {
+                (RefreshOrCreate(phase), DetailRole::TurnStart)
+            } else {
+                (Update(phase), DetailRole::Plain)
+            }
+        }
+        OPENCODE_PLUGIN_UNLOADED => (Remove, DetailRole::Plain),
+        "session.execution.interrupted" => (Update(Phase::Idle), DetailRole::Plain),
+        _ => return Ok(None),
+    }))
+}
+
+fn session_cwd(
+    agent: Agent,
+    input: &serde_json::Value,
+    native_cwd: Option<String>,
+    server_cwd: Option<&str>,
+    env: &HookEnvironment,
+) -> String {
+    capped(server_cwd.map_or_else(
+        || match agent {
+            Agent::Cursor => {
+                effective_hook_cwd(agent, &input.to_string(), env.cwd.clone(), Some(&env.cwd))
+            }
+            Agent::Antigravity => {
+                effective_hook_cwd(agent, &input.to_string(), env.cwd.clone(), None)
+            }
+            _ => native_cwd.unwrap_or_else(|| env.cwd.clone()),
+        },
+        str::to_string,
+    ))
+}
+
 pub(crate) fn normalize(
     agent: Agent,
     event: &str,
@@ -532,13 +611,20 @@ pub(crate) fn normalize(
     let native = NativeEvent::deserialize(&input)
         .map_err(|_| invalid_native_event(": a known field has the wrong type"))?;
 
-    let (mut action, role) = map_event(
-        agent,
-        event,
-        native.tool_name.as_deref(),
-        native.notification_type.as_deref(),
-        native.background_work,
-    );
+    let server_cwd = server_directory(&input).filter(|_| agent == Agent::Opencode);
+    let mapped = server_cwd
+        .map(|_| map_server_event(event, &input))
+        .transpose()?
+        .flatten();
+    let (mut action, role) = mapped.unwrap_or_else(|| {
+        map_event(
+            agent,
+            event,
+            native.tool_name.as_deref(),
+            native.notification_type.as_deref(),
+            native.background_work,
+        )
+    });
     if agent == Agent::Antigravity && event == "Stop" {
         let idle = input
             .get("fullyIdle")
@@ -552,23 +638,28 @@ pub(crate) fn normalize(
         MappedAction::Update(phase) => (phase, true, DetailKind::Status),
         MappedAction::Annotate => (Phase::Unknown, true, DetailKind::Annotation),
         MappedAction::Refresh => (Phase::Unknown, true, DetailKind::Refresh),
+        MappedAction::RefreshOrCreate(phase) => (phase, true, DetailKind::RefreshOrCreate),
         MappedAction::Remove => (Phase::Idle, false, DetailKind::Status),
     };
     let details = read_details(agent, event, &input, phase, role);
     let traits = read_traits(agent, &input, kind, role);
 
     let session_id = capped(native.session_id.unwrap_or_default());
-    let cwd = capped(if agent == Agent::Cursor {
-        effective_hook_cwd(agent, &input.to_string(), env.cwd.clone(), Some(&env.cwd))
-    } else if agent == Agent::Antigravity {
-        effective_hook_cwd(agent, &input.to_string(), env.cwd.clone(), None)
-    } else {
-        native.cwd.unwrap_or_else(|| env.cwd.clone())
-    });
+    let cwd = session_cwd(agent, &input, native.cwd, server_cwd, env);
     let host = process
         .as_ref()
         .map_or_else(|| env.host.clone(), |p| p.host.clone());
     let binding_id = binding_id(agent, &session_id, &host, process.as_ref());
+    let (terminal, tmux) = if server_cwd.is_some() {
+        (None, None)
+    } else {
+        (env.terminal.clone(), env.tmux.clone())
+    };
+    let git = if server_cwd.is_none() || (!cwd.is_empty() && env.cwd == cwd) {
+        env.git.clone()
+    } else {
+        None
+    };
 
     let status = StatusEvent {
         protocol: PROTOCOL_VERSION,
@@ -588,9 +679,9 @@ pub(crate) fn normalize(
             permission_mode: None,
         },
         process,
-        terminal: env.terminal.clone(),
-        tmux: env.tmux.clone(),
-        git: env.git.clone(),
+        terminal,
+        tmux,
+        git,
         remote_host: env.remote_host.clone(),
         activity: Activity::default(),
     };
@@ -1175,6 +1266,8 @@ mod tests {
             (Agent::Kimi, "UserPromptSubmit", false),
             (Agent::Pi, "agent_start", true),
             (Agent::Pi, "session_compact_working", false),
+            (Agent::Opencode, "session.status.busy", false),
+            (Agent::Kilo, "session.status.busy", false),
             (Agent::Claude, "PreToolUse", false),
             (Agent::Claude, "Stop", false),
         ] {

@@ -105,7 +105,7 @@ only on `StopFailure`.
 | Qwen | `model`, `permission_mode`, `tool_name`, `StopFailure.error`, `Stop.context_usage` (a fraction, scaled to a percentage) |
 | Kimi | `model`, `session_title`, `tool_name`, `StopFailure.error_type`, `Interrupt` as problem `interrupted` |
 | Pi | the adapter's `model`, `effort`, `session_title`, `context_percent` and `problem` keys; a JSON `null` clears every one but `problem` |
-| OpenCode | none; the V1 adapter does not load on OpenCode 2.x, and `session.status.busy` repeats on retry and after a permission, so it is no turn start. `activity.turns` stays 0 until the V2 adapter port maps a real prompt event to a turn start |
+| OpenCode | On 2.x, a delivered user prompt in a root session increments `activity.turns` without changing the phase. On 1.x the count stays 0: a busy event can also be a retry or the end of a permission wait. |
 
 Codex's hook payload omits the session name. On each root hook, ingestion looks up the
 session ID in `$CODEX_HOME/session_index.jsonl` (default `~/.codex/session_index.jsonl`)
@@ -247,8 +247,14 @@ Marked content that differs from the current template is drifted and can be
 reconciled; uninstall deletes it only when its marker matches this protocol.
 The named legacy Juggler adapter files are also removed during reconciliation.
 
-OpenCode emits a synthetic `session.created` on plugin load with directory but
-no session ID, including when resuming. Its listener validates dynamic objects,
+### OpenCode
+
+One generated plugin supports both OpenCode 1.x and 2.x. Use `hooklinesinker hooks install
+--agent opencode` to install or refresh it at the same path for either version.
+
+**OpenCode 1.x and Kilo** use the `server` entry point. The adapter emits a synthetic
+`session.created` on load with the directory but no session ID, including when resuming.
+Its listener validates dynamic objects,
 selects the first valid session ID, and expands `session.status` with its status
 suffix before invoking ingest. It forwards only ID and directory metadata, and serializes
 invocations to preserve arrival order. `tui.session.select` forwards explicit selection
@@ -281,6 +287,28 @@ the root reports it `working`; the root's own status, `session.idle`, `session.e
 working and its next idle settles it. A child's permission still surfaces on a held root. Deleting a child session
 re-resolves and re-emits its root's phase (a deletion is not a completion, so it releases an
 unheld root to idle); deleting a root forgets every descendant and emits one `session.deleted`.
+
+**OpenCode 2.x** uses `setup` to subscribe to location-scoped events. Execution start
+reports working; success, failure and interruption settle the session unless another
+member of the tree is still active. An interruption that settles the root is labeled
+`session.execution.interrupted`, not `session.error`. Permissions take precedence over
+compaction and execution. Resumed children are linked to their stored root before
+reporting activity. Forks are independent roots, and a move updates the same binding's
+project location. Explicit selection keeps the current phase.
+
+Each delivered root user prompt adds one to the binding's turn count. Enqueueing alone,
+cancelled prompts, synthetic messages, child prompts and status changes do not count.
+If the adapter missed an enqueue, it checks the delivered ID and message type in the
+host's active context. It does not backfill completed turns or forward message text.
+
+The 2.x listener waits for each hook before reading the next event. On unload the
+plugin withdraws the rows it still owns with `session.plugin.unloaded`; activity after
+an in-process reload can restore those bindings and their counts. `session.deleted`
+reports an actual deletion. Each row keeps the server process identity and the
+session's directory and Git metadata. A shared server can serve several clients, so
+its own terminal and tmux environment is not used for navigation.
+
+### Pi
 
 Pi queues hooks serially and suppresses sessions whose `hasUI` is false. Session starts
 forward their native `reason` so resumes can reactivate retired bindings; new and fork

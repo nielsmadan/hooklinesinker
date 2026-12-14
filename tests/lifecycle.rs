@@ -354,13 +354,21 @@ impl ProcessLookup for Owner {
     }
 }
 
-type AfterPost = Box<dyn FnOnce() + Send>;
+type PostCallback = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
-struct Sink(Mutex<Vec<Value>>, Mutex<Option<AfterPost>>);
+struct Sink(
+    Mutex<Vec<Value>>,
+    Mutex<Option<PostCallback>>,
+    Mutex<Option<PostCallback>>,
+);
 
 impl HttpClient for Sink {
     fn post_json(&self, _: &str, body: &[u8], _: std::time::Duration) -> Result<u16, String> {
+        let before = self.2.lock().unwrap().take();
+        if let Some(before) = before {
+            before();
+        }
         self.0
             .lock()
             .unwrap()
@@ -837,6 +845,106 @@ fn opencode_preserves_independent_sessions_and_selection_preserves_phase() {
         "selected-a"
     );
     assert_eq!(fixture.bodies().last().unwrap()["running"], false);
+}
+
+#[test]
+fn opencode_v2_counts_a_delivery_that_arrives_after_the_ledger_is_reset() {
+    let fixture = Fixture::new();
+    let input =
+        json!({"session_id":"root","cwd":"/work/a","server_managed":true,"phase":"working"});
+    fixture.send(Agent::Opencode, "session.status.busy", &input);
+    assert_eq!(fixture.store.reset(&fixture.owner).unwrap().removed, 1);
+    fixture.send(Agent::Opencode, "session.inbox.delivered", &input);
+
+    let sessions = fixture.store.running(&fixture.owner).unwrap();
+    let [status] = sessions.as_slice() else {
+        panic!("expected one session: {sessions:?}");
+    };
+    assert_eq!(status.phase, Phase::Working);
+    assert_eq!(status.activity.turns, 1);
+    assert_eq!(fixture.bodies()[1], serde_json::to_value(status).unwrap());
+}
+
+#[test]
+fn opencode_v2_withdraws_only_the_current_location_and_can_resume_after_reload() {
+    let fixture = Fixture::new();
+    let source = json!({"session_id":"root","cwd":"/work/a","server_managed":true,"phase":"working","move_seq":11});
+    let destination = json!({"session_id":"root","cwd":"/work/b","server_managed":true,"phase":"working","move_seq":12});
+    fixture.send(Agent::Opencode, "session.status.busy", &source);
+    fixture.send(Agent::Opencode, "session.inbox.delivered", &source);
+    fixture.send(Agent::Opencode, "session.moved", &destination);
+    fixture.send(Agent::Opencode, "session.moved", &source);
+    fixture.send(Agent::Opencode, "session.idle", &source);
+    fixture.send(Agent::Opencode, "session.plugin.unloaded", &source);
+
+    let bodies = fixture.bodies();
+    assert_eq!(bodies.len(), 3);
+    let moved = &bodies[2];
+    assert_eq!(moved["bindingId"], bodies[1]["bindingId"]);
+    assert_eq!(moved["session"]["cwd"], "/work/b");
+    assert_eq!(moved["phase"], "working");
+    assert_eq!(moved["activity"]["turns"], 1);
+    assert_eq!(fixture.ids(), ["root"]);
+
+    fixture.send(Agent::Opencode, "session.plugin.unloaded", &destination);
+    assert_eq!(fixture.ids(), [] as [String; 0]);
+    assert_eq!(fixture.bodies()[3]["running"], false);
+    fixture.send(Agent::Opencode, "session.inbox.delivered", &destination);
+    let resumed = &fixture.bodies()[4];
+    assert_eq!(resumed["bindingId"], moved["bindingId"]);
+    assert_eq!(resumed["running"], true);
+    assert_eq!(resumed["phase"], "working");
+    assert_eq!(resumed["activity"]["turns"], 2);
+    assert_eq!(fixture.ids(), ["root"]);
+
+    fixture.send(Agent::Opencode, "session.deleted", &destination);
+    fixture.send(Agent::Opencode, "session.idle", &destination);
+    assert_eq!(fixture.ids(), [] as [String; 0]);
+    assert_eq!(fixture.bodies().len(), 6);
+    assert_eq!(fixture.bodies()[5]["event"], "session.deleted");
+}
+
+#[test]
+fn opencode_v2_sink_converges_when_a_source_withdrawal_arrives_after_the_move() {
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    let source = json!({"session_id":"root","cwd":"/work/a","server_managed":true});
+    let destination = json!({"session_id":"root","cwd":"/work/b","server_managed":true,"phase":"working","move_seq":5});
+    fixture.send(Agent::Opencode, "session.status.busy", &source);
+    let (arrived, wait_for_withdrawal) = channel();
+    let (release, wait_for_move) = channel();
+    *fixture.sink.2.lock().unwrap() = Some(Box::new(move || {
+        arrived.send(()).unwrap();
+        wait_for_move.recv_timeout(Duration::from_secs(2)).unwrap();
+    }));
+    std::thread::scope(|scope| {
+        scope.spawn(|| fixture.send(Agent::Opencode, "session.plugin.unloaded", &source));
+        wait_for_withdrawal
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        fixture.send(Agent::Opencode, "session.moved", &destination);
+        release.send(()).unwrap();
+    });
+
+    let bodies = fixture.bodies();
+    assert_eq!(
+        bodies
+            .iter()
+            .map(|body| body["event"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "session.status.busy",
+            "session.moved",
+            "session.plugin.unloaded",
+            "resend:session.moved",
+        ]
+    );
+    assert_eq!(bodies[2]["running"], false);
+    assert_eq!(bodies[3]["session"]["cwd"], "/work/b");
+    assert_eq!(bodies[3]["phase"], "working");
+    assert_eq!(bodies[3]["running"], true);
 }
 
 #[test]

@@ -37,12 +37,21 @@ pub(crate) enum DetailKind {
     Status,
     Annotation,
     Refresh,
+    RefreshOrCreate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum HookScope {
+    #[default]
+    Standard,
+    OpenCodeServer,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EventTraits {
     pub kind: DetailKind,
     pub turn_start: bool,
+    pub scope: HookScope,
     pub preserve_permission: bool,
     pub subagent_origin: bool,
     pub live_background_children: Option<u32>,

@@ -4,6 +4,8 @@ use crate::normalize::capped;
 use crate::protocol::Agent;
 use std::io;
 
+pub(crate) const OPENCODE_PLUGIN_UNLOADED: &str = "session.plugin.unloaded";
+
 #[derive(Clone, Copy)]
 pub(crate) enum SessionContext {
     Foreground,
@@ -12,6 +14,8 @@ pub(crate) enum SessionContext {
     StartedParallel,
     Selected,
     SelectedParallel,
+    Relocated(u64),
+    Withdrawn,
 }
 
 // These fields only hint at a session's role. Reading them leniently keeps a wrongly typed
@@ -127,7 +131,7 @@ impl SessionContext {
     pub(crate) const fn in_shared_process(self) -> Self {
         match self {
             Self::Selected | Self::SelectedParallel => Self::SelectedParallel,
-            Self::StartedParallel => Self::StartedParallel,
+            Self::StartedParallel | Self::Relocated(_) | Self::Withdrawn => self,
             _ => Self::Parallel,
         }
     }
@@ -146,10 +150,24 @@ impl SessionContext {
                     },
                 )
             }
-            EventSource::OpenCode => Ok(if event == "tui.session.select" {
-                Self::SelectedParallel
-            } else {
-                Self::Background
+            EventSource::OpenCode => Ok(match (agent, event) {
+                (_, "tui.session.select") => Self::SelectedParallel,
+                (Agent::Opencode, "session.moved") => {
+                    let hints = Hints::parse(input).map_err(invalid)?;
+                    let seq = hints
+                        .0
+                        .get("move_seq")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "OpenCode move requires a sequence",
+                            )
+                        })?;
+                    Self::Relocated(seq)
+                }
+                (Agent::Opencode, OPENCODE_PLUGIN_UNLOADED) => Self::Withdrawn,
+                _ => Self::Background,
             }),
             EventSource::Native => {
                 let hints = Hints::parse(input).map_err(invalid)?;

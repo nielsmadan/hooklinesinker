@@ -1,7 +1,7 @@
 use crate::agents::{ChildTracking, profile};
 use crate::children::ChildEvent;
 use crate::consumers::ConsumerStore;
-use crate::details::{Details, EventTraits};
+use crate::details::{Details, EventTraits, HookScope};
 use crate::lifecycle::{ChildClaim, SessionContext, awaits_user, clears_children};
 use crate::normalize::{HookEnvironment, Normalized, canonical_native_input, normalize};
 use crate::processes::ProcessLookup;
@@ -149,7 +149,7 @@ pub(crate) fn handle_normalized(
 ) -> IngestOutcome {
     let store = ctx.store;
     let mut forwarded: Option<StatusEvent> = None;
-    let mut stored = false;
+    let mut convergence_needed = false;
     let mut problems: Vec<HealthProblem> = Vec::new();
     let mut retired = SweepOutcome::default();
     let mut swept_with_ingest = false;
@@ -182,7 +182,7 @@ pub(crate) fn handle_normalized(
             )?;
             if session_outcome.forward {
                 forwarded = Some(status_event);
-                stored = true;
+                convergence_needed = needs_convergence(agent, traits.scope);
             }
             retired = session_outcome.retired;
             swept_with_ingest = true;
@@ -226,7 +226,8 @@ pub(crate) fn handle_normalized(
     let deadline = delivery_deadline(store);
     let fan_out = fan_out_to_sinks(ctx, forwarded.as_ref(), swept, deadline);
     problems.extend(fan_out.problems);
-    if needs_convergence(agent, stored, fan_out.had_consumers)
+    if convergence_needed
+        && fan_out.had_consumers
         && let Some(sent) = forwarded.as_ref()
     {
         problems.extend(converge_on_stored_status(ctx, sent, deadline));
@@ -308,11 +309,10 @@ fn record_session(
         .ingest_session(status_event, &signals, ctx.liveness)
 }
 
-fn needs_convergence(agent: Agent, stored: bool, had_consumers: bool) -> bool {
-    stored
-        && had_consumers
-        && (agent == Agent::Cursor
-            || !matches!(profile(agent).child_tracking, ChildTracking::Untracked))
+fn needs_convergence(agent: Agent, scope: HookScope) -> bool {
+    scope == HookScope::OpenCodeServer
+        || agent == Agent::Cursor
+        || !matches!(profile(agent).child_tracking, ChildTracking::Untracked)
 }
 
 fn resend_labelled(status: &StatusEvent) -> StatusEvent {
@@ -608,21 +608,18 @@ mod tests {
     }
 
     #[test]
-    fn convergence_applies_to_tracked_and_async_start_hosts_after_delivery() {
-        let cases = [
-            (Agent::Droid, true, true, true),
-            (Agent::Droid, true, false, false),
-            (Agent::Droid, false, true, false),
-            (Agent::Claude, true, true, false),
-            (Agent::Cursor, true, true, true),
-            (Agent::Cursor, true, false, false),
-            (Agent::Cursor, false, true, false),
-        ];
-        for (agent, stored, had_consumers, expected) in cases {
+    fn convergence_applies_to_hosts_that_can_deliver_out_of_order() {
+        for (agent, scope, expected) in [
+            (Agent::Droid, HookScope::Standard, true),
+            (Agent::Claude, HookScope::Standard, false),
+            (Agent::Cursor, HookScope::Standard, true),
+            (Agent::Opencode, HookScope::Standard, false),
+            (Agent::Opencode, HookScope::OpenCodeServer, true),
+        ] {
             assert_eq!(
-                needs_convergence(agent, stored, had_consumers),
+                needs_convergence(agent, scope),
                 expected,
-                "{agent:?} stored={stored} had_consumers={had_consumers}"
+                "{agent:?} {scope:?}"
             );
         }
     }

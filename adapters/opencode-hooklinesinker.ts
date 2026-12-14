@@ -18,6 +18,36 @@ const TRACKED_EVENTS = new Set([
   "tui.session.select",
 ]);
 
+const V2_EVENTS = [
+  "session.created",
+  "session.forked",
+  "session.moved",
+  "session.deleted",
+  "session.execution.started",
+  "session.execution.succeeded",
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.compaction.failed",
+  "session.inbox.enqueued",
+  "session.inbox.delivered",
+  "session.inbox.cancelled",
+  "permission.asked",
+  "permission.replied",
+  "tui.session.select",
+];
+
+type SessionRead = (input: { sessionID: string }, options: { signal: AbortSignal }) => Promise<unknown>;
+
+interface V2Context {
+  location: { directory: string; workspaceID?: string };
+  event: {
+    subscribe(options: { types: readonly string[]; signal: AbortSignal }): AsyncIterable<unknown>;
+  };
+  session: { get: SessionRead; context: SessionRead };
+}
+
 interface HostConfig {
   agent: "opencode" | "kilo";
   statuses: Record<string, "idle" | "working">;
@@ -33,27 +63,36 @@ const HOST_CONFIG: HostConfig = JSON.parse("__HOOKLINESINKER_HOST_CONFIG__");
 const HOOK_TIMEOUT_MS = 2000;
 const MAX_PENDING_HOOKS = 32;
 const MAX_TERMINAL_HOOKS = 8;
+const MAX_PENDING_PROMPTS = 256;
 
-interface NativeEvent {
+interface OpenCodeHookFields {
+  cwd: string;
+  server_managed?: true;
+  phase?: TreePhase;
+  move_seq?: number;
+}
+
+interface NativeEvent extends Partial<OpenCodeHookFields> {
   session_id?: string;
-  cwd?: string;
 }
 
 interface HookRequest {
   event: string;
   sessionId?: string;
+  metadata?: Pick<OpenCodeHookFields, "phase" | "move_seq">;
 }
 
 interface HookOptions extends HookRequest {
-  cwd?: string;
+  fields: OpenCodeHookFields;
   timeoutMs?: number;
 }
 
-type TreePhase = "idle" | "working" | "permission";
+type TreePhase = "idle" | "working" | "compacting" | "permission";
 
 interface SessionTree {
   parentOf: Map<string, string>;
   busy: Set<string>;
+  compacting: Set<string>;
   pendingAsks: Map<string, Set<string>>;
 }
 
@@ -67,11 +106,28 @@ const TRUE_VALUES = new Set(["true", "yes", "on", "1", "y"]);
 const PHASE_EVENT: Record<TreePhase, string> = {
   idle: "session.status.idle",
   working: "session.status.busy",
+  compacting: "session.compaction.started",
   permission: "permission.asked",
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function textField(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function sequenceOf(durable: unknown, sessionID: string): number | undefined {
+  if (!isRecord(durable) || durable.aggregateID !== sessionID) return undefined;
+  const { seq } = durable;
+  return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 ? seq : undefined;
+}
+
+function isExecuting(info: Record<string, unknown>): boolean {
+  if (!isRecord(info.time)) return false;
+  const { busy, idle } = info.time;
+  return typeof busy === "number" && (typeof idle !== "number" || busy > idle);
 }
 
 function isHostStatus(value: unknown): value is string {
@@ -91,32 +147,34 @@ function rootOf(tree: SessionTree, sessionId: string): string {
 }
 
 function treePhase(tree: SessionTree, rootId: string): TreePhase {
-  const candidates = new Set<string>([rootId, ...tree.busy, ...tree.pendingAsks.keys()]);
+  const candidates = new Set<string>([rootId, ...tree.busy, ...tree.compacting, ...tree.pendingAsks.keys()]);
   let working = false;
   for (const id of candidates) {
     if (rootOf(tree, id) !== rootId) continue;
     const asks = tree.pendingAsks.get(id);
     if (asks && asks.size > 0) return "permission";
-    if (tree.busy.has(id)) working = true;
+    if (tree.busy.has(id) || tree.compacting.has(id)) working = true;
   }
+  if (tree.compacting.has(rootId)) return "compacting";
   return working ? "working" : "idle";
 }
 
 function descendantsOf(tree: SessionTree, root: string): string[] {
-  const ids = new Set<string>([...tree.parentOf.keys(), ...tree.busy, ...tree.pendingAsks.keys()]);
+  const ids = new Set<string>([...tree.parentOf.keys(), ...tree.busy, ...tree.compacting, ...tree.pendingAsks.keys()]);
   return [...ids].filter((id) => id !== root && rootOf(tree, id) === root);
 }
 
 function forgetSession(tree: SessionTree, id: string): void {
   tree.parentOf.delete(id);
   tree.busy.delete(id);
+  tree.compacting.delete(id);
   tree.pendingAsks.delete(id);
 }
 
 function runHook({
   event,
   sessionId,
-  cwd,
+  fields,
   timeoutMs = HOOK_TIMEOUT_MS,
 }: HookOptions): Promise<void> {
   return new Promise((resolve) => {
@@ -168,7 +226,7 @@ function runHook({
 
       const native: NativeEvent = {};
       if (sessionId) native.session_id = sessionId;
-      if (cwd) native.cwd = cwd;
+      Object.assign(native, fields);
       child.stdin.end(JSON.stringify(native));
     } catch {
       finish();
@@ -176,30 +234,23 @@ function runHook({
   });
 }
 
-export const HooklinesinkerPlugin = async ({
-  directory,
-}: {
-  directory: string;
-}) => {
+function createAdapter(fields: OpenCodeHookFields, backgroundSubagents: boolean) {
   const knownSessionIds = new Set<string>();
-  const tree: SessionTree = { parentOf: new Map(), busy: new Set(), pendingAsks: new Map() };
+  const tree: SessionTree = {
+    parentOf: new Map(), busy: new Set(), compacting: new Set(), pendingAsks: new Map(),
+  };
   const lastSent = new Map<string, TreePhase>();
   const lastQueued = new Map<string, PhaseRecord>();
   const heldRoots = new Set<string>();
-  const backgroundValue = process.env[HOST_CONFIG.backgroundEnv] ??
-    (HOST_CONFIG.backgroundFallbackEnv ? process.env[HOST_CONFIG.backgroundFallbackEnv] : undefined);
-  const backgroundSubagents = backgroundValue === undefined
-    ? HOST_CONFIG.backgroundDefault
-    : TRUE_VALUES.has(backgroundValue);
   let hookQueue: Promise<void> = Promise.resolve();
   let pendingHooks = 0;
   function queueHook(request: HookRequest, record?: PhaseRecord): Promise<void> {
-    if (pendingHooks >= MAX_PENDING_HOOKS) return Promise.resolve();
+    if (!fields.server_managed && pendingHooks >= MAX_PENDING_HOOKS) return Promise.resolve();
     const queuedAt = Date.now();
     pendingHooks += 1;
     if (record) lastQueued.set(record.root, record);
     const queued = hookQueue.then(() => {
-      const remaining = HOOK_TIMEOUT_MS - (Date.now() - queuedAt);
+      const remaining = fields.server_managed ? HOOK_TIMEOUT_MS : HOOK_TIMEOUT_MS - (Date.now() - queuedAt);
       if (remaining <= 0) {
         if (record && lastQueued.get(record.root) === record) {
           const sent = lastSent.get(record.root);
@@ -208,8 +259,8 @@ export const HooklinesinkerPlugin = async ({
         }
         return Promise.resolve();
       }
-      if (record) lastSent.set(record.root, record.phase);
-      return runHook({ ...request, cwd: directory, timeoutMs: remaining });
+      if (record && lastQueued.has(record.root)) lastSent.set(record.root, record.phase);
+      return runHook({ ...request, fields: { ...fields, ...request.metadata }, timeoutMs: remaining });
     });
     const settledQueue = queued.then(
       () => {},
@@ -240,20 +291,50 @@ export const HooklinesinkerPlugin = async ({
     }
   }
 
+  function forgetRoot(root: string): void {
+    knownSessionIds.delete(root);
+    for (const id of descendantsOf(tree, root)) forgetSession(tree, id);
+    forgetSession(tree, root);
+    lastQueued.delete(root);
+    lastSent.delete(root);
+    heldRoots.delete(root);
+  }
+
+  function endExecution(sessionId: string): void {
+    tree.busy.delete(sessionId);
+    tree.compacting.delete(sessionId);
+    tree.pendingAsks.delete(sessionId);
+  }
+
+  function sendStatus(sessionId: string, incomingPhase: TreePhase, event: string, send: Send): void {
+    const root = rootOf(tree, sessionId);
+    knownSessionIds.add(root);
+    if (sessionId !== root) {
+      sendTreePhase(root, send, true);
+      return;
+    }
+    heldRoots.delete(root);
+    const phase = treePhase(tree, root);
+    const hook = incomingPhase !== "permission" && phase !== incomingPhase ? PHASE_EVENT[phase] : event;
+    send({ event: hook, sessionId: root }, { root, phase });
+  }
+
   function handleEvent(event: unknown, send: Send): void {
     if (!isRecord(event) || typeof event.type !== "string") return;
     if (!TRACKED_EVENTS.has(event.type)) return;
 
     const properties = isRecord(event.properties) ? event.properties : undefined;
     const info = isRecord(properties?.info) ? properties.info : undefined;
-    const sessionId = [properties?.sessionID, info?.id, event.session_id, event.sessionID]
-      .find((id): id is string => typeof id === "string" && id.length > 0);
+    const sessionId = textField(properties?.sessionID) ?? textField(info?.id) ??
+      textField(event.session_id) ?? textField(event.sessionID);
 
     if (event.type === "server.instance.disposed") {
-      for (const id of knownSessionIds) send({ event: "session.deleted", sessionId: id });
+      const removal = fields.server_managed ? "session.plugin.unloaded" : "session.deleted";
+      for (const id of knownSessionIds) send({ event: removal, sessionId: id });
       knownSessionIds.clear();
       tree.parentOf.clear();
       tree.busy.clear();
+      tree.compacting.clear();
       tree.pendingAsks.clear();
       lastQueued.clear();
       lastSent.clear();
@@ -274,25 +355,8 @@ export const HooklinesinkerPlugin = async ({
     }
 
     if (event.type === "session.created" || event.type === "session.updated") {
-      const parentId =
-        typeof info?.parentID === "string" && info.parentID.length > 0
-          ? info.parentID
-          : undefined;
-      if (parentId) {
-        tree.parentOf.set(sessionId, parentId);
-        if (knownSessionIds.has(sessionId)) {
-          knownSessionIds.delete(sessionId);
-          lastQueued.delete(sessionId);
-          lastSent.delete(sessionId);
-          // The root re-claims the stray's row first, so removing the stray keeps that row.
-          const lateRoot = rootOf(tree, sessionId);
-          const lateTreePhase = treePhase(tree, lateRoot);
-          const phase =
-            lateTreePhase === "idle" && heldRoots.has(lateRoot) ? "working" : lateTreePhase;
-          send({ event: PHASE_EVENT[phase], sessionId: lateRoot }, { root: lateRoot, phase });
-          send({ event: "session.deleted", sessionId });
-        }
-      }
+      const parentId = textField(info?.parentID);
+      if (parentId) linkParent(sessionId, parentId, send);
     }
 
     const root = rootOf(tree, sessionId);
@@ -304,11 +368,7 @@ export const HooklinesinkerPlugin = async ({
         sendTreePhase(root, send, false);
         return;
       }
-      for (const id of descendantsOf(tree, root)) forgetSession(tree, id);
-      forgetSession(tree, root);
-      lastQueued.delete(root);
-      lastSent.delete(root);
-      heldRoots.delete(root);
+      forgetRoot(root);
       send({ event: "session.deleted", sessionId: root });
       return;
     }
@@ -365,8 +425,7 @@ export const HooklinesinkerPlugin = async ({
       nativeEventName = `session.status.${status}`;
     } else if (event.type === "session.idle" || event.type === "session.error") {
       incomingPhase = "idle";
-      tree.busy.delete(sessionId);
-      tree.pendingAsks.delete(sessionId);
+      endExecution(sessionId);
       nativeEventName = event.type;
     } else if (event.type === "permission.asked") {
       incomingPhase = "permission";
@@ -381,26 +440,21 @@ export const HooklinesinkerPlugin = async ({
       return;
     }
 
-    if (sessionId !== root) {
-      sendTreePhase(root, send, true);
-      return;
-    }
-
-    heldRoots.delete(root);
-    const phase = treePhase(tree, root);
-    if (incomingPhase === "idle" && phase !== "idle") {
-      send({ event: PHASE_EVENT[phase], sessionId: root }, { root, phase });
-      return;
-    }
-    if (incomingPhase === "working" && phase === "permission") {
-      send({ event: "permission.asked", sessionId: root }, { root, phase });
-      return;
-    }
-    send({ event: nativeEventName, sessionId: root }, { root, phase });
+    sendStatus(sessionId, incomingPhase, nativeEventName, send);
   }
 
-  // Resuming a session can skip the native session.created event.
-  await queueHook({ event: "session.created" });
+  function linkParent(sessionId: string, parentId: string, send: Send): void {
+    tree.parentOf.set(sessionId, parentId);
+    if (!knownSessionIds.delete(sessionId)) return;
+    lastQueued.delete(sessionId);
+    lastSent.delete(sessionId);
+    // The root re-claims the stray's row first, so removing the stray keeps that row.
+    const root = rootOf(tree, sessionId);
+    const treeStatus = treePhase(tree, root);
+    const phase = treeStatus === "idle" && heldRoots.has(root) ? "working" : treeStatus;
+    send({ event: PHASE_EVENT[phase], sessionId: root }, { root, phase });
+    send({ event: "session.deleted", sessionId });
+  }
 
   let disposal: Promise<void> | undefined;
   const dispose = () => {
@@ -417,33 +471,255 @@ export const HooklinesinkerPlugin = async ({
           const request = removals[attempted++];
           if (!request) return;
           // eslint-disable-next-line no-await-in-loop -- Each worker owns one subprocess at a time.
-          await runHook({ ...request, cwd: directory, timeoutMs: remaining });
+          await runHook({ ...request, fields, timeoutMs: remaining });
         }
       };
       await Promise.all(Array.from({ length: Math.min(MAX_TERMINAL_HOOKS, removals.length) }, sendRemovals));
       if (Date.now() >= deadline) {
-        console.warn(`hooklinesinker: disposal budget expired; ${removals.length - attempted} of ${removals.length} root deletions unattempted. Cleanup is best effort; stale records remain until process-liveness cleanup.`);
+        const operation = fields.server_managed ? "withdrawals" : "deletions";
+        console.warn(`hooklinesinker: disposal budget expired; ${removals.length - attempted} of ${removals.length} root ${operation} unattempted. Cleanup is best effort; stale records remain until process-liveness cleanup.`);
       }
     });
     return disposal;
   };
 
+  async function dispatch(handle: (send: Send) => void): Promise<void> {
+    if (disposal) return disposal;
+    const queued: Promise<void>[] = [];
+    handle((request, record) => {
+      queued.push(queueHook(request, record));
+    });
+    await Promise.all(queued);
+  }
+
   return {
-    ...(HOST_CONFIG.disposal === "callback" ? { dispose } : {}),
-    event: async ({
-      event,
-    }: {
-      event: unknown;
-    }) => {
-      if (HOST_CONFIG.disposal === "callback") {
-        if (disposal) return disposal;
-        if (isRecord(event) && event.type === "server.instance.disposed") return dispose();
+    accept: (event: unknown) => dispatch((send) => handleEvent(event, send)),
+    dispose,
+    knows: (id: string) => knownSessionIds.has(id) || tree.parentOf.has(id),
+    isChild: (id: string) => tree.parentOf.has(id),
+    learnParents: (links: ReadonlyMap<string, string>) => dispatch((send) => {
+      links.forEach((parent, child) => linkParent(child, parent, send));
+    }),
+    executionStarted: (id: string) => dispatch((send) => {
+      tree.busy.add(id);
+      sendStatus(id, "working", "session.status.busy", send);
+    }),
+    executionEnded: (id: string, event: string) => dispatch((send) => {
+      endExecution(id);
+      sendStatus(id, "idle", event, send);
+    }),
+    compaction: (id: string, active: boolean) => dispatch((send) => {
+      if (active) tree.compacting.add(id);
+      else tree.compacting.delete(id);
+      const root = rootOf(tree, id);
+      knownSessionIds.add(root);
+      sendTreePhase(root, send, id !== root);
+    }),
+    turnDelivered: (id: string) => dispatch((send) => {
+      if (tree.parentOf.has(id)) return;
+      knownSessionIds.add(id);
+      send({ event: "session.inbox.delivered", sessionId: id, metadata: { phase: treePhase(tree, id) } });
+    }),
+    moveOut: (id: string) => dispatch((send) => {
+      const root = rootOf(tree, id);
+      if (root === id) forgetRoot(id);
+      else {
+        forgetSession(tree, id);
+        sendTreePhase(root, send, false);
       }
-      const queued: Promise<void>[] = [];
-      handleEvent(event, (request, record) => {
-        queued.push(queueHook(request, record));
-      });
-      await Promise.all(queued);
-    },
+    }),
+    moveIn: (id: string, seq: number, executing: boolean) => dispatch((send) => {
+      if (executing) tree.busy.add(id);
+      else tree.busy.delete(id);
+      const root = rootOf(tree, id);
+      knownSessionIds.add(root);
+      if (root !== id) {
+        sendTreePhase(root, send, true);
+        return;
+      }
+      const phase = treePhase(tree, root);
+      send({ event: "session.moved", sessionId: root, metadata: { phase, move_seq: seq } }, { root, phase });
+    }),
   };
-};
+}
+
+async function server({ directory }: { directory: string }) {
+  const backgroundValue = process.env[HOST_CONFIG.backgroundEnv] ??
+    (HOST_CONFIG.backgroundFallbackEnv ? process.env[HOST_CONFIG.backgroundFallbackEnv] : undefined);
+  const background = backgroundValue === undefined
+    ? HOST_CONFIG.backgroundDefault
+    : TRUE_VALUES.has(backgroundValue);
+  const adapter = createAdapter({ cwd: directory }, background);
+  // Resuming a session can skip the native session.created event.
+  await adapter.accept({ type: "session.created" });
+  return {
+    ...(HOST_CONFIG.disposal === "callback" ? { dispose: adapter.dispose } : {}),
+    event: ({ event }: { event: unknown }) => HOST_CONFIG.disposal === "callback" &&
+      isRecord(event) && event.type === "server.instance.disposed"
+      ? adapter.dispose()
+      : adapter.accept(event),
+  };
+}
+
+function setup({ location, event: bus, session }: V2Context) {
+  const { directory, workspaceID } = location;
+  const adapter = createAdapter({ cwd: directory, server_managed: true }, false);
+  const controller = new AbortController();
+  const { signal } = controller;
+  const pendingPrompts = new Map<string, string>();
+  const lastDelivery = new Map<string, number>();
+  const local = (ref: unknown) => isRecord(ref) && ref.directory === directory && ref.workspaceID === workspaceID;
+  const readSignal = () => AbortSignal.any([signal, AbortSignal.timeout(HOOK_TIMEOUT_MS)]);
+
+  async function readSession(id: string, deadline: AbortSignal): Promise<Record<string, unknown> | undefined> {
+    const info = await session.get({ sessionID: id }, { signal: deadline }).catch(() => undefined);
+    if (deadline.aborted || !isRecord(info) || info.id !== id || !isRecord(info.location)) return undefined;
+    // The host scopes the bus by workspace; the public session lookup can omit workspaceID.
+    return info.location.directory === directory && (info.location.workspaceID === undefined || local(info.location))
+      ? info : undefined;
+  }
+
+  async function learnSession(id: string, first?: Record<string, unknown>): Promise<boolean> {
+    const links = new Map<string, string>();
+    const deadline = readSignal();
+    let current = id;
+    while (!adapter.knows(current)) {
+      if (deadline.aborted || links.has(current)) return false;
+      // eslint-disable-next-line no-await-in-loop -- Each session lookup identifies the next ancestor.
+      const info = (current === id ? first : undefined) ?? await readSession(current, deadline);
+      if (!info) return false;
+      const parentId = textField(info.parentID);
+      if (!parentId) break;
+      links.set(current, parentId);
+      current = parentId;
+    }
+    await adapter.learnParents(links);
+    return !signal.aborted;
+  }
+
+  function forgetPrompts(sessionID: string): void {
+    pendingPrompts.forEach((id, inboxID) => { if (id === sessionID) pendingPrompts.delete(inboxID); });
+    lastDelivery.delete(sessionID);
+  }
+
+  async function deliveredUser(sessionID: string, inboxID: string): Promise<boolean> {
+    if (pendingPrompts.get(inboxID) === sessionID) {
+      pendingPrompts.delete(inboxID);
+      return true;
+    }
+    const messages = await session.context({ sessionID }, { signal: readSignal() }).catch(() => undefined);
+    return Array.isArray(messages) && messages.some((message: unknown) =>
+      isRecord(message) && message.id === inboxID && message.type === "user"
+    );
+  }
+
+  function send(type: string, properties: Record<string, unknown>): Promise<void> {
+    return adapter.accept({ type, properties });
+  }
+
+  async function receive(event: unknown): Promise<void> {
+    if (!isRecord(event) || typeof event.type !== "string" || !isRecord(event.data)) return;
+    const { type, data } = event;
+    const sessionID = textField(data.sessionID);
+    if (!V2_EVENTS.includes(type) || !sessionID) return;
+
+    if (type === "session.moved") {
+      const seq = sequenceOf(event.durable, sessionID);
+      if (seq === undefined || !isRecord(data.location) || !textField(data.location.directory)) return;
+      if (local(data.location)) {
+        const info = await readSession(sessionID, readSignal());
+        if (info && await learnSession(sessionID, info)) await adapter.moveIn(sessionID, seq, isExecuting(info));
+      } else if (adapter.knows(sessionID)) {
+        forgetPrompts(sessionID);
+        await adapter.moveOut(sessionID);
+      }
+      return;
+    }
+    if (event.location !== undefined && !local(event.location)) return;
+
+    if (type === "session.created" || type === "session.forked") {
+      const parentId = type === "session.created" ? textField(data.parentID) : undefined;
+      if (type === "session.created" && !local(data.location)) return;
+      if (type === "session.forked" && !await learnSession(sessionID)) return;
+      if (parentId && !await learnSession(parentId)) return;
+      return send("session.created", { sessionID, info: { parentID: parentId } });
+    }
+    if (type === "session.deleted") {
+      forgetPrompts(sessionID);
+      if (adapter.knows(sessionID)) await send(type, { sessionID });
+      return;
+    }
+    if (type === "session.inbox.cancelled") {
+      const inboxID = textField(data.inboxID);
+      if (inboxID && pendingPrompts.get(inboxID) === sessionID) pendingPrompts.delete(inboxID);
+      return;
+    }
+    if (type === "session.inbox.enqueued") {
+      const inboxID = textField(data.inboxID);
+      if (!inboxID || !isRecord(data.item) || data.item.type !== "user" ||
+        !await learnSession(sessionID) || adapter.isChild(sessionID)) return;
+      if (!pendingPrompts.has(inboxID) && pendingPrompts.size >= MAX_PENDING_PROMPTS) {
+        const oldest = pendingPrompts.keys().next();
+        if (!oldest.done) pendingPrompts.delete(oldest.value);
+      }
+      pendingPrompts.set(inboxID, sessionID);
+      return;
+    }
+    if (!await learnSession(sessionID)) return;
+
+    switch (type) {
+      case "session.inbox.delivered": {
+        const inboxID = textField(data.inboxID);
+        const seq = sequenceOf(event.durable, sessionID);
+        if (!inboxID || seq === undefined || seq <= (lastDelivery.get(sessionID) ?? -1) || adapter.isChild(sessionID)) return;
+        if (!await deliveredUser(sessionID, inboxID) || signal.aborted) return;
+        lastDelivery.set(sessionID, seq);
+        return adapter.turnDelivered(sessionID);
+      }
+      case "session.execution.started":
+        return adapter.executionStarted(sessionID);
+      case "session.execution.succeeded":
+        return adapter.executionEnded(sessionID, "session.idle");
+      case "session.execution.failed":
+        return adapter.executionEnded(sessionID, "session.error");
+      case "session.execution.interrupted":
+        return adapter.executionEnded(sessionID, type);
+      case "session.compaction.started":
+        return adapter.compaction(sessionID, true);
+      case "session.compaction.ended":
+      case "session.compaction.failed":
+        return adapter.compaction(sessionID, false);
+      case "permission.asked": {
+        const id = textField(data.id);
+        if (id) await send(type, { sessionID, id });
+        break;
+      }
+      case "permission.replied": {
+        const requestID = textField(data.requestID);
+        if (requestID) await send(type, { sessionID, requestID });
+        break;
+      }
+      case "tui.session.select":
+        return send(type, { sessionID });
+    }
+  }
+
+  const subscription = (async () => {
+    for await (const event of bus.subscribe({ types: V2_EVENTS, signal })) {
+      if (signal.aborted) break;
+      await receive(event);
+    }
+  })().catch(() => {
+    if (!signal.aborted) console.warn("hooklinesinker: OpenCode event subscription failed");
+  });
+
+  return async () => {
+    controller.abort();
+    await subscription;
+    pendingPrompts.clear();
+    lastDelivery.clear();
+    await adapter.dispose();
+  };
+}
+
+export default { id: "hooklinesinker", server, setup };
