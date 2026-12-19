@@ -17,23 +17,76 @@ const FALLBACK_BIN_DIRS: [&str; 3] = ["/opt/homebrew/bin", "/usr/local/bin", "/u
     clippy::literal_string_with_formatting_args,
     reason = "tmux expands its own format expressions"
 )]
-pub(crate) const TMUX_PANE_FORMAT: &str =
-    "#{session_attached},#{session_group_attached},#{session_name}";
-
-#[allow(
-    clippy::literal_string_with_formatting_args,
-    reason = "tmux expands its own format expressions"
-)]
 pub(crate) const TMUX_PANES_FORMAT: &str =
-    "#{pane_id},#{session_attached},#{session_group_attached},#{session_name}";
+    "#{pane_id},#{session_attached},#{session_group_attached},#{session_id},#{session_name}";
 
-type PaneReports = HashMap<String, (TmuxAttachment, Option<String>)>;
+pub(crate) const TMUX_CLIENTS_FORMAT: &str = concat!(
+    "#{session_id},#{client_activity},#{client_created},",
+    "#{I/e:KITTY_WINDOW_ID},#{I/e:KITTY_PID},#{I/e:ITERM_SESSION_ID},",
+    "#{I/e:WEZTERM_PANE},#{I/e:KITTY_LISTEN_ON}",
+);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum TmuxAttachment {
-    Attached,
     Detached,
     Unknown,
+    Attached,
+}
+
+struct PaneReport {
+    attachment: TmuxAttachment,
+    directly_attached: bool,
+    session_id: String,
+    session_name: Option<String>,
+}
+
+struct ClientReport {
+    activity: u64,
+    created: u64,
+    terminal: Option<TerminalIdentity>,
+}
+
+impl ClientReport {
+    const fn rank(&self) -> (bool, u64, u64) {
+        (self.terminal.is_some(), self.activity, self.created)
+    }
+}
+
+#[derive(Default)]
+struct TmuxReports {
+    panes: HashMap<String, Vec<PaneReport>>,
+    clients: HashMap<String, ClientReport>,
+}
+
+impl TmuxReports {
+    fn select_pane<'a>(&self, reports: &'a [PaneReport]) -> Option<&'a PaneReport> {
+        reports.iter().max_by_key(|report| {
+            (
+                report.attachment,
+                self.clients.get(&report.session_id).map(ClientReport::rank),
+                report.directly_attached,
+            )
+        })
+    }
+
+    fn displayed_terminal(
+        &self,
+        report: &PaneReport,
+        inherited: Option<TerminalIdentity>,
+        session_terminal: impl FnOnce(&str) -> Option<TerminalIdentity>,
+    ) -> Option<TerminalIdentity> {
+        match report.attachment {
+            TmuxAttachment::Detached => None,
+            TmuxAttachment::Unknown => inherited,
+            TmuxAttachment::Attached => self
+                .clients
+                .get(&report.session_id)
+                .and_then(|client| client.terminal.clone())
+                // Per-client environment formats arrived in tmux 3.8.
+                .or_else(|| session_terminal(&report.session_id))
+                .or(inherited),
+        }
+    }
 }
 
 pub(crate) trait EnvSource {
@@ -94,10 +147,10 @@ fn spawn_with_fallback(program: &str, args: &[&str]) -> io::Result<Child> {
 }
 
 pub(crate) fn gather_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment {
-    let (tmux, attachment) = detect_tmux(env);
+    let (tmux, terminal) = detect_tmux(env, detect_terminal(|name| env.var(name)));
     let git = detect_git(env, &cwd);
     HookEnvironment {
-        terminal: displayed_terminal(detect_terminal(env), attachment),
+        terminal,
         tmux,
         git,
         ..gather_host_environment(env, cwd)
@@ -128,16 +181,16 @@ fn gather_host_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment 
     }
 }
 
-fn detect_terminal(env: &dyn EnvSource) -> Option<TerminalIdentity> {
-    if let Some(session_id) = nonempty(env.var("KITTY_WINDOW_ID")) {
+fn detect_terminal(var: impl Fn(&str) -> Option<String>) -> Option<TerminalIdentity> {
+    if let Some(session_id) = nonempty(var("KITTY_WINDOW_ID")) {
         return Some(TerminalIdentity {
             session_id: Some(session_id),
             terminal_type: Some("kitty".into()),
-            kitty_listen_on: nonempty(env.var("KITTY_LISTEN_ON")),
-            kitty_pid: nonempty(env.var("KITTY_PID")),
+            kitty_listen_on: nonempty(var("KITTY_LISTEN_ON")),
+            kitty_pid: nonempty(var("KITTY_PID")),
         });
     }
-    if let Some(session_id) = nonempty(env.var("ITERM_SESSION_ID")) {
+    if let Some(session_id) = nonempty(var("ITERM_SESSION_ID")) {
         return Some(TerminalIdentity {
             session_id: Some(session_id),
             terminal_type: Some("iterm2".into()),
@@ -145,7 +198,7 @@ fn detect_terminal(env: &dyn EnvSource) -> Option<TerminalIdentity> {
             kitty_pid: None,
         });
     }
-    if let Some(session_id) = nonempty(env.var("WEZTERM_PANE")) {
+    if let Some(session_id) = nonempty(var("WEZTERM_PANE")) {
         return Some(TerminalIdentity {
             session_id: Some(session_id),
             terminal_type: Some("wezterm".into()),
@@ -156,59 +209,67 @@ fn detect_terminal(env: &dyn EnvSource) -> Option<TerminalIdentity> {
     None
 }
 
-// A detached tmux server still carries the terminal env of the tab that started it.
-fn displayed_terminal(
-    terminal: Option<TerminalIdentity>,
-    attachment: TmuxAttachment,
-) -> Option<TerminalIdentity> {
-    match attachment {
-        TmuxAttachment::Detached => None,
-        TmuxAttachment::Attached | TmuxAttachment::Unknown => terminal,
-    }
-}
-
-fn detect_tmux(env: &dyn EnvSource) -> (Option<TmuxIdentity>, TmuxAttachment) {
+fn detect_tmux(
+    env: &dyn EnvSource,
+    inherited: Option<TerminalIdentity>,
+) -> (Option<TmuxIdentity>, Option<TerminalIdentity>) {
     let Some(pane) = nonempty(env.var("TMUX_PANE")) else {
-        return (None, TmuxAttachment::Unknown);
+        return (None, inherited);
     };
     let tmux_var = env.var("TMUX");
     let socket = tmux_var.as_deref().and_then(tmux_socket);
-    let (attachment, session_name) = query_pane(env, socket, &pane);
+    let reports = list_tmux(env, socket);
+    let report = reports
+        .panes
+        .get(&pane)
+        .and_then(|panes| reports.select_pane(panes));
     // Pane ids are per server, so without $TMUX the default server may not own this pane.
-    let attachment = if socket.is_some() {
-        attachment
-    } else {
-        TmuxAttachment::Unknown
+    let terminal = match (socket, report) {
+        (Some(socket), Some(report)) => reports.displayed_terminal(report, inherited, |id| {
+            session_terminal(env, Some(socket), id)
+        }),
+        _ => inherited,
     };
     (
         Some(TmuxIdentity {
             pane: Some(pane),
-            session_name,
+            session_name: report.and_then(|report| report.session_name.clone()),
             socket: socket.map(str::to_string),
         }),
-        attachment,
+        terminal,
     )
 }
 
-fn query_pane(
-    env: &dyn EnvSource,
-    socket: Option<&str>,
-    pane: &str,
-) -> (TmuxAttachment, Option<String>) {
+fn tmux_output(env: &dyn EnvSource, socket: Option<&str>, command: &[&str]) -> Option<String> {
     let mut args = Vec::new();
     if let Some(socket) = socket {
         args.extend(["-S", socket]);
     }
-    args.extend(["display-message", "-p", "-t", pane, TMUX_PANE_FORMAT]);
+    args.extend(command);
     env.command_output("tmux", &args)
-        .map_or((TmuxAttachment::Unknown, None), |output| {
-            parse_pane_report(&output)
-        })
 }
 
-// A record keeps the terminal it saw at its last hook, so a session detached since then
-// would still claim the tab it left.
-pub(crate) fn withhold_detached_terminals(
+fn session_terminal(
+    env: &dyn EnvSource,
+    socket: Option<&str>,
+    session_id: &str,
+) -> Option<TerminalIdentity> {
+    if !session_id
+        .strip_prefix('$')
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    let output = tmux_output(env, socket, &["show-environment", "-t", session_id])?;
+    detect_terminal(|name| {
+        output.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key == name).then(|| value.to_string())
+        })
+    })
+}
+
+pub(crate) fn refresh_tmux_terminals(
     env: &dyn EnvSource,
     sessions: Vec<StatusEvent>,
 ) -> Vec<StatusEvent> {
@@ -217,63 +278,103 @@ pub(crate) fn withhold_detached_terminals(
         .filter_map(rechecked_tmux)
         .map(|tmux| tmux.socket.as_deref())
         .collect();
-    let reports: BTreeMap<Option<String>, PaneReports> = sockets
+    let reports: BTreeMap<Option<String>, TmuxReports> = sockets
         .into_iter()
-        .map(|socket| (socket.map(str::to_string), list_panes(env, socket)))
+        .map(|socket| (socket.map(str::to_string), list_tmux(env, socket)))
         .collect();
+    let mut session_terminals = HashMap::new();
     sessions
         .into_iter()
-        .map(|status| recheck_terminal(status, &reports))
+        .map(|status| recheck_terminal(env, status, &reports, &mut session_terminals))
         .collect()
 }
 
 fn rechecked_tmux(status: &StatusEvent) -> Option<&TmuxIdentity> {
-    status.terminal.as_ref()?;
     status.tmux.as_ref().filter(|tmux| tmux.pane.is_some())
 }
 
-fn list_panes(env: &dyn EnvSource, socket: Option<&str>) -> PaneReports {
-    let mut args = Vec::new();
-    if let Some(socket) = socket {
-        args.extend(["-S", socket]);
+fn list_tmux(env: &dyn EnvSource, socket: Option<&str>) -> TmuxReports {
+    let Some(output) = tmux_output(
+        env,
+        socket,
+        &[
+            "list-panes",
+            "-a",
+            "-F",
+            TMUX_PANES_FORMAT,
+            ";",
+            "list-clients",
+            "-F",
+            TMUX_CLIENTS_FORMAT,
+        ],
+    ) else {
+        return TmuxReports::default();
+    };
+    let mut reports = TmuxReports::default();
+    for line in output.lines() {
+        if line.starts_with('%')
+            && let Some((pane, report)) = line.split_once(',')
+        {
+            reports
+                .panes
+                .entry(pane.into())
+                .or_default()
+                .push(parse_pane_report(report));
+        } else if line.starts_with('$')
+            && let Some((session_id, client)) = parse_client_report(line)
+            && reports
+                .clients
+                .get(&session_id)
+                .is_none_or(|current| client.rank() >= current.rank())
+        {
+            reports.clients.insert(session_id, client);
+        }
     }
-    args.extend(["list-panes", "-a", "-F", TMUX_PANES_FORMAT]);
-    env.command_output("tmux", &args).map_or_default(|output| {
-        output
-            .lines()
-            .filter_map(|line| {
-                let (pane, report) = line.split_once(',')?;
-                Some((pane.to_string(), parse_pane_report(report)))
-            })
-            .collect()
-    })
+    reports
 }
 
 fn recheck_terminal(
+    env: &dyn EnvSource,
     status: StatusEvent,
-    reports: &BTreeMap<Option<String>, PaneReports>,
+    reports: &BTreeMap<Option<String>, TmuxReports>,
+    session_terminals: &mut HashMap<(String, String), Option<TerminalIdentity>>,
 ) -> StatusEvent {
-    let Some(tmux) = rechecked_tmux(&status) else {
+    let Some(tmux) = status.tmux.as_ref() else {
         return status;
     };
-    let Some((attachment, session_name)) = tmux
+    let Some(reports) = reports.get(&tmux.socket) else {
+        return status;
+    };
+    let Some(panes) = tmux
         .pane
         .as_deref()
-        .and_then(|pane| reports.get(&tmux.socket)?.get(pane))
+        .and_then(|pane| reports.panes.get(pane))
     else {
         return status;
     };
     // Without a socket, the default server's answer counts only if it names the same session.
-    let identified =
-        tmux.socket.is_some() || (session_name.is_some() && *session_name == tmux.session_name);
+    let identified = tmux.socket.is_some()
+        || panes
+            .iter()
+            .any(|pane| pane.session_name.is_some() && pane.session_name == tmux.session_name);
     if !identified {
         return status;
     }
-    let attachment = *attachment;
-    StatusEvent {
-        terminal: displayed_terminal(status.terminal, attachment),
-        ..status
-    }
+    let Some(report) = reports.select_pane(panes) else {
+        return status;
+    };
+    // Separate tmux servers can reuse both pane IDs and session names.
+    let terminal = match (tmux.socket.as_deref(), report.attachment) {
+        (None, TmuxAttachment::Detached) => None,
+        (None, TmuxAttachment::Attached | TmuxAttachment::Unknown) => status.terminal,
+        (Some(socket), _) => reports.displayed_terminal(report, status.terminal, |id| {
+            session_terminals
+                .entry((socket.to_string(), id.to_string()))
+                .or_insert_with(|| session_terminal(env, Some(socket), id))
+                .clone()
+        }),
+    };
+    StatusEvent { terminal, ..status }
 }
 
 fn tmux_socket(tmux_var: &str) -> Option<&str> {
@@ -283,8 +384,8 @@ fn tmux_socket(tmux_var: &str) -> Option<&str> {
         .filter(|socket| !socket.is_empty())
 }
 
-fn parse_pane_report(output: &str) -> (TmuxAttachment, Option<String>) {
-    let mut fields = output.splitn(3, ',');
+fn parse_pane_report(output: &str) -> PaneReport {
+    let mut fields = output.splitn(4, ',');
     let attached = fields.next().and_then(|field| field.parse::<u32>().ok());
     let group_attached = fields.next().and_then(|field| {
         if field.is_empty() {
@@ -293,6 +394,7 @@ fn parse_pane_report(output: &str) -> (TmuxAttachment, Option<String>) {
             field.parse::<u32>().ok()
         }
     });
+    let session_id = fields.next().unwrap_or_default().to_string();
     let session_name = fields
         .next()
         .filter(|name| !name.is_empty())
@@ -302,7 +404,43 @@ fn parse_pane_report(output: &str) -> (TmuxAttachment, Option<String>) {
         (Some(_), Some(_)) => TmuxAttachment::Detached,
         _ => TmuxAttachment::Unknown,
     };
-    (attachment, session_name)
+    PaneReport {
+        attachment,
+        directly_attached: attached.is_some_and(|count| count > 0),
+        session_id,
+        session_name,
+    }
+}
+
+fn parse_client_report(output: &str) -> Option<(String, ClientReport)> {
+    let mut fields = output.splitn(8, ',');
+    let session_id = fields.next()?.to_string();
+    let activity = fields.next()?.parse().ok()?;
+    let created = fields.next()?.parse().ok()?;
+    let kitty_window = fields.next()?;
+    let kitty_pid = fields.next()?;
+    let iterm = fields.next()?;
+    let wezterm = fields.next()?;
+    let kitty_listen = fields.next()?;
+    let terminal = detect_terminal(|name| {
+        let value = match name {
+            "KITTY_WINDOW_ID" => kitty_window,
+            "KITTY_PID" => kitty_pid,
+            "ITERM_SESSION_ID" => iterm,
+            "WEZTERM_PANE" => wezterm,
+            "KITTY_LISTEN_ON" => kitty_listen,
+            _ => return None,
+        };
+        Some(value.to_string())
+    });
+    Some((
+        session_id,
+        ClientReport {
+            activity,
+            created,
+            terminal,
+        },
+    ))
 }
 
 fn detect_git(env: &dyn EnvSource, cwd: &str) -> Option<GitIdentity> {
@@ -329,52 +467,48 @@ fn detect_remote_host(env: &dyn EnvSource) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn iterm() -> TerminalIdentity {
-        TerminalIdentity {
-            session_id: Some("w2t9p0:10935D3A".into()),
-            terminal_type: Some("iterm2".into()),
-            kitty_listen_on: None,
-            kitty_pid: None,
-        }
-    }
-
     #[test]
     fn pane_report_with_no_clients_is_detached() {
+        let report = parse_pane_report("0,,$0,juggler-case");
+        assert_eq!(report.attachment, TmuxAttachment::Detached);
+        assert_eq!(report.session_name.as_deref(), Some("juggler-case"));
         assert_eq!(
-            parse_pane_report("0,,juggler-case"),
-            (TmuxAttachment::Detached, Some("juggler-case".into()))
+            parse_pane_report("0,0,$0,w").attachment,
+            TmuxAttachment::Detached
         );
-        assert_eq!(parse_pane_report("0,0,w").0, TmuxAttachment::Detached);
     }
 
     #[test]
     fn pane_report_with_a_client_is_attached() {
-        assert_eq!(
-            parse_pane_report("1,,work"),
-            (TmuxAttachment::Attached, Some("work".into()))
-        );
+        let report = parse_pane_report("1,,$0,work");
+        assert_eq!(report.attachment, TmuxAttachment::Attached);
+        assert_eq!(report.session_name.as_deref(), Some("work"));
     }
 
     #[test]
     fn grouped_session_viewed_through_a_sibling_is_attached() {
-        assert_eq!(parse_pane_report("0,1,work").0, TmuxAttachment::Attached);
+        assert_eq!(
+            parse_pane_report("0,1,$0,work").attachment,
+            TmuxAttachment::Attached
+        );
     }
 
     #[test]
     fn unparseable_counts_are_unknown_but_keep_the_session_name() {
-        assert_eq!(
-            parse_pane_report("x,,work"),
-            (TmuxAttachment::Unknown, Some("work".into()))
-        );
-        assert_eq!(
-            parse_pane_report("garbage"),
-            (TmuxAttachment::Unknown, None)
-        );
+        let report = parse_pane_report("x,,$0,work");
+        assert_eq!(report.attachment, TmuxAttachment::Unknown);
+        assert_eq!(report.session_name.as_deref(), Some("work"));
+        let unknown = parse_pane_report("garbage");
+        assert_eq!(unknown.attachment, TmuxAttachment::Unknown);
+        assert_eq!(unknown.session_name, None);
     }
 
     #[test]
     fn session_names_may_contain_commas() {
-        assert_eq!(parse_pane_report("0,,a,b").1.as_deref(), Some("a,b"));
+        assert_eq!(
+            parse_pane_report("0,,$0,a,b").session_name.as_deref(),
+            Some("a,b")
+        );
     }
 
     #[test]
@@ -385,21 +519,5 @@ mod tests {
         );
         assert_eq!(tmux_socket(""), None);
         assert_eq!(tmux_socket(",1,2"), None);
-    }
-
-    #[test]
-    fn only_a_detached_session_withholds_the_terminal() {
-        assert_eq!(
-            displayed_terminal(Some(iterm()), TmuxAttachment::Detached),
-            None
-        );
-        assert_eq!(
-            displayed_terminal(Some(iterm()), TmuxAttachment::Attached),
-            Some(iterm())
-        );
-        assert_eq!(
-            displayed_terminal(Some(iterm()), TmuxAttachment::Unknown),
-            Some(iterm())
-        );
     }
 }

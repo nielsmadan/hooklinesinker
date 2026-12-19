@@ -156,15 +156,19 @@ and exposed as `session.title`. A rename is picked up on the next root hook even
 **A session id is only unique within one agent.** Key on `(agent, session.id)`, or on
 `bindingId`, which also separates two terminals driving the same native session.
 
-`terminal` is null when no terminal displays the session. That includes an agent inside a tmux
-session with no attached client (`session_attached` and `session_group_attached` are both 0),
-whose inherited terminal variables belong to whichever tab started the tmux server; `tmux` is
-still reported. `sessions --json` asks tmux again when it reads a record, so a session detached
-since its last hook reports a null `terminal` too. The recheck only withholds: a session
-attached since its last hook gets its terminal back at its next hook, and a record whose tmux
-server cannot be reached keeps the terminal it had. `tmux.socket` is null when the agent ran
-without `$TMUX`; such a record is rechecked against the default tmux server only when that
-server reports the same tmux session name.
+`terminal` is null for a tmux pane without an attached client. For an attached pane, tmux 3.8
+and later can report the terminal environment of its clients. The most recently active client
+with a recognized terminal identity is preferred. On older tmux, the session environment is used
+when available. Include `ITERM_SESSION_ID`, `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`, `KITTY_PID` and
+`WEZTERM_PANE` in tmux's `update-environment` to refresh it on attach. That environment is shared
+among clients and can retain the identity of the last client that updated it after that client leaves.
+The inherited terminal identity is the fallback when the tmux query yields no terminal identity.
+
+`sessions --json` refreshes terminal identity for tmux panes, including sessions that attached or
+detached since their last hook. A record whose tmux server cannot be reached keeps the terminal it
+had. `tmux.socket` is null when the agent ran without `$TMUX`. Such a record keeps its stored
+terminal and withholds it only when the default tmux server reports a detached pane in the same
+tmux session.
 
 An event whose `session.id` is empty (an agent announcing itself before its session id exists)
 is delivered to sinks but never stored, so it can never appear in `sessions --json`.

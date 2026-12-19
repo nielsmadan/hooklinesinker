@@ -171,7 +171,7 @@ pub(crate) fn sessions_response(
 ) -> SessionsResponse<HealthProblem> {
     SessionsResponse {
         protocol: PROTOCOL_VERSION,
-        sessions: environment::withhold_detached_terminals(env, envelope.sessions),
+        sessions: environment::refresh_tmux_terminals(env, envelope.sessions),
         problems: envelope.problems,
     }
 }

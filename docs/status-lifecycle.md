@@ -10,16 +10,20 @@ The flow starts in [`run_ingest`](../src/main.rs), which delegates to
 [`StatusStore`](../src/state.rs):
 
 1. Read at most 1 MiB of native JSON; gather terminal, tmux, Git, and remote-host
-   context; discover the owning agent by walking the hook process's ancestors. Terminal
-   identity is withheld when the pane's tmux session has no attached client, since its
-   terminal variables were inherited from the tab that started the tmux server. A failed
-   or unparseable tmux query keeps the terminal identity. `sessions --json` repeats the check
-   for every record with a tmux pane and a terminal, with one `list-panes` per stored socket,
-   so a session detached since its last hook stops claiming the tab. A record without a socket
-   asks the default server, which counts only when it names the stored tmux session. Commands
-   run with `$TMUX` removed, and `tmux` is looked up in `/opt/homebrew/bin`, `/usr/local/bin`
-   and `/usr/bin` when it is not on `PATH`, since apps started from Finder get launchd's
-   `PATH`.
+   context, then discover the owning agent by walking the hook process's ancestors. A bounded tmux
+   invocation lists panes and clients for the pane's socket. Among clients of sessions containing
+   the pane, the most recently active client with an identifiable terminal is preferred (tmux 3.8
+   and later). If client metadata is unavailable, the selected session's environment supplies the
+   terminal variables, which tmux updates on attach according to `update-environment`. A detached
+   pane has a null terminal. An unknown attachment state or an attached pane with unavailable
+   terminal variables keeps its inherited terminal.
+   `sessions --json` repeats the check for every record with a tmux pane, batching pane and client
+   reports per socket and caching session-environment fallbacks per session for the duration of
+   the read. It can recover the terminal of a reattached pane before another hook runs. A record
+   without a socket keeps its stored terminal unless the default server reports a detached pane
+   in the stored tmux session. Commands run with `$TMUX` removed, and `tmux` is looked up in
+   `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin` when it is not on `PATH`, since apps
+   started from Finder get launchd's `PATH`.
 2. Map command-hook events through `events.rs` and adapter-specific events through
    `normalize.rs` to a phase update, removal, or ignored event. Event names outside an
    agent's vocabulary become ingest diagnostics.
@@ -214,7 +218,7 @@ reported correctly.
 
 Fan-out to sinks runs after the ledger lock is released, so two concurrent children can deliver
 out of order. After fan-out, hooklinesinker re-reads the session's stored record and, if its
-phase, `running`, `session` or `activity` no longer matches what was just sent, sends it once
+phase, `running`, `session`, `activity`, `terminal` or `tmux` no longer matches what was just sent, sends it once
 more — reusing the first
 fan-out's remaining time budget rather than opening a fresh one, and skipping the re-check
 entirely when the first fan-out had no consumers. If the record is gone because a Droid child's
