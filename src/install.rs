@@ -549,34 +549,47 @@ fn probe_declared_within(path: &Path, timeout: Duration) -> io::Result<Installed
 }
 
 fn probe_executable(path: &Path, timeout: Duration) -> io::Result<VersionResponse> {
-    if !is_executable_file(path) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "it is missing or not an executable file",
-        ));
-    }
-    if let Some(writable) = writable_by_others(path) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{} is writable by other users", writable.display()),
-        ));
-    }
-    let child = Command::new(path)
-        .args(["version", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let output = wait_with_deadline(child, Instant::now() + timeout, PROBE_OUTPUT_CAP)?
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "version --json did not finish within {}ms",
-                    timeout.as_millis()
-                ),
-            )
-        })?;
+    let deadline = Instant::now() + timeout;
+    let child = loop {
+        if !is_executable_file(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "it is missing or not an executable file",
+            ));
+        }
+        if let Some(writable) = writable_by_others(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} is writable by other users", writable.display()),
+            ));
+        }
+        match Command::new(path)
+            .args(["version", "--json"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                // A concurrent fork can retain a writable descriptor until exec.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
+                if Instant::now() >= deadline {
+                    return Err(error);
+                }
+            }
+            result => break result?,
+        }
+    };
+    let output = wait_with_deadline(child, deadline, PROBE_OUTPUT_CAP)?.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "version --json did not finish within {}ms",
+                timeout.as_millis()
+            ),
+        )
+    })?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "version --json exited with {}",
@@ -906,6 +919,37 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
             assert!(started.elapsed() < Duration::from_secs(2));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_retries_a_busy_executable_within_its_deadline() {
+        let binary = deployed_binary("1.6.0", 1);
+        let writer = fs::OpenOptions::new().write(true).open(&binary).unwrap();
+        let timeout = Duration::from_millis(100);
+        let started = Instant::now();
+        let error = probe_declared_within(&binary, timeout).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ExecutableFileBusy);
+        let elapsed = started.elapsed();
+        assert!(
+            (timeout..Duration::from_secs(2)).contains(&elapsed),
+            "{elapsed:?}"
+        );
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(writer);
+        });
+        let installed = probe_declared_within(&binary, Duration::from_secs(2));
+        releaser.join().unwrap();
+        assert_eq!(
+            installed.unwrap(),
+            InstalledVersion {
+                active_version: "1.6.0".into(),
+                protocol_major: 1,
+                executable: binary,
+            }
+        );
     }
 
     #[cfg(unix)]
