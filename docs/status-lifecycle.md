@@ -219,17 +219,16 @@ event. When the child event comes from the session's own process, its `terminal`
 reported correctly.
 
 Fan-out to sinks runs after the ledger lock is released, so two concurrent children can deliver
-out of order. After fan-out, hooklinesinker re-reads the session's stored record and, if its
-phase, `running`, `session`, `activity`, `terminal` or `tmux` no longer matches what was just sent, sends it once
-more — reusing the first
-fan-out's remaining time budget rather than opening a fresh one, and skipping the re-check
-entirely when the first fan-out had no consumers. If the record is gone because a Droid child's
+out of order. After fan-out, Hooklinesinker re-reads the session's stored record. It sends the
+record once more if the revision is newer in the same ledger or if its phase, `running`,
+`session`, `activity`, `terminal` or `tmux` changed. The recheck uses the first fan-out's
+remaining budget and runs only when a status sink is configured. If the record is gone because a Droid child's
 stray record was folded into its parent meanwhile, the parent's status is sent first and the
-stray's removal (`swept`) second, so the parent keeps a row the stray had taken over. Either
-re-send carries the stored record's own `event` prefixed with `resend:` (e.g.
-`resend:UserPromptSubmit`) rather than repeating it verbatim, so a consumer matching on exact
-event names does not treat the correction as a second instance of that event. There is no
-timer and no retry loop beyond that single re-check.
+stray's removal (`swept`) second, so the parent keeps a row the stray had taken over.
+A resent record keeps its original revision and prefixes its event name with `resend:`
+(e.g. `resend:UserPromptSubmit`). A correction for an already removed record gets a new
+revision that confirms its absence under the lock. There is no timer or retry loop beyond
+that single re-check.
 
 A session's own `SessionStart` clears its `children`, except `source: compact`, which Codex runs
 mid-turn after compaction while the children keep running. Retirement — a superseded binding, or
@@ -330,10 +329,13 @@ with nothing to change, or for a binding with no live record, sends nothing.
 
 ## Reset
 
-`sessions reset` deletes every `.json` record in the status directory under the ledger lock, so
-it waits for an ingest in progress and an ingest after it starts from an empty ledger. Live,
-dead, retired and unreadable records all go; a record is read only to tell whether its session
-is dead. Consumer registrations, the health log, hooks and the installed binaries are kept.
+`sessions reset` removes status records under the ledger lock. On success it clears live,
+dead, retired and unreadable records, while keeping the revision clock, consumer registrations,
+the health log, hooks and installed binaries. If reset can’t assign a revision to a dead
+binding it needs to announce, it leaves that record for a later retry. The result reports the
+problem and counts only successful removals. Reset can still remove records that need no
+announcement. If both the clock and its initialization marker are missing, reset also keeps
+revised records until recovery so it can still tell that the ledger was initialized.
 
 Reset announces dead sessions the way the ingest sweep would. After releasing the lock it sends
 a `swept` event with `running: false` for each removed record the sweep would have removed and
@@ -343,10 +345,9 @@ during ingest, and does not fail the reset.
 
 Reset sends nothing for live sessions. A `running:false` carries the session's terminal, and a
 consumer keyed on terminal identity would delete a live row that the session's next hook
-recreates moments later. A consumer that offers reset clears its own rows instead. One ingest
-can still send one: a Codex or Droid hook whose sink delivery straddles the reset re-reads its
-record after delivery, finds it gone and sends `running:false` for that session, which its next
-hook restores.
+recreates moments later. A consumer that offers reset should [refresh its snapshot](consumer-integration.md#reset-for-a-consumer).
+An in-flight hook that rechecks delivery can still send a correction: if reset removes its
+record before the recheck, the hook can report `running:false` under a new revision.
 
 Each running session reappears at its next hook, normally under the same `bindingId`, since the
 binding is derived from the session and its process. A session whose host was renamed since it
@@ -364,6 +365,24 @@ A single protocol major covers query envelopes, consumer registrations, and stat
 Incompatible wire changes need a protocol bump and coordinated Juggler and ringleader releases.
 The crate exports this protocol model and the CLI entry point; stores, hook reconciliation,
 normalization, and lifecycle operations remain internal.
+
+Every status write, including a silent annotation, gets a `revision` under the ledger lock.
+Announced removals get one too, whether they retire a record or delete it. The private
+[revision clock](../src/revisions.rs) durably reserves sequences before use, so a second
+process can never reuse numbers left over from an earlier lock holder. A failed write can
+leave a gap. `doctor` reports an unreadable, invalid, or unexpectedly missing clock under
+`status_parse_problems`. Commits that need a revision fail rather than sending an unordered
+update, but snapshots can still show the last readable status.
+
+Restore the current clock from an intact copy of that ledger's state, then retry. Don’t replace
+it with an older copy or reconstruct it from visible records: a removed binding may already
+have used a higher revision. If the current clock is lost, start with a fresh state directory,
+[register your consumers](consumer-integration.md) there, and hydrate them from that new
+source instead of merging it with the old one.
+
+Revisions order ledger commits, not native hook occurrences, timestamps, or HTTP arrivals.
+A sink can receive a newer revision before an older one. See
+[ordering updates](consumer-integration.md#ordering-updates) for how consumers reconcile them.
 
 [`SinkFanout`](../src/sinks.rs) posts one event per request, sequentially across
 consumers with the `status` capability and a sink. Delivery is best effort and

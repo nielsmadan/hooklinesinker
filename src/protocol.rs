@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const PROTOCOL_VERSION: u16 = 1;
+pub(crate) const MAX_STATUS_SEQUENCE: u64 = (1 << 53) - 1;
 
 // A newer binary may register a capability this one predates; refusing the whole record
 // would drop that consumer from sink fan-out entirely.
@@ -225,6 +226,8 @@ pub struct StatusEvent {
     pub phase: Phase,
     pub running: bool,
     pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<StatusRevision>,
     pub session: SessionIdentity,
     pub process: Option<ProcessIdentity>,
     pub terminal: Option<TerminalIdentity>,
@@ -233,6 +236,55 @@ pub struct StatusEvent {
     pub remote_host: Option<String>,
     #[serde(default)]
     pub activity: Activity,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct StatusRevision {
+    #[serde(deserialize_with = "deserialize_ledger_id")]
+    ledger_id: String,
+    #[serde(deserialize_with = "deserialize_status_sequence")]
+    sequence: u64,
+}
+
+impl StatusRevision {
+    pub(crate) const fn new(ledger_id: String, sequence: u64) -> Self {
+        Self {
+            ledger_id,
+            sequence,
+        }
+    }
+
+    pub fn ledger_id(&self) -> &str {
+        &self.ledger_id
+    }
+
+    pub const fn sequence(&self) -> u64 {
+        self.sequence
+    }
+}
+
+fn deserialize_ledger_id<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<String, D::Error> {
+    let id = String::deserialize(decoder)?;
+    if id.is_empty() {
+        return Err(serde::de::Error::custom(
+            "status revision ledger ID is empty",
+        ));
+    }
+    Ok(id)
+}
+
+fn deserialize_status_sequence<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<u64, D::Error> {
+    let sequence = u64::deserialize(decoder)?;
+    if !(1..=MAX_STATUS_SEQUENCE).contains(&sequence) {
+        return Err(serde::de::Error::custom(
+            "status revision sequence must be a positive JavaScript-safe integer",
+        ));
+    }
+    Ok(sequence)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -356,6 +408,7 @@ mod tests {
             phase: Phase::Idle,
             running: true,
             observed_at: "2026-09-04T00:00:00Z".into(),
+            revision: None,
             session: SessionIdentity {
                 id: "session-1".into(),
                 cwd: "/tmp".into(),

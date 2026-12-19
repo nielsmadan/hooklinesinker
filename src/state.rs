@@ -14,7 +14,10 @@ use crate::persistence::{
 };
 use crate::processes::{ProcessLiveness, Timestamp};
 use crate::protocol::{
-    Activity, Agent, Consumer, Phase, ProcessIdentity, SessionIdentity, StatusEvent,
+    Activity, Agent, Consumer, Phase, ProcessIdentity, SessionIdentity, StatusEvent, StatusRevision,
+};
+use crate::revisions::{
+    RevisionAllocator, read_clock, require_initialization_evidence, require_uninitialized,
 };
 use crate::sinks::{SinkState, SinkStates, claim_due_retries};
 use serde::{Deserialize, Serialize};
@@ -176,8 +179,10 @@ pub(crate) struct ResetOutcome {
 
 pub(crate) enum CurrentStatus {
     Stored(StatusEvent),
-    Adopted(StatusEvent),
-    Gone,
+    Removed {
+        removal: StatusEvent,
+        adopted_by: Option<Box<StatusEvent>>,
+    },
 }
 
 pub(crate) struct IngestSignals<'a> {
@@ -225,6 +230,7 @@ pub(crate) struct StatusStore {
     lock_path: PathBuf,
     health_path: PathBuf,
     sinks_path: PathBuf,
+    revision_path: PathBuf,
     deadline: Option<Instant>,
 }
 
@@ -238,6 +244,7 @@ impl StatusStore {
             lock_path: root.join("status.lock"),
             health_path: root.join("health.json"),
             sinks_path: root.join("sinks.json"),
+            revision_path: root.join("revisions.json"),
             bindings_dir,
             deadline: None,
         })
@@ -257,6 +264,18 @@ impl StatusStore {
             || LockGuard::acquire(&self.lock_path),
             |deadline| LockGuard::acquire_until(&self.lock_path, deadline),
         )
+    }
+
+    fn lock_ledger(&self) -> io::Result<LockedLedger<'_>> {
+        self.lock().map(|guard| self.locked_ledger(guard))
+    }
+
+    fn locked_ledger(&self, guard: LockGuard) -> LockedLedger<'_> {
+        LockedLedger {
+            store: self,
+            revisions: RevisionAllocator::new(&self.revision_path),
+            _guard: guard,
+        }
     }
 
     fn binding_path(&self, binding_id: &str) -> io::Result<PathBuf> {
@@ -288,8 +307,75 @@ impl StatusStore {
         signals: &IngestSignals<'_>,
         liveness: &(impl ProcessLiveness + ?Sized),
     ) -> io::Result<IngestSessionOutcome> {
-        let _guard = self.lock()?;
-        let snapshot = self.read_all()?;
+        self.lock_ledger()?.ingest_session(event, signals, liveness)
+    }
+
+    pub(crate) fn reconcile_delivery(
+        &self,
+        sent: &StatusEvent,
+        deadline: Instant,
+    ) -> io::Result<Option<CurrentStatus>> {
+        let lock_deadline = self.deadline.map_or(deadline, |limit| limit.min(deadline));
+        let guard = LockGuard::acquire_until(&self.lock_path, lock_deadline)?;
+        let mut ledger = self.locked_ledger(guard);
+        let path = self.binding_path(&sent.binding_id)?;
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice::<StoredStatusWire>(&bytes)
+                .map(|wire| Some(CurrentStatus::Stored(wire.status)))
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("failed to parse status record {}: {e}", path.display()),
+                    )
+                }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !sent.running => Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let adopted_by = if matches!(
+                    profile(sent.agent).child_tracking,
+                    ChildTracking::LinkedSessions { .. }
+                ) {
+                    let snapshot = self.read_all()?;
+                    find_linked_root(&snapshot.records, sent, &child_key(&sent.session.id))
+                        .filter(|root| !root.retired)
+                        .map(|root| Box::new(root.status.clone()))
+                } else {
+                    None
+                };
+                if Instant::now() >= lock_deadline {
+                    return Ok(None);
+                }
+                // Reassert the binding's absence before a later hook can recreate it.
+                let removal = ledger.removal_event(sent.clone())?;
+                Ok(Some(CurrentStatus::Removed {
+                    removal,
+                    adopted_by,
+                }))
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+fn has_revisions(records: &[(PathBuf, StoredStatus)]) -> bool {
+    records
+        .iter()
+        .any(|(_, stored)| stored.status.revision.is_some())
+}
+
+struct LockedLedger<'a> {
+    store: &'a StatusStore,
+    revisions: RevisionAllocator<'a>,
+    _guard: LockGuard,
+}
+
+impl LockedLedger<'_> {
+    fn ingest_session(
+        &mut self,
+        event: &mut StatusEvent,
+        signals: &IngestSignals<'_>,
+        liveness: &(impl ProcessLiveness + ?Sized),
+    ) -> io::Result<IngestSessionOutcome> {
+        let snapshot = self.store.read_all()?;
         if let Some(earlier) = binding_before_host_rename(event, &snapshot.records) {
             event.binding_id.clone_from(&earlier.binding_id);
             event.process.clone_from(&earlier.process);
@@ -359,7 +445,7 @@ impl StatusStore {
     }
 
     fn ingest_root(
-        &self,
+        &mut self,
         event: &mut StatusEvent,
         previous: Option<&StoredStatus>,
         signals: &IngestSignals<'_>,
@@ -375,7 +461,7 @@ impl StatusStore {
             // ledger its pass or dead bindings for other agents go unannounced.
             return Ok(IngestSessionOutcome {
                 forward: false,
-                retired: Self::reconcile_existing_records(
+                retired: self.reconcile_existing_records(
                     None,
                     snapshot.records,
                     snapshot.problems,
@@ -430,8 +516,8 @@ impl StatusStore {
             SessionContext::Relocated(seq) => Some(seq),
             _ => previous.and_then(|stored| stored.move_seq),
         };
-        self.persist_session(event, own_phase, children, mode.is_parallel(), move_seq)?;
-        let retired = Self::reconcile_existing_records(
+        *event = self.persist_session(event, own_phase, children, mode.is_parallel(), move_seq)?;
+        let retired = self.reconcile_existing_records(
             Some(event),
             snapshot.records,
             snapshot.problems,
@@ -445,20 +531,22 @@ impl StatusStore {
     }
 
     fn ingest_annotation(
-        &self,
+        &mut self,
         current: Option<StoredStatus>,
         signals: &IngestSignals<'_>,
         snapshot: StatusSnapshot,
         liveness: &(impl ProcessLiveness + ?Sized),
     ) -> io::Result<IngestSessionOutcome> {
-        let annotated = current.map(|stored| annotated(&stored, signals.details, &signals.traits));
-        if let Some(stored) = &annotated {
-            stored.write(&self.binding_path(&stored.status.binding_id)?)?;
-        }
+        let committed = current
+            .map(|stored| {
+                let path = self.store.binding_path(&stored.status.binding_id)?;
+                self.write_status(&path, annotated(&stored, signals.details, &signals.traits))
+            })
+            .transpose()?;
         Ok(IngestSessionOutcome {
             forward: false,
-            retired: Self::reconcile_existing_records(
-                annotated.as_ref().map(|stored| &stored.status),
+            retired: self.reconcile_existing_records(
+                committed.as_ref().map(|stored| &stored.status),
                 snapshot.records,
                 snapshot.problems,
                 false,
@@ -468,7 +556,7 @@ impl StatusStore {
     }
 
     fn store_update(
-        &self,
+        &mut self,
         event: &mut StatusEvent,
         root: Option<&StoredStatus>,
         update: Option<ChildUpdate>,
@@ -479,7 +567,7 @@ impl StatusStore {
             let current = root.filter(|root| !root.retired).map(|root| &root.status);
             return Ok(IngestSessionOutcome {
                 forward: false,
-                retired: Self::reconcile_existing_records(
+                retired: self.reconcile_existing_records(
                     current,
                     snapshot.records,
                     snapshot.problems,
@@ -488,9 +576,9 @@ impl StatusStore {
                 ),
             });
         };
-        stored.write(&self.binding_path(&stored.status.binding_id)?)?;
-        *event = stored.status;
-        let retired = Self::reconcile_existing_records(
+        let path = self.store.binding_path(&stored.status.binding_id)?;
+        *event = self.write_status(&path, stored)?.status;
+        let retired = self.reconcile_existing_records(
             Some(event),
             snapshot.records,
             snapshot.problems,
@@ -505,7 +593,7 @@ impl StatusStore {
 
     // A stray record already reached the sinks, so its deletion is reported too.
     fn ingest_spawned_child(
-        &self,
+        &mut self,
         event: &mut StatusEvent,
         root: &StoredStatus,
         update: Option<ChildUpdate>,
@@ -513,22 +601,30 @@ impl StatusStore {
         mut snapshot: StatusSnapshot,
         liveness: &(impl ProcessLiveness + ?Sized),
     ) -> io::Result<IngestSessionOutcome> {
-        if let Some(stray) = stray {
-            self.remove_binding(&stray.status.binding_id)?;
+        if stray.is_some() && update.is_some() {
+            self.revisions
+                .ensure(2, || self.store.has_revised_statuses())?;
+        }
+        let removal = if let Some(stray) = stray {
+            let path = self.store.binding_path(&stray.status.binding_id)?;
+            let removal = self.remove_announced_status(&path, stray.status.clone())?;
             snapshot
                 .records
                 .retain(|(_, stored)| stored.status.binding_id != stray.status.binding_id);
-        }
+            Some(removal)
+        } else {
+            None
+        };
         let Some(ChildUpdate { stored, visible }) = update else {
-            let mut retired = Self::reconcile_existing_records(
+            let mut retired = self.reconcile_existing_records(
                 Some(&root.status),
                 snapshot.records,
                 snapshot.problems,
                 false,
                 liveness,
             );
-            if let Some(stray) = stray {
-                retired.events.push(stray_removal(stray));
+            if let Some(removal) = removal {
+                retired.events.push(removal);
                 *event = child_labelled(&root.status, event);
             }
             return Ok(IngestSessionOutcome {
@@ -536,64 +632,34 @@ impl StatusStore {
                 retired,
             });
         };
-        stored.write(&self.binding_path(&stored.status.binding_id)?)?;
-        *event = stored.status;
-        let mut retired = Self::reconcile_existing_records(
+        let path = self.store.binding_path(&stored.status.binding_id)?;
+        *event = self.write_status(&path, stored)?.status;
+        let mut retired = self.reconcile_existing_records(
             Some(event),
             snapshot.records,
             snapshot.problems,
             false,
             liveness,
         );
-        if let Some(stray) = stray {
-            retired.events.push(stray_removal(stray));
-        }
+        retired.events.extend(removal);
         Ok(IngestSessionOutcome {
             forward: visible || stray.is_some(),
             retired,
         })
     }
 
-    pub(crate) fn current_status(&self, sent: &StatusEvent) -> io::Result<CurrentStatus> {
-        let _guard = self.lock()?;
-        let path = self.binding_path(&sent.binding_id)?;
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<StoredStatusWire>(&bytes)
-                .map(|wire| CurrentStatus::Stored(wire.status))
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("failed to parse status record {}: {e}", path.display()),
-                    )
-                }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if !matches!(
-                    profile(sent.agent).child_tracking,
-                    ChildTracking::LinkedSessions { .. }
-                ) {
-                    return Ok(CurrentStatus::Gone);
-                }
-                let snapshot = self.read_all()?;
-                Ok(
-                    find_linked_root(&snapshot.records, sent, &child_key(&sent.session.id))
-                        .filter(|root| !root.retired)
-                        .map_or(CurrentStatus::Gone, |root| {
-                            CurrentStatus::Adopted(root.status.clone())
-                        }),
-                )
-            }
-            Err(e) => Err(e),
-        }
-    }
-
     fn persist_session(
-        &self,
+        &mut self,
         event: &StatusEvent,
         own_phase: Phase,
         children: Children,
         parallel: bool,
         move_seq: Option<u64>,
-    ) -> io::Result<()> {
+    ) -> io::Result<StatusEvent> {
+        let path = self.store.binding_path(&event.binding_id)?;
+        if !event.running && event.process.is_none() {
+            return self.remove_announced_status(&path, event.clone());
+        }
         let stored = StoredStatus {
             status: event.clone(),
             own_phase,
@@ -601,16 +667,63 @@ impl StatusStore {
             children,
             held: false,
             parallel,
-            retired: !event.running && event.process.is_some(),
+            retired: !event.running,
         };
-        if !event.running && event.process.is_none() {
-            self.remove_binding(&event.binding_id)
+        Ok(self.write_status(&path, stored)?.status)
+    }
+
+    fn next_revision(&mut self) -> io::Result<StatusRevision> {
+        self.revisions.next(|| self.store.has_revised_statuses())
+    }
+
+    fn write_status(&mut self, path: &Path, mut stored: StoredStatus) -> io::Result<StoredStatus> {
+        stored.status.revision = Some(self.next_revision()?);
+        stored.write(path)?;
+        Ok(stored)
+    }
+
+    fn removal_event(&mut self, mut status: StatusEvent) -> io::Result<StatusEvent> {
+        status.running = false;
+        status.revision = Some(self.next_revision()?);
+        Ok(status)
+    }
+
+    fn remove_announced_status(
+        &mut self,
+        path: &Path,
+        status: StatusEvent,
+    ) -> io::Result<StatusEvent> {
+        let removal = self.removal_event(status)?;
+        remove_record(path)?;
+        Ok(removal)
+    }
+
+    fn remove_unannounced_status(&self, path: &Path, revised: bool) -> io::Result<()> {
+        if revised {
+            require_initialization_evidence(&self.store.revision_path)?;
+        }
+        remove_record(path)
+    }
+
+    fn remove_status(
+        &mut self,
+        path: &Path,
+        stored: Option<StoredStatus>,
+        sweepable: bool,
+    ) -> io::Result<Option<StatusEvent>> {
+        let revised = stored
+            .as_ref()
+            .is_some_and(|stored| stored.status.revision.is_some());
+        if let Some(status) = stored.filter(|_| sweepable).and_then(ended_status) {
+            self.remove_announced_status(path, status).map(Some)
         } else {
-            stored.write(&self.binding_path(&event.binding_id)?)
+            self.remove_unannounced_status(path, revised)?;
+            Ok(None)
         }
     }
 
     fn reconcile_existing_records(
+        &mut self,
         current: Option<&StatusEvent>,
         records: Vec<(PathBuf, StoredStatus)>,
         problems: Vec<String>,
@@ -627,7 +740,11 @@ impl StatusStore {
                 continue;
             }
             if current.is_some_and(|event| is_same_session_in_process(event, &stored.status)) {
-                outcome.problems.extend(removal_problem(&path));
+                if let Err(e) =
+                    self.remove_unannounced_status(&path, stored.status.revision.is_some())
+                {
+                    outcome.problems.push(removal_problem(&path, &e));
+                }
                 continue;
             }
             if retire_superseded
@@ -640,34 +757,35 @@ impl StatusStore {
                 stored.children = all_idle(&stored.children);
                 stored.held = false;
                 stored.status.phase = aggregate_phase(stored.own_phase, &stored.children, false);
-                match stored.write(&path) {
-                    Ok(()) => {
-                        outcome.events.push(stored.status.clone());
+                match self.write_status(&path, stored) {
+                    Ok(committed) => {
+                        outcome.events.push(committed.status.clone());
+                        stored = committed;
                     }
-                    Err(e) => outcome.problems.push(format!(
-                        "failed to retire superseded status record {}: {e}",
-                        path.display()
-                    )),
+                    Err(e) => {
+                        outcome.problems.push(format!(
+                            "failed to retire superseded status record {}: {e}",
+                            path.display()
+                        ));
+                        continue;
+                    }
                 }
             }
             if is_sweepable(&stored, liveness, now) {
-                if let Some(problem) = removal_problem(&path) {
-                    outcome.problems.push(problem);
-                    continue;
+                match self.remove_status(&path, Some(stored), true) {
+                    Ok(removal) => outcome.events.extend(removal),
+                    Err(e) => outcome.problems.push(removal_problem(&path, &e)),
                 }
-                outcome.events.extend(ended_status(stored));
             }
         }
         outcome
     }
+}
 
+impl StatusStore {
     #[cfg(test)]
     pub(crate) fn end(&self, binding_id: &str) -> io::Result<()> {
         let _guard = self.lock()?;
-        self.remove_binding(binding_id)
-    }
-
-    fn remove_binding(&self, binding_id: &str) -> io::Result<()> {
         remove_record(&self.binding_path(binding_id)?)
     }
 
@@ -681,6 +799,11 @@ impl StatusStore {
             records: scanned.records,
             problems: scanned.problems,
         })
+    }
+
+    fn has_revised_statuses(&self) -> io::Result<bool> {
+        self.read_all()
+            .map(|snapshot| has_revisions(&snapshot.records))
     }
 
     #[cfg(test)]
@@ -738,9 +861,9 @@ impl StatusStore {
         &self,
         liveness: &L,
     ) -> io::Result<SweepOutcome> {
-        let _guard = self.lock()?;
+        let mut ledger = self.lock_ledger()?;
         let snapshot = self.read_all()?;
-        Ok(Self::reconcile_existing_records(
+        Ok(ledger.reconcile_existing_records(
             None,
             snapshot.records,
             snapshot.problems,
@@ -753,8 +876,8 @@ impl StatusStore {
         &self,
         liveness: &L,
     ) -> io::Result<ResetOutcome> {
-        let _guard = self
-            .lock()
+        let mut ledger = self
+            .lock_ledger()
             .map_err(|e| io::Error::new(e.kind(), format!("failed to lock the ledger: {e}")))?;
         let listed = json_record_paths(&self.bindings_dir, "status").map_err(|e| {
             io::Error::new(
@@ -770,16 +893,16 @@ impl StatusStore {
         };
         for path in &listed.paths {
             let stored = read_stored(path);
-            if let Some(problem) = removal_problem(path) {
-                outcome.problems.push(problem);
-                continue;
+            let sweepable = stored
+                .as_ref()
+                .is_some_and(|stored| is_sweepable(stored, liveness, now));
+            match ledger.remove_status(path, stored, sweepable) {
+                Ok(removal) => {
+                    outcome.removed += 1;
+                    outcome.ended.extend(removal);
+                }
+                Err(e) => outcome.problems.push(removal_problem(path, &e)),
             }
-            outcome.removed += 1;
-            outcome.ended.extend(
-                stored
-                    .filter(|stored| is_sweepable(stored, liveness, now))
-                    .and_then(ended_status),
-            );
         }
         Ok(outcome)
     }
@@ -860,7 +983,21 @@ impl StatusStore {
 
     pub(crate) fn parse_problems(&self) -> io::Result<Vec<String>> {
         let _guard = self.lock()?;
-        Ok(self.read_all()?.problems)
+        let StatusSnapshot {
+            records,
+            mut problems,
+        } = self.read_all()?;
+        let check = read_clock(&self.revision_path).and_then(|clock| {
+            if clock.is_none() {
+                require_uninitialized(&self.revision_path, || Ok(has_revisions(&records)))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = check {
+            problems.push(e.to_string());
+        }
+        Ok(problems)
     }
 
     pub(crate) fn sessions_envelope<L: ProcessLiveness + ?Sized>(
@@ -985,12 +1122,6 @@ fn refreshed(
         stored: next,
         visible: true,
     })
-}
-
-fn stray_removal(stray: &StoredStatus) -> StatusEvent {
-    let mut status = stray.status.clone();
-    status.running = false;
-    status
 }
 
 fn child_labelled(root: &StatusEvent, child: &StatusEvent) -> StatusEvent {
@@ -1325,17 +1456,12 @@ fn read_stored(path: &Path) -> Option<StoredStatus> {
         .map(StoredStatus::from)
 }
 
-fn removal_problem(path: &Path) -> Option<String> {
-    remove_record(path)
-        .err()
-        .map(|e| format!("failed to remove status record {}: {e}", path.display()))
+fn removal_problem(path: &Path, error: &io::Error) -> String {
+    format!("failed to remove status record {}: {error}", path.display())
 }
 
-fn ended_status(mut stored: StoredStatus) -> Option<StatusEvent> {
-    (stored.status.process.is_some() && !stored.retired).then(|| {
-        stored.status.running = false;
-        stored.status
-    })
+fn ended_status(stored: StoredStatus) -> Option<StatusEvent> {
+    (stored.status.process.is_some() && !stored.retired).then_some(stored.status)
 }
 
 fn remove_record(path: &Path) -> io::Result<()> {

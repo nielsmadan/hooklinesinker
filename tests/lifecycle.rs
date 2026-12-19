@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+const LAST_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[test]
 fn cursor_private_payloads_stay_out_of_persisted_records_and_sink_bodies() {
@@ -260,6 +261,13 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
     ] {
         let mut f = Fixture::new();
         f.owner.nearest = Some(Agent::Cursor);
+        f.send(
+            Agent::Cursor,
+            "sessionStart",
+            &json!({"conversation_id": "setup"}),
+        );
+        assert_eq!(f.store.reset(&f.owner).unwrap().removed, 1);
+        let delivered_before = f.bodies().len();
         let held = Arc::new(Mutex::new(None));
         let path = f.root.join(lock);
         if after_delivery {
@@ -282,10 +290,9 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
         } else {
             *held.lock().unwrap() = Some(LockGuard::acquire(&path).unwrap());
         }
+        let store = StatusStore::open(&f.root).unwrap();
         let started = Instant::now();
-        let store = StatusStore::open(&f.root)
-            .unwrap()
-            .with_deadline(started + Duration::from_millis(250));
+        let store = store.with_deadline(started + Duration::from_millis(250));
         let outcome = handle_ingest(
             &IngestContext {
                 store: &store,
@@ -302,8 +309,13 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
         );
         let elapsed = started.elapsed();
         held.lock().unwrap().take();
-        let problem = outcome.problem.unwrap();
-        assert!(problem.contains(lock), "{problem}");
+        let problem = outcome
+            .problem
+            .expect("the held lock should report a timeout");
+        assert!(
+            problem.contains(lock),
+            "{lock} after_delivery={after_delivery}: {problem} ({elapsed:?})"
+        );
         if health_recorded {
             assert!(
                 f.store
@@ -323,8 +335,16 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
             elapsed < Duration::from_secs(1),
             "{lock} after_delivery={after_delivery}: {elapsed:?}"
         );
-        assert_eq!(f.bodies().len(), expected_deliveries);
-        assert_eq!(f.records().len(), expected_records);
+        assert_eq!(
+            f.bodies().len() - delivered_before,
+            expected_deliveries,
+            "{lock} after_delivery={after_delivery}: {problem} ({elapsed:?})"
+        );
+        assert_eq!(
+            f.records().len(),
+            expected_records,
+            "{lock} after_delivery={after_delivery}: {problem} ({elapsed:?})"
+        );
     }
 }
 
@@ -431,15 +451,19 @@ impl Fixture {
         self.send_in(agent, event, payload, &HookEnvironment::default());
     }
 
+    fn context(&self) -> IngestContext<'_> {
+        IngestContext {
+            store: &self.store,
+            consumers: Some(&self.consumers),
+            liveness: &self.owner,
+            http_client: &self.sink,
+            now: crate::processes::Timestamp::now(),
+        }
+    }
+
     fn send_in(&self, agent: Agent, event: &str, payload: &Value, env: &HookEnvironment) {
         let outcome = handle_ingest(
-            &IngestContext {
-                store: &self.store,
-                consumers: Some(&self.consumers),
-                liveness: &self.owner,
-                http_client: &self.sink,
-                now: crate::processes::Timestamp::now(),
-            },
+            &self.context(),
             agent,
             event,
             &payload.to_string(),
@@ -949,6 +973,11 @@ fn opencode_v2_sink_converges_when_a_source_withdrawal_arrives_after_the_move() 
     assert_eq!(bodies[3]["session"]["cwd"], "/work/b");
     assert_eq!(bodies[3]["phase"], "working");
     assert_eq!(bodies[3]["running"], true);
+    let (ledger, moved) = revision_of(&bodies[1]);
+    let (withdrawal_ledger, withdrawn) = revision_of(&bodies[2]);
+    assert_eq!(ledger, withdrawal_ledger);
+    assert!(moved > withdrawn);
+    assert_eq!(bodies[3]["revision"], bodies[1]["revision"]);
 }
 
 #[test]
@@ -1140,29 +1169,11 @@ fn lifecycle_metadata_stays_out_of_the_wire_protocol() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    assert_eq!(
-        keys,
-        [
-            "activity",
-            "agent",
-            "bindingId",
-            "event",
-            "git",
-            "observedAt",
-            "phase",
-            "process",
-            "protocol",
-            "remoteHost",
-            "running",
-            "session",
-            "terminal",
-            "tmux"
-        ]
-    );
+    assert_eq!(keys, WIRE_KEYS);
     let _: StatusEvent = serde_json::from_value(wire).unwrap();
 }
 
-const WIRE_KEYS: [&str; 14] = [
+const WIRE_KEYS: [&str; 15] = [
     "activity",
     "agent",
     "bindingId",
@@ -1173,6 +1184,7 @@ const WIRE_KEYS: [&str; 14] = [
     "process",
     "protocol",
     "remoteHost",
+    "revision",
     "running",
     "session",
     "terminal",
@@ -1544,6 +1556,393 @@ fn child_events_refresh_the_root_terminal_in_the_same_process() {
     assert_eq!(fixture.record("a")["terminal"]["sessionId"], "w1t0p0:moved");
 }
 
+fn revision_of(status: &Value) -> (&str, u64) {
+    let revision = &status["revision"];
+    (
+        revision["ledgerId"].as_str().expect("status ledger ID"),
+        revision["sequence"].as_u64().expect("status sequence"),
+    )
+}
+
+#[test]
+fn revisions_order_same_second_updates_even_when_stop_reaches_the_sink_first() {
+    let fixture = std::sync::Arc::new(Fixture::new());
+    let send = |fixture: &Fixture, event| {
+        let input = r#"{"session_id":"same-second"}"#;
+        let Normalized::Recordable(mut status, details, traits) = normalize(
+            Agent::Codex,
+            event,
+            input,
+            &HookEnvironment::default(),
+            Some(fixture.owner.identity.clone()),
+        )
+        .unwrap() else {
+            panic!("expected a recordable {event}");
+        };
+        status.observed_at = "2026-12-19T13:00:00Z".into();
+        let outcome = handle_normalized(
+            &IngestContext {
+                store: &fixture.store,
+                consumers: Some(&fixture.consumers),
+                liveness: &fixture.owner,
+                http_client: &fixture.sink,
+                now: crate::processes::Timestamp::now(),
+            },
+            Agent::Codex,
+            event,
+            input,
+            Ok(Normalized::Recordable(status, details, traits)),
+        );
+        assert_eq!(outcome.problem, None);
+    };
+    let concurrent = std::sync::Arc::clone(&fixture);
+    *fixture.sink.2.lock().unwrap() = Some(Box::new(move || send(&concurrent, "Stop")));
+    send(&fixture, "UserPromptSubmit");
+
+    let bodies = fixture.bodies();
+    let [stop, working, resend] = bodies.as_slice() else {
+        panic!("expected Stop, the delayed turn start, and a correction: {bodies:?}");
+    };
+    assert_eq!(stop["event"], "Stop");
+    assert_eq!(stop["phase"], "idle");
+    assert_eq!(working["event"], "UserPromptSubmit");
+    assert_eq!(working["phase"], "working");
+    assert_eq!(stop["observedAt"], working["observedAt"]);
+    assert_eq!(stop["bindingId"], working["bindingId"]);
+    let (ledger, stopped) = revision_of(stop);
+    let (older_ledger, started) = revision_of(working);
+    assert_eq!(ledger, older_ledger);
+    assert!(stopped > started);
+    assert_eq!(resend["event"], "resend:Stop");
+    assert_eq!(resend["revision"], stop["revision"]);
+    let snapshot = fixture.store.sessions_envelope(&fixture.owner);
+    let [session] = snapshot.sessions.as_slice() else {
+        panic!("expected exactly one running session");
+    };
+    assert_eq!(serde_json::to_value(session).unwrap(), *stop);
+}
+
+#[test]
+fn ledger_revisions_survive_reset_and_reopen_without_colliding_with_another_ledger() {
+    let mut fixture = Fixture::new();
+    let input = json!({"session_id":"same-session"});
+    fixture.send(Agent::Claude, "UserPromptSubmit", &input);
+    let before = last_body(&fixture);
+    let (ledger, old_sequence) = revision_of(&before);
+
+    let reset = fixture.store.reset(&fixture.owner).unwrap();
+    assert_eq!(reset.removed, 1);
+    assert_eq!(reset.ended, [] as [StatusEvent; 0]);
+    fixture.store = StatusStore::open(&fixture.root).unwrap();
+    fixture.send(Agent::Claude, "Stop", &input);
+    let after = last_body(&fixture);
+    let (same_ledger, new_sequence) = revision_of(&after);
+    assert_eq!(after["bindingId"], before["bindingId"]);
+    assert_eq!(same_ledger, ledger);
+    assert!(new_sequence > old_sequence);
+
+    let independent = Fixture::new();
+    independent.send(Agent::Claude, "UserPromptSubmit", &input);
+    let other = last_body(&independent);
+    assert_eq!(other["bindingId"], before["bindingId"]);
+    assert_ne!(revision_of(&other).0, ledger);
+}
+
+#[test]
+fn a_legacy_record_acquires_a_revision_on_its_next_commit() {
+    let fixture = Fixture::new();
+    fixture.seed(Agent::Claude, "legacy", &json!({}));
+    let snapshot = fixture.store.sessions_envelope(&fixture.owner);
+    let [legacy] = snapshot.sessions.as_slice() else {
+        panic!("expected one readable legacy record");
+    };
+    assert_eq!(legacy.phase, Phase::Working);
+    assert_eq!(legacy.revision, None);
+
+    fixture.send(Agent::Claude, "Stop", &json!({"session_id":"legacy"}));
+    let committed = last_body(&fixture);
+    assert_eq!(committed["bindingId"], legacy.binding_id);
+    assert_eq!(committed["phase"], "idle");
+    assert_eq!(fixture.record("legacy")["revision"], committed["revision"]);
+    let (_, sequence) = revision_of(&committed);
+    assert!(sequence > 0);
+}
+
+fn assert_newer_revision(earlier: &Value, later: &Value) {
+    assert_eq!(later["bindingId"], earlier["bindingId"]);
+    let (ledger, old) = revision_of(earlier);
+    let (same_ledger, new) = revision_of(later);
+    assert_eq!(same_ledger, ledger);
+    assert!(new > old, "expected {new} to be newer than {old}");
+}
+
+#[test]
+fn invalid_stored_revisions_report_a_problem_without_hiding_valid_sessions() {
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &json!({"session_id": "valid"}),
+    );
+    let valid = last_body(&fixture);
+    let (ledger, _) = revision_of(&valid);
+    for (id, sequence) in [("zero", 0), ("overflow", LAST_SAFE_JSON_INTEGER + 1)] {
+        fixture.seed(
+            Agent::Claude,
+            id,
+            &json!({
+                "revision": {"ledgerId": ledger, "sequence": sequence},
+            }),
+        );
+    }
+
+    let snapshot = fixture.store.sessions_envelope(&fixture.owner);
+    assert_eq!(
+        serde_json::to_value(snapshot.sessions).unwrap(),
+        json!([valid])
+    );
+    assert_eq!(snapshot.problems.len(), 2);
+    assert!(
+        snapshot
+            .problems
+            .iter()
+            .all(|problem| problem.message.contains("JavaScript-safe integer"))
+    );
+}
+
+#[test]
+fn a_missing_clock_cannot_replace_the_ledger_with_or_without_live_records() {
+    for marker_survives in [false, true] {
+        let fixture = Fixture::new();
+        let input = json!({"session_id": "known"});
+        fixture.send(Agent::Claude, "SessionStart", &input);
+        let before = last_body(&fixture);
+        if !marker_survives {
+            std::fs::remove_file(fixture.root.join("revisions.initialized")).unwrap();
+        }
+        let path = fixture.root.join("revisions.json");
+        let clock = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let reset = fixture.store.reset(&fixture.owner).unwrap();
+        assert_eq!(reset.ended, [] as [StatusEvent; 0]);
+        if marker_survives {
+            assert_eq!((reset.removed, reset.problems), (1, Vec::new()));
+        } else {
+            assert_eq!(reset.removed, 0);
+            let [problem] = reset.problems.as_slice() else {
+                panic!("expected a clock problem: {:?}", reset.problems);
+            };
+            assert!(
+                problem.contains("missing for an initialized ledger"),
+                "{problem}"
+            );
+            assert_eq!(fixture.record("known")["revision"], before["revision"]);
+        }
+        let problems = fixture.store.parse_problems().unwrap();
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].contains("missing for an initialized ledger"),
+            "{problems:?}"
+        );
+        let outcome = handle_ingest(
+            &fixture.context(),
+            Agent::Claude,
+            "Stop",
+            &input.to_string(),
+            &HookEnvironment::default(),
+            100,
+        );
+        assert!(
+            outcome
+                .problem
+                .unwrap()
+                .contains("missing for an initialized ledger")
+        );
+        assert_eq!(fixture.bodies().as_slice(), std::slice::from_ref(&before));
+        assert_eq!(
+            std::fs::read(&path).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        std::fs::write(&path, clock).unwrap();
+        fixture.send(Agent::Claude, "Stop", &input);
+        assert_newer_revision(&before, &last_body(&fixture));
+    }
+}
+
+#[test]
+fn reset_reports_the_dead_record_it_cannot_announce_and_recovers_on_retry() {
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &json!({"session_id": "live"}),
+    );
+    let before = last_body(&fixture);
+    seed_dead(&fixture, "dead");
+    let path = fixture.root.join("revisions.json");
+    let clock = std::fs::read(&path).unwrap();
+    std::fs::write(&path, "{").unwrap();
+    let ctx = IngestContext {
+        liveness: &Pid42,
+        ..fixture.context()
+    };
+
+    let partial = hooklinesinker::ingest::reset_sessions(&ctx).unwrap();
+    assert_eq!(partial.removed, 1);
+    assert_eq!(partial.problems.len(), 1);
+    assert!(partial.problems[0].contains("revisions.json"));
+    assert_eq!(fixture.records().len(), 1);
+    assert_eq!(fixture.record("dead")["session"]["id"], "dead");
+    assert_eq!(fixture.bodies().as_slice(), std::slice::from_ref(&before));
+
+    std::fs::write(&path, clock).unwrap();
+    let retry = hooklinesinker::ingest::reset_sessions(&ctx).unwrap();
+    assert_eq!((retry.removed, retry.problems), (1, Vec::new()));
+    assert_eq!(fixture.records(), [] as [(PathBuf, Value); 0]);
+    let removal = last_body(&fixture);
+    assert_eq!(removal["session"]["id"], "dead");
+    assert_eq!(removal["event"], "swept");
+    assert_eq!(removal["running"], false);
+    let (ledger, sequence) = revision_of(&removal);
+    assert_eq!(ledger, revision_of(&before).0);
+    assert!(sequence > revision_of(&before).1);
+}
+
+struct Pid42;
+
+impl ProcessLiveness for Pid42 {
+    fn process_is_alive(&self, process: &ProcessIdentity) -> bool {
+        process.pid == 42
+    }
+}
+
+impl ProcessLookup for Pid42 {
+    fn owner_of(&self, _: u32, _: Agent) -> Option<ProcessIdentity> {
+        None
+    }
+}
+
+fn seed_dead(fixture: &Fixture, id: &str) {
+    fixture.seed(
+        Agent::Claude,
+        id,
+        &json!({"process": {
+            "pid": 9999, "startedAt": "2026-09-18T00:00:00Z", "host": "test-host",
+        }}),
+    );
+}
+
+#[test]
+fn an_announced_reset_refills_a_reservation_and_reopen_advances() {
+    let mut fixture = Fixture::new();
+    for i in 0..34 {
+        seed_dead(&fixture, &format!("dead-{i}"));
+    }
+    let reset = fixture.store.reset(&Pid42).unwrap();
+    assert_eq!(
+        (reset.removed, reset.ended.len(), reset.problems),
+        (34, 34, Vec::new())
+    );
+    let revisions: Vec<_> = reset
+        .ended
+        .iter()
+        .map(|event| event.revision.as_ref().unwrap())
+        .collect();
+    let latest = revisions.last().unwrap();
+    assert!(
+        revisions
+            .iter()
+            .all(|revision| revision.ledger_id() == latest.ledger_id())
+    );
+    assert!(
+        revisions
+            .windows(2)
+            .all(|pair| pair[0].sequence() < pair[1].sequence())
+    );
+
+    fixture.store = StatusStore::open(&fixture.root).unwrap();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &json!({"session_id": "live"}),
+    );
+    let resumed = last_body(&fixture);
+    let (ledger, sequence) = revision_of(&resumed);
+    assert_eq!(ledger, latest.ledger_id());
+    assert!(sequence > latest.sequence());
+}
+
+#[test]
+fn a_processless_session_end_unlinks_the_record_and_announces_a_newer_revision() {
+    let fixture = Fixture::new();
+    let input = r#"{"session_id":"processless"}"#;
+    let send = |event| {
+        let outcome = handle_normalized(
+            &fixture.context(),
+            Agent::Claude,
+            event,
+            input,
+            normalize(
+                Agent::Claude,
+                event,
+                input,
+                &HookEnvironment::default(),
+                None,
+            ),
+        );
+        assert_eq!(outcome.problem, None);
+    };
+    send("SessionStart");
+    let live = fixture.record("processless");
+    assert_eq!(live["process"], Value::Null);
+    send("SessionEnd");
+    let ended = last_body(&fixture);
+    assert_eq!(ended["event"], "SessionEnd");
+    assert_eq!(ended["running"], false);
+    assert_eq!(fixture.records(), [] as [(PathBuf, Value); 0]);
+    assert_newer_revision(&live, &ended);
+}
+
+#[test]
+fn convergence_resends_a_newer_revision_even_when_its_visible_status_matches() {
+    let fixture = std::sync::Arc::new(Fixture::new());
+    codex_started(&fixture);
+    let input = json!({"session_id": "a", "tool_name": "Shell"});
+    let concurrent = std::sync::Arc::clone(&fixture);
+    let later_input = input.to_string();
+    *fixture.sink.2.lock().unwrap() = Some(Box::new(move || {
+        codex(&concurrent, "Stop", &json!({"session_id": "a"}));
+        let ctx = IngestContext {
+            consumers: None,
+            ..concurrent.context()
+        };
+        let outcome = handle_ingest(
+            &ctx,
+            Agent::Codex,
+            "PreToolUse",
+            &later_input,
+            &HookEnvironment::default(),
+            100,
+        );
+        assert_eq!(outcome.problem, None);
+    }));
+    codex(&fixture, "PreToolUse", &input);
+
+    let bodies = fixture.bodies();
+    let [_, stop, late, correction] = bodies.as_slice() else {
+        panic!("expected a correction for the newest commit: {bodies:?}");
+    };
+    assert_eq!(stop["event"], "Stop");
+    assert_eq!(late["event"], "PreToolUse");
+    assert_eq!(correction["event"], "resend:PreToolUse");
+    assert_eq!(correction["activity"], late["activity"]);
+    assert_newer_revision(late, stop);
+    assert_newer_revision(stop, correction);
+    assert_eq!(correction["revision"], fixture.record("a")["revision"]);
+}
+
 #[test]
 fn delivery_converges_on_the_stored_aggregate() {
     let fixture = Fixture::new();
@@ -1573,17 +1972,14 @@ fn delivery_converges_on_the_stored_aggregate() {
 }
 
 #[test]
-fn convergence_resends_a_removal_when_the_record_vanishes() {
-    let fixture = Fixture::new();
+fn convergence_orders_the_removal_when_reset_straddles_delivery() {
+    let fixture = std::sync::Arc::new(Fixture::new());
     codex_started(&fixture);
-    let (path, _) = fixture
-        .records()
-        .into_iter()
-        .find(|(_, value)| value["session"]["id"] == "a")
-        .unwrap();
-    // Stands in for a concurrent SessionEnd with no process that removed the record during our fan-out.
+    let concurrent = std::sync::Arc::clone(&fixture);
     *fixture.sink.1.lock().unwrap() = Some(Box::new(move || {
-        std::fs::remove_file(&path).unwrap();
+        let reset = concurrent.store.reset(&concurrent.owner).unwrap();
+        assert_eq!(reset.removed, 1);
+        assert_eq!(reset.ended, [] as [StatusEvent; 0]);
     }));
     codex(&fixture, "UserPromptSubmit", &json!({"session_id": "a"}));
     let bodies = fixture.bodies();
@@ -1593,6 +1989,17 @@ fn convergence_resends_a_removal_when_the_record_vanishes() {
     assert_eq!(bodies[2]["event"], "UserPromptSubmit");
     assert_eq!(bodies[2]["running"], false);
     assert_eq!(bodies[2]["bindingId"], bodies[1]["bindingId"]);
+    let (ledger, started) = revision_of(&bodies[1]);
+    let (removal_ledger, removed) = revision_of(&bodies[2]);
+    assert_eq!(removal_ledger, ledger);
+    assert!(removed > started);
+    codex(&fixture, "Stop", &json!({"session_id": "a"}));
+    let restored = last_body(&fixture);
+    assert_eq!(restored["bindingId"], bodies[2]["bindingId"]);
+    assert_eq!(restored["running"], true);
+    let (restored_ledger, resumed) = revision_of(&restored);
+    assert_eq!(restored_ledger, ledger);
+    assert!(resumed > removed);
 }
 
 #[test]
@@ -1701,11 +2108,17 @@ fn codex_subagent_lifecycle_tracks_each_child() {
         assert_eq!(body["session"]["id"], "a");
     }
 
+    let running = last_body(&fixture);
     codex(&fixture, "SessionEnd", &json!({"session_id": "a"}));
     let ended = last_body(&fixture);
     assert_eq!(ended["running"], false);
     assert_eq!(ended["session"]["id"], "a");
     assert_eq!(fixture.ids(), [] as [String; 0]);
+    let (ledger, earlier) = revision_of(&running);
+    let (same_ledger, terminated) = revision_of(&ended);
+    assert_eq!(same_ledger, ledger);
+    assert!(terminated > earlier);
+    assert_eq!(fixture.record("a")["revision"], ended["revision"]);
 }
 
 #[test]
@@ -1765,7 +2178,8 @@ fn superseded_roots_retire_with_their_children_idle() {
         "SubagentStart",
         &json!({"session_id": "a", "agent_id": "w"}),
     );
-    assert_eq!(last_body(&fixture)["phase"], "working");
+    let working = last_body(&fixture);
+    assert_eq!(working["phase"], "working");
     codex(&fixture, "SessionStart", &start(Agent::Codex, "b", "fork"));
     let retired = fixture
         .bodies()
@@ -1777,6 +2191,11 @@ fn superseded_roots_retire_with_their_children_idle() {
     let record = fixture.record("a");
     assert_eq!(record["retired"], true);
     assert_eq!(record["phase"], "idle");
+    assert_eq!(record["revision"], retired["revision"]);
+    let (ledger, started) = revision_of(&working);
+    let (retired_ledger, ended) = revision_of(&retired);
+    assert_eq!(retired_ledger, ledger);
+    assert!(ended > started);
     assert_eq!(
         record["children"],
         json!({ crate::children::child_key("w"): "idle" })
@@ -2192,6 +2611,7 @@ fn droid_child_event_before_its_session_start_leaves_no_stray_row() {
         &json!({"session_id": "C", "tool_name": "x"}),
     );
     assert_eq!(fixture.ids(), ["C", "P"]);
+    let stray = last_body(&fixture);
     droid(&fixture, "SessionStart", &droid_spawn("C", "P", "startup"));
     assert_eq!(fixture.ids(), ["P"]);
     assert_eq!(
@@ -2204,6 +2624,10 @@ fn droid_child_event_before_its_session_start_leaves_no_stray_row() {
         .find(|body| body["session"]["id"] == "C" && body["running"] == false)
         .expect("the stray C row is reported removed to sinks");
     assert_eq!(removal["event"], "swept");
+    let (ledger, started) = revision_of(&stray);
+    let (same_ledger, ended) = revision_of(&removal);
+    assert_eq!(same_ledger, ledger);
+    assert!(ended > started);
 }
 
 #[test]
@@ -2268,44 +2692,104 @@ fn droid_child_from_another_process_keeps_the_root_terminal() {
 
 #[test]
 fn convergence_reclaims_the_row_for_the_parent_that_adopted_a_stray() {
-    let fixture = Fixture::new();
+    let fixture = std::sync::Arc::new(Fixture::new());
     droid(
         &fixture,
         "SessionStart",
         &start(Agent::Droid, "P", "startup"),
     );
-    let status_dir = fixture.root.join("status");
-    // Stands in for a concurrent child SessionStart that folded the stray into P during our fan-out.
-    *fixture.sink.1.lock().unwrap() = Some(Box::new(move || {
-        for entry in std::fs::read_dir(&status_dir).unwrap() {
-            let path = entry.unwrap().path();
-            let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            if record["session"]["id"] == "C" {
-                std::fs::remove_file(&path).unwrap();
-            } else {
-                record["event"] = json!("child:SessionStart");
-                record["phase"] = json!("working");
-                record["children"] = json!({ crate::children::child_key("C"): "working" });
-                std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-            }
-        }
+    let concurrent = std::sync::Arc::clone(&fixture);
+    *fixture.sink.2.lock().unwrap() = Some(Box::new(move || {
+        droid(
+            &concurrent,
+            "SessionStart",
+            &droid_spawn("C", "P", "startup"),
+        );
     }));
     droid(
         &fixture,
         "PreToolUse",
         &json!({"session_id": "C", "tool_name": "x"}),
     );
-    let bodies = fixture.bodies().split_off(1);
-    assert_eq!(bodies.len(), 3);
-    assert_eq!(bodies[0]["session"]["id"], "C");
-    assert_eq!(bodies[0]["running"], true);
-    assert_eq!(bodies[1]["session"]["id"], "P");
-    assert_eq!(bodies[1]["event"], "resend:child:SessionStart");
-    assert_eq!(bodies[1]["phase"], "working");
-    assert_eq!(bodies[1]["running"], true);
-    assert_eq!(bodies[2]["session"]["id"], "C");
-    assert_eq!(bodies[2]["event"], "swept");
-    assert_eq!(bodies[2]["running"], false);
+    let bodies = fixture.bodies();
+    let [
+        started,
+        adopted,
+        removed,
+        stray,
+        parent_resend,
+        child_correction,
+    ] = bodies.as_slice()
+    else {
+        panic!("expected adoption and correction around stray delivery: {bodies:?}");
+    };
+    assert_newer_revision(started, adopted);
+    assert_eq!(adopted["event"], "child:SessionStart");
+    assert_eq!(adopted["phase"], "working");
+    assert_eq!(stray["session"]["id"], "C");
+    assert_eq!(stray["running"], true);
+    let mut expected = adopted.clone();
+    expected["event"] = "resend:child:SessionStart".into();
+    assert_eq!(parent_resend, &expected);
+    assert_eq!(parent_resend["revision"], fixture.record("P")["revision"]);
+    assert_eq!(removed["event"], "swept");
+    assert_eq!(removed["running"], false);
+    assert_eq!(child_correction["event"], "swept");
+    assert_eq!(child_correction["running"], false);
+    assert_newer_revision(stray, removed);
+    assert_newer_revision(removed, child_correction);
+    assert_eq!(fixture.ids(), ["P"]);
+}
+
+#[test]
+fn adoption_cannot_delete_a_stray_if_only_one_revision_is_left() {
+    let fixture = Fixture::new();
+    droid(
+        &fixture,
+        "SessionStart",
+        &start(Agent::Droid, "P", "startup"),
+    );
+    droid(
+        &fixture,
+        "PreToolUse",
+        &json!({"session_id": "C", "tool_name": "x"}),
+    );
+    let parent = fixture.record("P");
+    let stray = fixture.record("C");
+    let (ledger, _) = revision_of(&stray);
+    std::fs::write(
+        fixture.root.join("revisions.json"),
+        json!({
+            "ledgerId": ledger, "sequence": LAST_SAFE_JSON_INTEGER - 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let ctx = fixture.context();
+    let send = |event, input: Value| {
+        handle_ingest(
+            &ctx,
+            Agent::Droid,
+            event,
+            &input.to_string(),
+            &HookEnvironment::default(),
+            100,
+        )
+    };
+    let unavailable = send("SessionStart", droid_spawn("C", "P", "startup"));
+    assert!(unavailable.problem.unwrap().contains("sequence exhausted"));
+    assert_eq!(fixture.record("P"), parent);
+    assert_eq!(fixture.record("C"), stray);
+    assert_eq!(fixture.bodies().len(), 2);
+
+    droid(&fixture, "UserPromptSubmit", &json!({"session_id": "P"}));
+    let final_commit = last_body(&fixture);
+    assert_eq!(revision_of(&final_commit), (ledger, LAST_SAFE_JSON_INTEGER));
+    let exhausted = send("Stop", json!({"session_id": "P"}));
+    assert!(exhausted.problem.unwrap().contains("sequence exhausted"));
+    assert_eq!(fixture.record("P")["revision"], final_commit["revision"]);
+    assert_eq!(fixture.bodies().len(), 3);
 }
 
 fn text(value: &str) -> Field<String> {
@@ -2458,6 +2942,10 @@ fn an_annotation_updates_the_record_without_sending_or_changing_its_phase() {
     assert_eq!(record["phase"], "working");
     assert_eq!(record["event"], "UserPromptSubmit");
     assert_eq!(record["session"]["model"], "claude-sonnet");
+    let (ledger, annotated) = revision_of(&record);
+    let (earlier_ledger, prompted) = revision_of(before.last().unwrap());
+    assert_eq!(ledger, earlier_ledger);
+    assert!(annotated > prompted);
 
     fixture.send(Agent::Claude, "PreToolUse", &json!({"session_id": "a"}));
     assert_eq!(last_body(&fixture)["session"]["model"], "claude-sonnet");
@@ -2492,7 +2980,7 @@ fn a_subagent_start_on_a_working_codex_root_sends_the_new_count() {
     let fixture = Fixture::new();
     codex_started(&fixture);
     codex(&fixture, "UserPromptSubmit", &json!({"session_id": "a"}));
-    let before = fixture.bodies().len();
+    let before = fixture.bodies();
 
     codex(
         &fixture,
@@ -2500,11 +2988,17 @@ fn a_subagent_start_on_a_working_codex_root_sends_the_new_count() {
         &json!({"session_id": "a", "agent_id": "w"}),
     );
 
-    assert_eq!(fixture.bodies().len(), before + 1);
+    assert_eq!(fixture.bodies().len(), before.len() + 1);
     let started = last_body(&fixture);
     assert_eq!(started["event"], "child:SubagentStart");
     assert_eq!(started["phase"], "working");
     assert_eq!(started["activity"]["subagents"], 1);
+    assert_newer_revision(before.last().unwrap(), &started);
+    let snapshot = fixture.store.sessions_envelope(&fixture.owner);
+    assert_eq!(
+        snapshot.sessions[0].revision.as_ref().unwrap().sequence(),
+        revision_of(&started).1
+    );
 }
 
 #[test]
@@ -2689,7 +3183,8 @@ fn a_droid_tool_end_clears_the_tool_without_changing_the_phase() {
         "PreToolUse",
         &json!({"session_id": "P", "tool_name": "Execute"}),
     );
-    assert_eq!(last_body(&fixture)["activity"]["tool"], "Execute");
+    let started = last_body(&fixture);
+    assert_eq!(started["activity"]["tool"], "Execute");
 
     droid(
         &fixture,
@@ -2700,7 +3195,9 @@ fn a_droid_tool_end_clears_the_tool_without_changing_the_phase() {
     assert_eq!(ended["event"], "PostToolUse");
     assert_eq!(ended["phase"], "working");
     assert_eq!(ended["activity"], json!({"subagents": 0, "turns": 1}));
+    assert_newer_revision(&started, &ended);
     assert_eq!(fixture.record("P")["ownPhase"], "working");
+    assert_eq!(fixture.record("P")["revision"], ended["revision"]);
 
     let before = fixture.bodies().len();
     droid(
@@ -2709,6 +3206,11 @@ fn a_droid_tool_end_clears_the_tool_without_changing_the_phase() {
         &json!({"session_id": "P", "tool_name": "Execute"}),
     );
     assert_eq!(fixture.bodies().len(), before);
+    let snapshot = fixture.store.sessions_envelope(&fixture.owner);
+    assert_eq!(
+        snapshot.sessions[0].revision.as_ref().unwrap().sequence(),
+        revision_of(&ended).1
+    );
 }
 
 #[test]

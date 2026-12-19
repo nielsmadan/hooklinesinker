@@ -211,7 +211,7 @@ impl<C: HttpClient> SinkFanout<C> {
     }
 }
 
-fn status_sink(consumer: &Consumer) -> Option<&str> {
+pub(crate) fn status_sink(consumer: &Consumer) -> Option<&str> {
     consumer
         .capabilities
         .contains(&Capability::Status)
@@ -281,6 +281,7 @@ mod tests {
             phase: Phase::Working,
             running: true,
             observed_at: "2026-09-04T00:00:00Z".into(),
+            revision: None,
             session: SessionIdentity {
                 id: "s".into(),
                 cwd: "/tmp".into(),

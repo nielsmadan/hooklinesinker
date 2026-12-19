@@ -34,12 +34,14 @@ This is the [shell example](../examples/README.md#cli-poll) and
 
 3. Install or refresh the approved agent hooks as for polling. Read `sessions --json` after
    the listener is ready to populate the current live set. Apply the same compatibility rules
-   to snapshot records and POST bodies. Key rows by `bindingId`; guard newer events against an
-   older snapshot racing them. When a record has `running: false`, remove that binding regardless
-   of its phase.
-4. Poll again to reconcile the whole set after a gap, including removing rows no longer in the
-   live snapshot. Re-register and hydrate when your listener restarts. A new registration for
-   its name clears sink backoff.
+   to snapshot records and POST bodies. Within a ledger, key rows by `bindingId` and use
+   [revisions](#ordering-updates) to reject older records, including delayed removals.
+   A current `running: false` record removes its binding regardless of phase.
+4. Poll again to recover missed updates. A missing row has no revision to compare. Prune
+   only rows you knew about when the poll started and that haven’t been updated since.
+   Skip pruning if the poll fails, reports `problems`, or contains records you can’t decode
+   or account for. You can still merge valid records from a supported response. Re-register
+   and hydrate when your listener restarts; registering again clears sink backoff.
 
 Delivery is best effort, not an event history. Connection, response, and body each have a 200 ms
 limit within a shared request and fan-out budget. A failed delivery isn’t retried; later live
@@ -48,8 +50,9 @@ or re-registration. Sweep removals still get one attempt within the shared budge
 doesn’t undo the state write: `doctor` reports `sink_state` and `last_sink_error`, while the
 snapshot stays available. See [delivery details](status-lifecycle.md#consumer-contract-and-delivery).
 
-Try the [Node example](../examples/README.md#sink-server). This is how
-[Juggler](https://github.com/nielsmadan/juggler) receives status updates.
+Try the [Node example](../examples/README.md#sink-server) to see registration, hydration and
+POST delivery. It applies records in arrival order; apps that merge both sources should use
+[the ordering rules below](#ordering-updates).
 
 ## Protocol 1
 
@@ -73,6 +76,7 @@ A `sessions --json` response looks like this. Each webhook has the shape of one 
       "phase": "working",
       "running": true,
       "observedAt": "2026-12-19T13:00:00Z",
+      "revision": { "ledgerId": "e4957eef5f85615085397b2f981bc9d2", "sequence": 123 },
       "session": {
         "id": "example-session",
         "cwd": "/projects/widget",
@@ -93,9 +97,13 @@ A `sessions --json` response looks like this. Each webhook has the shape of one 
 
 ### Identity and phase
 
-- **Key a live row on `bindingId`.** `(agent, session.id)` identifies a conversation, but the
-  same conversation can run in more than one process. A record with an empty `session.id` can
-  arrive by webhook before the conversation is known; it isn’t stored or returned in snapshots.
+- **Key a live row on `bindingId` within its source.** `(agent, session.id)` identifies a
+  conversation, but the same conversation can run in more than one process. If you accept more
+  than one ledger, scope rows as well as ordering by ledger; two ledgers can emit the same
+  `bindingId`. Associate each webhook registration and poll command with its source so you
+  can place unrevisioned records and empty snapshots, too. Legacy and revisioned records
+  for the same binding can come from the same source. A record with an empty `session.id`
+  can arrive by webhook before the conversation is known; it isn’t stored or returned in snapshots.
 - **Branch on `running` and `phase`, not `event`.** Phases are `idle`, `working`, `permission`,
   `compacting`, and `unknown`. Treat an unfamiliar phase as `unknown`. The same phase may be
   sent again with updated details. `event` is a diagnostic label: it may be a native name, a
@@ -109,6 +117,29 @@ A `sessions --json` response looks like this. Each webhook has the shape of one 
 
 Snapshots list live records oldest `observedAt` first. They filter out dead processes without
 removing their records; a later hook can still sweep and announce the removal to push consumers.
+
+### Ordering updates
+
+When present, `revision` gives the order in which the ledger committed updates, even when
+`observedAt` is the same. `ledgerId` is opaque. `sequence` is a positive, JavaScript-safe
+integer that increases within that ledger; gaps are normal. The ID and counter survive process
+restarts and `sessions reset`.
+
+Keep the highest sequence for each (`ledgerId`, `bindingId`) pair. Ignore a smaller sequence
+for that pair, even if it arrived later. After applying `running: false`, keep that sequence
+so an older live record cannot bring the row back. An update to one binding does not make
+updates to another binding stale. If you keep this guarantee for an active source, the
+watermarks grow with the number of bindings seen. Neither a poll nor reset marks a cutoff at
+which it’s safe to forget them. Discard them when retiring a source and no longer accepting
+its outstanding deliveries.
+
+A stored status has the same revision in a snapshot and in a `resend:` correction. Equal
+revisions identify the same committed status; a snapshot can still refresh tmux terminal
+metadata at read time. When a record lacks `revision` (older producers, older stored records,
+or forward-only events), fall back to `observedAt` until you’ve seen a valid revision for that
+source and binding. After that, an unrevisioned record can’t supersede it. If you deliberately
+switch to an older producer, hydrate it as a new source. Treat a malformed revision as a bad
+record, not a legacy record. Do not compare sequences across ledger IDs.
 
 ### Optional details and compatibility
 
@@ -142,10 +173,11 @@ active binary in place:
 
 Exit 0 means the reset completed, including an empty ledger. Exit 1 means the reset failed or
 could only remove some records. The JSON is still printed and counts actual removals;
-`problems` contains strings, also written to stderr. On success, clear your own cached rows if
-your app initiated the reset. Hooklinesinker attempts sweep notifications for dead records,
-not removals for live rows. Other consumers can refresh their snapshots; running sessions
-reappear on their next hook. See [reset semantics](status-lifecycle.md#reset).
+`problems` contains strings, also written to stderr. Refresh your view with a new snapshot
+on either outcome, keeping the last seen revisions. Reset doesn’t announce removals for live
+rows or return a delivery cutoff: an unseen pre-reset POST can still arrive afterward, and a
+post-reset hook can arrive before the reset response. Running sessions reappear on their next
+hook. See [reset semantics and recovery](status-lifecycle.md#reset).
 
 ## Bundle the CLI
 

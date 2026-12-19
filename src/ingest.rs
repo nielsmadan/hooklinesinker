@@ -8,7 +8,7 @@ use crate::processes::ProcessLookup;
 use crate::processes::Timestamp;
 use crate::protocol::{Agent, StatusEvent};
 use crate::sinks::{
-    HttpClient, SinkFanout, SinkState, SinkStates, next_sink_state, sink_backing_off,
+    HttpClient, SinkFanout, SinkState, SinkStates, next_sink_state, sink_backing_off, status_sink,
 };
 use crate::state::{
     CurrentStatus, HealthKind, HealthProblem, IngestSessionOutcome, IngestSignals, ResetOutcome,
@@ -236,7 +236,8 @@ pub(crate) fn handle_normalized(
     let fan_out = fan_out_to_sinks(ctx, forwarded.as_ref(), swept, deadline);
     problems.extend(fan_out.problems);
     if convergence_needed
-        && fan_out.had_consumers
+        && fan_out.had_status_sink
+        && Instant::now() < deadline
         && let Some(sent) = forwarded.as_ref()
     {
         problems.extend(converge_on_stored_status(ctx, sent, deadline));
@@ -331,8 +332,16 @@ fn resend_labelled(status: &StatusEvent) -> StatusEvent {
     }
 }
 
-fn diverged(current: &StatusEvent, sent: &StatusEvent) -> bool {
-    current.phase != sent.phase
+fn should_resend(current: &StatusEvent, sent: &StatusEvent) -> bool {
+    let newer = current
+        .revision
+        .as_ref()
+        .zip(sent.revision.as_ref())
+        .is_some_and(|(current, sent)| {
+            current.ledger_id() == sent.ledger_id() && current.sequence() > sent.sequence()
+        });
+    newer
+        || current.phase != sent.phase
         || current.running != sent.running
         || current.session != sent.session
         || current.activity != sent.activity
@@ -346,35 +355,31 @@ fn converge_on_stored_status(
     sent: &StatusEvent,
     deadline: Instant,
 ) -> Vec<HealthProblem> {
-    match ctx.store.current_status(sent) {
-        Ok(CurrentStatus::Stored(current)) if diverged(&current, sent) => {
+    match ctx.store.reconcile_delivery(sent, deadline) {
+        Ok(Some(CurrentStatus::Stored(current))) if should_resend(&current, sent) => {
             fan_out_to_sinks(ctx, Some(&resend_labelled(&current)), Vec::new(), deadline).problems
         }
-        Ok(CurrentStatus::Adopted(root)) if sent.running => {
-            fan_out_to_sinks(
-                ctx,
-                Some(&resend_labelled(&root)),
-                vec![sent.clone()],
-                deadline,
-            )
-            .problems
+        Ok(Some(CurrentStatus::Removed {
+            removal,
+            adopted_by: Some(root),
+        })) => {
+            fan_out_to_sinks(ctx, Some(&resend_labelled(&root)), vec![removal], deadline).problems
         }
-        Ok(CurrentStatus::Gone) if sent.running => {
-            let mut removed = sent.clone();
-            removed.running = false;
-            fan_out_to_sinks(ctx, Some(&removed), Vec::new(), deadline).problems
-        }
+        Ok(Some(CurrentStatus::Removed {
+            removal,
+            adopted_by: None,
+        })) => fan_out_to_sinks(ctx, Some(&removal), Vec::new(), deadline).problems,
         Ok(_) => Vec::new(),
         Err(e) => vec![HealthProblem::new(
             HealthKind::Ingest,
-            format!("failed to re-read the session status after delivery: {e}"),
+            format!("failed to reconcile the session status after delivery: {e}"),
         )],
     }
 }
 
 struct FanOutOutcome {
     problems: Vec<HealthProblem>,
-    had_consumers: bool,
+    had_status_sink: bool,
 }
 
 fn fan_out_to_sinks(
@@ -387,13 +392,13 @@ fn fan_out_to_sinks(
     if forwarded.is_none() && swept.is_empty() {
         return FanOutOutcome {
             problems,
-            had_consumers: false,
+            had_status_sink: false,
         };
     }
     let Some(consumers) = ctx.consumers else {
         return FanOutOutcome {
             problems,
-            had_consumers: false,
+            had_status_sink: false,
         };
     };
 
@@ -406,7 +411,7 @@ fn fan_out_to_sinks(
             ));
             return FanOutOutcome {
                 problems,
-                had_consumers: false,
+                had_status_sink: false,
             };
         }
     };
@@ -417,26 +422,26 @@ fn fan_out_to_sinks(
         ));
     }
     let status_consumers = snapshot.consumers;
-    if status_consumers.is_empty() {
+    if !status_consumers
+        .iter()
+        .any(|consumer| status_sink(consumer).is_some())
+    {
         return FanOutOutcome {
             problems,
-            had_consumers: false,
+            had_status_sink: false,
         };
     }
 
-    let stored_states = if status_consumers.iter().any(|c| c.sink.is_some()) {
-        ctx.store
-            .claim_sink_retries(&status_consumers, ctx.now)
-            .unwrap_or_else(|e| {
-                problems.push(HealthProblem::new(
-                    HealthKind::Other,
-                    format!("failed to read sink states: {e}"),
-                ));
-                SinkStates::new()
-            })
-    } else {
-        SinkStates::new()
-    };
+    let stored_states = ctx
+        .store
+        .claim_sink_retries(&status_consumers, ctx.now)
+        .unwrap_or_else(|e| {
+            problems.push(HealthProblem::new(
+                HealthKind::Other,
+                format!("failed to read sink states: {e}"),
+            ));
+            SinkStates::new()
+        });
     let mut delivery = SinkDelivery::new(
         SinkFanout::new(ctx.http_client),
         &status_consumers,
@@ -472,7 +477,7 @@ fn fan_out_to_sinks(
     }
     FanOutOutcome {
         problems,
-        had_consumers: true,
+        had_status_sink: true,
     }
 }
 
@@ -592,7 +597,6 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
 fn synthetic_swept_event(mut swept: StatusEvent) -> StatusEvent {
     // The `swept` event name is part of the protocol 1 consumer contract.
     swept.event = "swept".to_string();
-    swept.running = false;
     swept.observed_at = crate::processes::now_rfc3339();
     swept
 }
@@ -653,15 +657,15 @@ mod tests {
             "remoteHost": null
         }))
         .unwrap();
-        assert!(!diverged(&sent, &sent));
+        assert!(!should_resend(&sent, &sent));
 
         let mut counted = sent.clone();
         counted.activity.subagents = 2;
-        assert!(diverged(&counted, &sent));
+        assert!(should_resend(&counted, &sent));
 
         let mut switched = sent.clone();
         switched.session.model = Some("gpt-5.5-codex".into());
-        assert!(diverged(&switched, &sent));
+        assert!(should_resend(&switched, &sent));
 
         let mut attached = sent.clone();
         attached.terminal = Some(crate::protocol::TerminalIdentity {
@@ -670,7 +674,7 @@ mod tests {
             kitty_listen_on: None,
             kitty_pid: None,
         });
-        assert!(diverged(&attached, &sent));
+        assert!(should_resend(&attached, &sent));
 
         let mut moved = sent.clone();
         moved.tmux = Some(crate::protocol::TmuxIdentity {
@@ -678,6 +682,6 @@ mod tests {
             session_name: Some("work".into()),
             socket: None,
         });
-        assert!(diverged(&moved, &sent));
+        assert!(should_resend(&moved, &sent));
     }
 }

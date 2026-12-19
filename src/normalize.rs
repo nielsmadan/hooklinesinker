@@ -669,6 +669,7 @@ pub(crate) fn normalize(
         phase,
         running,
         observed_at: now_rfc3339(),
+        revision: None,
         session: SessionIdentity {
             id: session_id,
             cwd,

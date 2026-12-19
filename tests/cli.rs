@@ -1130,6 +1130,41 @@ fn doctor_fails_when_a_status_record_is_unparseable() {
 }
 
 #[test]
+fn doctor_reports_an_unparseable_revision_clock() {
+    let temp = unique_temp_dir("doctor-corrupt-revisions");
+    std::fs::write(private_state_dir(&temp).join("revisions.json"), "{").unwrap();
+
+    let (exit_code, checks) = doctor_checks(&temp);
+
+    assert_eq!(exit_code, 1);
+    let detail = check_detail(&checks, "status_parse_problems");
+    assert!(
+        detail.starts_with("failed to parse status revision clock "),
+        "{detail}"
+    );
+    assert!(detail.contains("revisions.json"), "{detail}");
+    assert!(detail.contains("EOF"), "{detail}");
+}
+
+#[test]
+fn doctor_rejects_an_oversized_clock_or_a_directory_in_its_place() {
+    let temp = unique_temp_dir("doctor-invalid-clock-file");
+    let path = private_state_dir(&temp).join("revisions.json");
+    let check = || {
+        let (exit_code, checks) = doctor_checks(&temp);
+        assert_eq!(exit_code, 1);
+        let detail = check_detail(&checks, "status_parse_problems");
+        assert!(detail.contains("revisions.json"), "{detail}");
+        assert!(detail.contains("expected a small regular file"), "{detail}");
+    };
+    std::fs::create_dir(&path).unwrap();
+    check();
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, " ".repeat(4_096)).unwrap();
+    check();
+}
+
+#[test]
 fn doctor_fails_when_the_health_log_is_unparseable() {
     let temp = unique_temp_dir("doctor-corrupt-health");
     let state_dir = private_state_dir(&temp);

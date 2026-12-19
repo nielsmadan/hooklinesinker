@@ -169,6 +169,7 @@ fn status(session_id: &str, pid: u32, started_at: u64) -> StatusEvent {
         phase: Phase::Working,
         running: true,
         observed_at: "2026-09-04T00:00:00Z".into(),
+        revision: None,
         session: SessionIdentity {
             id: session_id.into(),
             cwd: "/tmp".into(),
@@ -3047,6 +3048,16 @@ fn a_dead_binding_swept_during_an_unrelated_ingest_produces_a_running_false_post
         .find(|b| b["session"]["id"] == "dying-session" && b["event"] == "swept")
         .expect("expected a synthetic swept POST for the dead binding");
     assert_eq!(swept_body["running"], false);
+    assert_eq!(swept_body["bindingId"], bodies[0]["bindingId"]);
+    let (started, unrelated, swept) = (
+        &bodies[0]["revision"],
+        &bodies[1]["revision"],
+        &swept_body["revision"],
+    );
+    assert_eq!(swept["ledgerId"], started["ledgerId"]);
+    assert_eq!(swept["ledgerId"], unrelated["ledgerId"]);
+    assert!(started["sequence"].as_u64().unwrap() < unrelated["sequence"].as_u64().unwrap());
+    assert!(unrelated["sequence"].as_u64().unwrap() < swept["sequence"].as_u64().unwrap());
 }
 
 #[test]
@@ -3153,6 +3164,7 @@ fn an_event_without_a_session_id_reaches_sinks_but_never_the_ledger() {
     assert_eq!(bodies.len(), 1);
     assert_eq!(bodies[0]["session"]["id"], "");
     assert_eq!(bodies[0]["running"], true);
+    assert!(bodies[0].get("revision").is_none());
     assert_eq!(ledger_files(&root), 0);
     assert_eq!(
         store.sessions_envelope(&liveness).sessions,
@@ -4142,10 +4154,14 @@ fn ingest_after_reset_records_the_session_again_under_its_binding() {
 #[test]
 fn reset_announces_dead_sessions_and_sends_nothing_for_live_ones() {
     let fixture = RenameFixture::new();
+    fixture.ingest_on(
+        "test-host",
+        Agent::Claude,
+        "SessionStart",
+        r#"{"session_id":"dead-session"}"#,
+    );
     let live = status("live-session", 801, 81);
-    let dead = status("dead-session", 802, 82);
     fixture.store.record(&live).unwrap();
-    fixture.store.record(&dead).unwrap();
     let liveness = FakeProcessLookup::new();
     liveness.set_alive(801, "81");
 
@@ -4161,9 +4177,25 @@ fn reset_announces_dead_sessions_and_sends_nothing_for_live_ones() {
     assert_eq!(outcome.removed, 2);
     assert_eq!(outcome.problems, Vec::<String>::new());
     assert_eq!(ledger_files(&fixture.root), 0);
+    let bodies = fixture.client.bodies();
+    let [started, swept] = bodies.as_slice() else {
+        panic!("expected one SessionStart and one removal: {bodies:?}");
+    };
+    assert_eq!(swept["session"]["id"], "dead-session");
+    assert_eq!(swept["bindingId"], started["bindingId"]);
+    assert_eq!(swept["event"], "swept");
+    assert_eq!(swept["running"], false);
     assert_eq!(
-        fixture.delivered(),
-        [(dead.binding_id, "swept".to_string(), false)]
+        swept["revision"]["ledgerId"],
+        started["revision"]["ledgerId"]
+    );
+    assert!(
+        swept["revision"]["sequence"].as_u64().unwrap()
+            > started["revision"]["sequence"].as_u64().unwrap()
+    );
+    assert_eq!(
+        swept["revision"],
+        serde_json::to_value(&outcome.ended[0].revision).unwrap()
     );
 }
 

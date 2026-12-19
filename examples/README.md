@@ -30,7 +30,9 @@ Environment variables:
 
 The Node script starts a loopback HTTP server, registers it as a sink, and hydrates from
 `sessions --json`. It uses the same `bindingId` key for snapshot and live records. A
-`running: false` event removes its row. No npm dependencies are needed.
+`running: false` event removes its row. It demonstrates delivery and applies records in
+arrival order; see [ordering updates](../docs/consumer-integration.md#ordering-updates) for
+merging webhooks and snapshots in an app. No npm dependencies are needed.
 
 ```sh
 node examples/sink-server/sink-server.mjs

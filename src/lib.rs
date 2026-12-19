@@ -15,6 +15,7 @@ pub(crate) mod paths;
 pub(crate) mod persistence;
 pub(crate) mod processes;
 pub mod protocol;
+pub(crate) mod revisions;
 pub(crate) mod sinks;
 pub(crate) mod state;
 
