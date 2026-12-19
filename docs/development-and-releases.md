@@ -66,7 +66,8 @@ build also needs Apple's tooling. Pass targets to build only what the host suppo
 `just check-dist [binaries]` assembles the same files from downloaded
 `binaries/binary-<target>/hooklinesinker` build artifacts (`scripts/build-release.sh --binaries`)
 and checks that the universal binary's version equals `Cargo.toml`'s; CI and the publish job both use it.
-Verify a staged/downloaded artifact against its `SHA256SUMS` before executing or bundling it.
+Verify a staged artifact against its `SHA256SUMS`. For published binaries, verify the GitHub
+attestation before executing or bundling them; see [release downloads](installation.md#get-the-binary).
 
 ## Prepare and publish a release
 
@@ -112,9 +113,9 @@ tests with `just check`, while a build matrix compiles all four targets in paral
 publish job waits for both, assembles the three artifacts and checksum manifest, verifies the
 macOS binary's compiled version matches the tag, revalidates the tag, takes the release notes
 from the version's `CHANGELOG.md` entry as tagged plus a compare link (`curtains ci notes`), and
-publishes with `curtains ci publish` using a job-scoped
-contents-write token. Publication goes through a draft that becomes public only once every asset
-is uploaded. Local success confirms the push, not finished artifacts.
+attests the three binaries, then publishes with `curtains ci publish` using a job-scoped
+contents-write token. The release stays a draft until every asset is uploaded. Local success
+confirms the push, not finished artifacts.
 
 Wait for both CI and the release workflow to succeed, then verify the published assets. Consumers
 must separately update their helper version/source pins and verify release artifacts in their
@@ -126,6 +127,8 @@ consumer's matching change has shipped: the shared installation is never downgra
 consumer bundles the newer helper first activates it for all of them.
 
 Failed preparation or push leaves local files, commits or tags available for inspection.
+If preparation reports an uncached crate during offline metadata resolution, run
+`cargo fetch --locked` before retrying and inspect the release files left by the failed run.
 A failed workflow leaves the remote tag in place. Inspect the Actions failure and fix or
 rerun the workflow; never replace a public tag. Curtains does not automatically resume.
 If publication failed, rerun only the failed publish job: `curtains ci publish` then completes

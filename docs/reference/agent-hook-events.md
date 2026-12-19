@@ -45,7 +45,8 @@ waiting.
 | Devin CLI | `PermissionRequest` (permission decision, possibly resolved by policy) | No documented resolution; hooklinesinker conservatively waits for root prompt/start/stop |
 | Copilot CLI | lowercase `notification`: `permission_prompt` or `elicitation_dialog` | Root prompt/start/stop; tool completion alone does not resolve a wait |
 | Cursor CLI | No dedicated user-wait signal used by HLS; `preToolUse` alone stays working | Tool completion or a later root event supplies the next state |
-| OpenCode | `permission.asked` | A later authoritative session status, normally `session.status.busy` |
+| OpenCode 1.x / Kilo | `permission.asked` | `permission.replied` clears the named request; later session status reports activity |
+| OpenCode 2.x | `permission.asked` | `permission.replied` clears the named request; other pending requests keep the wait active |
 | Pi | `permission_prompt`, synthesized from the optional permission extension | `permission_resolved`, synthesized after its pending prompts resolve |
 
 For Droid, an `AskUser` call therefore has three relevant records:
@@ -120,7 +121,8 @@ means the agent has no dedicated resolution event for that interaction.
 | Kimi Code CLI | `TurnStarted` or `UserPromptSubmit` | `PreToolUse` | `PostToolUse` or `PostToolUseFailure` | `PermissionRequest` | `PermissionResult` | `Stop` or `StopFailure` |
 | Devin CLI | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` | `PermissionRequest` | root prompt/start/stop | `Stop` |
 | Copilot CLI | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` / `PostToolUseFailure` | `notification` permission / elicitation | root prompt/start/stop | `Stop` |
-| OpenCode | `session.status.busy` | No equivalent used | No equivalent used | `permission.asked` | `session.status.busy` | `session.status.idle`, `session.idle`, or `session.error` |
+| OpenCode 1.x / Kilo | `session.status.busy` reports work | No equivalent used | No equivalent used | `permission.asked` | `permission.replied` | `session.status.idle`, `session.idle`, or `session.error` |
+| OpenCode 2.x | `session.execution.started` reports work | No equivalent used | No equivalent used | `permission.asked` | `permission.replied` | `session.execution.succeeded`, `session.execution.failed`, or `session.execution.interrupted` |
 | Pi | `agent_start` | No equivalent used | No equivalent used | `permission_prompt` | `permission_resolved` | `agent_settled` |
 
 Claude Code's `PostModelSwitch` (`to_model`) reports a mid-session model change and has no phase
@@ -134,8 +136,10 @@ notification types do not describe session phase.
 
 Codex's `request_user_input` is a tool name, not an event name. Pi's permission
 events are synthesized from the optional `@gotgenes/pi-permission-system` event
-bus rather than Pi core. OpenCode supplies authoritative session statuses
-instead of before- and after-tool transitions.
+bus rather than Pi core. OpenCode reports session activity instead of before- and after-tool
+transitions. On 2.x, `session.inbox.delivered` is separate from execution start and counts as a
+turn only for a root user prompt. See the [adapter contract](../hooks-and-adapters.md#opencode)
+and [versioned validation](agent-validation.md#opencode-2x-adapter).
 
 ## Session identity, subagents, and shared processes
 

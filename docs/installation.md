@@ -1,185 +1,215 @@
 # Installation and consumer ownership
 
-There are three separate operations: put a CLI on `PATH`, activate a shared binary and
-register a consumer, then install hooks in the selected agents. Consumers can ship their own
-candidate binary; all registered consumers share the active installation.
+A standalone install has three steps: get the CLI, register a consumer, and install hooks in
+the agents you use. If you use Juggler or ringleader, enable the integration there instead;
+they supply the binary, and all registered consumers share one active installation.
+
+[Get the binary](#get-the-binary) · [Register a consumer](#activate-a-candidate) ·
+[Install hooks](#install-or-refresh-hooks) · [Troubleshoot](#troubleshoot-missing-sessions) ·
+[Remove a consumer](#remove-a-consumer) · [Paths](#agent-configuration-paths)
+
+## Get the binary
+
+Choose an asset from [GitHub Releases](https://github.com/nielsmadan/hooklinesinker/releases/latest):
+
+| System | Asset |
+|---|---|
+| macOS, Apple silicon or Intel | `hooklinesinker-macos-universal` |
+| Linux (glibc), ARM64 | `hooklinesinker-linux-aarch64` |
+| Linux (glibc), x86-64 | `hooklinesinker-linux-x86_64` |
+
+From a download directory, set `asset` to the matching name. With an authenticated GitHub CLI:
+
+```sh
+asset=hooklinesinker-macos-universal
+repo=nielsmadan/hooklinesinker
+gh release download --repo "$repo" --pattern "$asset" &&
+  gh attestation verify "$asset" --repo "$repo" &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 755 "$asset" "$HOME/.local/bin/hooklinesinker"
+```
+
+If you downloaded the asset in a browser, start with the verification step on that file. The
+optional `SHA256SUMS` from the same release checks downloads against the manifest; the GitHub
+attestation verifies build provenance. If needed, add `~/.local/bin` to your `PATH` with
+`export PATH="$HOME/.local/bin:$PATH"`, then run `hooklinesinker version`.
+
+To build from a checkout instead, run `cargo install --path . --locked` at the repository root
+with the [pinned Rust toolchain](../rust-toolchain.toml). [`just install`](../Justfile) also
+forces replacement of Cargo’s installed copy. Neither method registers a consumer or touches
+agent configuration.
 
 ## Activate a candidate
 
 ```sh
-just install
-hooklinesinker install --consumer me
-hooklinesinker hooks install --agent claude
-hooklinesinker sessions --json
+hooklinesinker install --consumer local
 ```
 
-[`just install`](../Justfile) uses Cargo to replace its installed command with the current
-checkout. It neither activates that build nor changes agent configuration. The CLI's
-[`install --consumer`](../src/main.rs) copies the executable being invoked into the shared
-installation if promotion is needed, then writes the named consumer's registration.
+A consumer is a name, protocol, capability list, and optional sink. Names start with a lowercase
+letter or digit and contain only lowercase letters, digits, `_`, or `-`. The CLI registers the
+`status` capability. Use `consumers --json` to inspect the shared registry; unreadable or invalid
+entries are reported in `problems`.
 
-[`Installer`](../src/install.rs) selects the active candidate as follows:
+Re-registering updates only that name. Omitting `--sink` keeps any existing sink; set
+`--sink URL` to change it or `--no-sink` to clear it. Non-loopback sinks must use HTTPS. See
+[subscriber setup](consumer-integration.md#subscribe-to-status-updates) for push delivery.
+
+By default, [`Installer`](../src/install.rs) picks the active version from the binary you invoked
+and the current installation:
 
 | Existing active installation | Result |
 |---|---|
-| None | Activate the candidate. |
+| None | Copy the candidate into `versions/` and activate it. |
 | Same protocol, candidate is newer | Copy it and atomically switch the active symlink. |
-| Same protocol, candidate is equal or older | Reuse the active binary if it still exists and is executable; otherwise repair from the candidate. |
-| Different protocol major | Refuse installation before registering the consumer. |
+| Same protocol, candidate is equal or older | Keep the current binary if usable; repair it from the candidate otherwise. |
+| Different protocol major | Refuse before registering the consumer. |
 
-The version comes from the candidate's compiled Cargo package version. Rebuilding an equal
-version does not replace a usable shared binary; see [local iteration](development-and-releases.md).
-Old version directories survive promotion. Consumer names, protocols, capabilities and sink
-URLs are validated before activation, so a rejected registration leaves the active binary
-unchanged.
-An installation-wide file lock spans version selection, activation and registration, and
-also spans consumer removal through shared cleanup. Concurrent consumers cannot downgrade
-a newer activation or register between the last-consumer check and teardown.
-Active-version reads also take this lock, so `doctor` waits for installation or removal
-to finish before inspecting the symlink.
+The version comes from the binary’s compiled Cargo package version. Registration and activation
+share a lock with final-consumer cleanup, so consumers cannot downgrade a newer version or
+register in the middle of cleanup. Invalid registrations don’t change the active binary. Old
+version directories survive promotion. To replace a usable development build with another build
+of the same version, see [local iteration](development-and-releases.md#iterate-on-the-active-helper).
 
-### Change protocol major
+## Install or refresh hooks
 
-Protocol majors cannot coexist in the shared installation. For a coordinated migration:
+```sh
+hooklinesinker hooks install --agent claude
+hooklinesinker hooks status --agent claude
+```
 
-1. Stop every consumer and save `hooklinesinker consumers --json` plus the agents whose
-   `hooks status` is installed.
-2. Use the old-major CLI to run `uninstall --consumer NAME` for every registration. The final
-   removal clears owned hooks and the active symlink.
-3. Use a new-major binary to run `install --consumer NAME [--sink URL]` for each compatible
-   consumer.
-4. Invoke the new active binary's `hooks install --agent AGENT` for each saved agent.
-5. Verify `version --json`, `consumers --json`, every `hooks status --json`, and `doctor`.
+Pick a [selector](../README.md#agents) for each agent you want to track. This edits the agent’s
+[user configuration](#agent-configuration-paths), preserving unrelated entries and leaving
+unsupported shapes alone. Start a fresh agent session to test it; existing sessions may not have
+loaded the hooks. For Codex, approve the new hooks in `/hooks` or in the consumer’s trust UI.
+Hooklinesinker never edits Codex’s `config.toml` or its `trusted_hash` entries.
 
-If verification fails, remove all new-major registrations, invoke a retained old-major binary
-from `versions/` to restore the old registrations, reinstall its hooks, and repeat the checks.
-Never repoint the active symlink manually or leave registrations from different majors; the
-installer's refusal is the protection against running consumers against an incompatible helper.
+When upgrading, activate the new binary first. Existing command hooks follow the active symlink,
+but changed events, timeouts, and the embedded OpenCode, Kilo, and Pi adapters need `hooks install`
+again. Use the active binary reported by `install` or `doctor` so the written templates match the
+version the hooks will run. Approve newly registered Codex entries again if prompted.
 
-[`ConsumerStore`](../src/consumers.rs) replaces only the registration for the same name;
-other names remain registered. Names start with a lowercase letter or digit and otherwise
-contain lowercase letters, digits, `_` or `-`. The CLI requests the `status` capability with
-its own protocol major. `--sink URL` requires HTTPS unless the HTTP host is loopback; omitting it on
-re-registration clears that consumer's sink. Use `consumers --json` to inspect registrations;
-records that fail syntax or semantic validation are excluded and reported in `problems`.
-Removal validates the same name rules as registration before constructing any file path.
-Capabilities are a closed wire enum in [`protocol.rs`](../src/protocol.rs); adding one requires
-an explicit protocol and delivery review rather than accepting arbitrary strings.
+## Troubleshoot missing sessions
+
+```sh
+hooklinesinker hooks status --agent claude --json
+hooklinesinker doctor
+hooklinesinker sessions --json
+```
+
+1. If hooks are `missing` or `drifted`, run `hooks install` with the active binary. If the config
+   is `unsupported`, inspect the path and reason rather than replacing it with a new file.
+2. If hooks are `installed`, check that the host actually loaded them and has an active session.
+   For example, Droid loads hooks at startup; Kimi needs CLI 0.32.0 or later for its events;
+   Kilo skips external plugins under `--pure` or `KILO_PURE=true`; Goose can disable the plugin
+   in its settings. See [hooks and adapters](hooks-and-adapters.md) for host-specific behavior.
+3. Check `doctor` for a broken active executable, invalid records, and sink failures. It exits
+   nonzero on a failing check. `dead_records` is a count, not a cleanup action. If a webhook
+   consumer is missing rows but `sessions --json` shows them, inspect `sink_state` in `doctor`
+   and have the consumer [re-register and poll](consumer-integration.md#subscribe-to-status-updates).
+
+An exited agent doesn’t appear in the live snapshot. If the ledger instead has **incorrect**
+records, `hooklinesinker sessions reset` clears the ledger for **all** consumers, including
+turn counts. Use the app’s reset action if it has one; a push consumer won’t get removal events
+for live rows and may need to reload its snapshot. Running sessions reappear at their next hook.
+See [reset semantics](status-lifecycle.md#reset).
+
+## Remove a consumer
+
+```sh
+hooklinesinker uninstall --consumer local
+```
+
+Removing one registration leaves the hooks and active binary in place if any other consumer
+remains. Removing the last consumer cleans up owned hooks, the active symlink, and any executable
+declaration. Old versions, stored state, and any deployed executable are kept. Unreadable remaining
+registrations block shared cleanup, and a cleanup I/O error keeps the final registration so you can
+retry. Unrelated or unsupported configuration stays untouched.
+
+`hooks uninstall --agent AGENT` removes only that agent’s owned hooks, but affects every
+consumer. `just uninstall` removes only Cargo’s installed copy and does not unregister a consumer.
+
+## Agent configuration paths
+
+These are the user paths managed by `hooks install`. Overrides replace the base directory and
+must be absolute; a relative `GOOSE_PATH_ROOT` is ignored, matching Goose.
+
+| `--agent` | Default path | Base directory override |
+|---|---|---|
+| `claude` | `~/.claude/settings.json` | — |
+| `codex` | `~/.codex/hooks.json` | — |
+| `opencode` | `~/.config/opencode/plugins/hooklinesinker-opencode.ts` | `OPENCODE_CONFIG_DIR`, then `$XDG_CONFIG_HOME/opencode` |
+| `pi` | `~/.pi/agent/extensions/hooklinesinker-pi.ts` | `PI_CODING_AGENT_DIR` |
+| `droid` | `~/.factory/hooks.json` | — |
+| `qwen` | `~/.qwen/settings.json` | `QWEN_HOME` |
+| `kimi` | `~/.kimi-code/config.toml` | `KIMI_CODE_HOME` |
+| `devin` | `~/.config/devin/config.json` | — |
+| `goose` | `~/.agents/plugins/hooklinesinker/hooks/hooks.json` | `GOOSE_PATH_ROOT` |
+| `copilot` | `~/.copilot/hooks/hooklinesinker.json` | `COPILOT_HOME` |
+| `kilo` | `~/.config/kilo/plugins/hooklinesinker-kilo.ts` | `KILO_CONFIG_DIR`, then `$XDG_CONFIG_HOME/kilo` |
+| `cursor` | `~/.cursor/hooks.json` | — |
+| `antigravity` | `~/.gemini/config/hooks.json` | — |
+
+Cursor and Antigravity are included in configuration management, but see the
+[validation record](reference/agent-validation.md) before relying on them for live status.
+For home-relative command spellings and foreign handlers, see
+[configuration ownership](hooks-and-adapters.md#configuration-ownership).
+
+## Shared paths and isolated checks
+
+The data root is `$XDG_DATA_HOME/hooklinesinker` (default `~/.local/share/hooklinesinker`), and
+state is in `$XDG_STATE_HOME/hooklinesinker` (default `~/.local/state/hooklinesinker`).
+Both roots have mode `0700`. Paths relative to these roots:
+
+| Root | Path | Contents |
+|---|---|---|
+| Data | `bin/hooklinesinker` | Symlink to the active private binary |
+| Data | `versions/<version>/hooklinesinker` | Each retained version |
+| State | `status/` | Latest record per binding |
+| State | `consumers/` | Registered consumers |
+| State | `health.json`, `sinks.json` | Recent problems and sink backoff |
+| State | `executable.json` | Active executable declaration, if set |
+
+Consumers read state through the CLI, not these private files. Separate data and state roots
+isolate `install`, `version`, and `consumers` checks. They do **not** isolate agent configuration.
+For hook changes or last-consumer removal in a test, isolate `HOME` and any agent config
+those hooks use too. See the [isolated smoke procedure](tests/native-agent-smoke/README.md) or
+[shared upgrade procedure](tests/shared-upgrade/README.md).
 
 ## Declare a deployed executable
 
-When something else owns the binary (a pinned release under `/opt`, a package manager),
-declare it instead of copying it into the private installation:
+If a package manager or deployment tool owns the binary, point the hooks at that copy:
 
 ```sh
 /opt/bin/hooklinesinker install --consumer rollout --executable /opt/bin/hooklinesinker
 /opt/bin/hooklinesinker hooks install --agent claude
 ```
 
-`--executable PATH` takes an executable whose `version --json` reports the registering CLI's
-protocol major; anything else is refused before the consumer is registered. A relative path is
-made absolute against the current directory without resolving symlinks, and recorded in
-`$XDG_STATE_HOME/hooklinesinker/executable.json`, so a symlink such as `/opt/bin/hooklinesinker`
-keeps working when the release behind it changes. Nothing is copied and the private `bin/`
-symlink is left as it is.
+`--executable PATH` checks that `PATH version --json` reports a compatible protocol major before
+registration. Relative paths are made absolute without resolving symlinks, so a deployer can
+repoint a stable path to an updated binary. Nothing is copied, and the private `bin/` symlink is
+left as it is. The binary, its symlink target, their parent directories, and the declaration
+must not be group- or world-writable; a sticky directory like `/tmp` is exempt from that
+directory check.
 
-Hooks run the declared binary on every agent event, so whoever can replace it must be trusted
-as much as the user. The binary, the target it resolves to, and every directory above either
-must not be writable by group or others (a sticky directory such as `/tmp` is exempt); the
-declaration file itself must not be either. A path that fails this is refused, and a
-declaration that later fails it fails `doctor` and every `install`.
+Later registrations preserve the declaration unless they specify `--no-executable`, which
+returns to the private installation even if the declaration is unreadable. Hooks naming the
+other path show as drifted until refreshed. `doctor` reports the declared path
+(`active_executable`) and version (`active_version_target`); the version probe has a five-second
+limit. A missing, unsafe, or unresponsive declared binary fails verification rather than falling
+back to the private copy. With a declaration in place, private `bin/` and `versions/` can be removed.
+See [decision 0007](decisions/0007-declared-active-executable.md).
 
-While an executable is declared:
+## Change protocol major
 
-- `hooks install` writes the declared path, and `hooks status` and `doctor` treat hooks that
-  name it as installed. Hooks that still name the private copy report drifted until
-  `hooks install` rewrites them.
-- `install --consumer NAME` without `--executable` keeps the declaration: it checks the declared
-  binary's protocol and registers the consumer without promoting its own binary.
-- `doctor` reports the declared path and its version (`active_executable`,
-  `active_version_target`). A missing or non-executable declared binary fails both checks; one
-  that does not answer `version --json` within five seconds fails `active_version_target`. The
-  probe runs outside the installation lock except during `install`.
-- `just refresh-active` refuses to run; replace the declared binary instead.
+Protocol majors can’t coexist in the shared installation. To migrate:
 
-`install --consumer NAME --no-executable` drops the declaration and activates the invoking binary
-as the private copy, as if nothing had been declared. It never reads the declaration, so it also
-recovers from a declaration file that cannot be read. With a declaration in place, the private
-`bin/` and `versions/` directories can be deleted; the declaration itself lives in the state root.
-[Decision 0007](decisions/0007-declared-active-executable.md) records why.
+1. Stop every consumer and save `consumers --json` plus the agents whose hooks are installed.
+2. Use the old-major CLI to run `uninstall --consumer NAME` for each registration. The final
+   removal clears owned hooks and the active symlink.
+3. Register the compatible consumers with the new-major binary, restoring their sink settings.
+4. Use the new active binary to install each saved agent’s hooks and approve trust where needed.
+5. Verify `version --json`, `consumers --json`, each agent’s `hooks status --json`, and `doctor`.
 
-## Install or refresh hooks
-
-`install --consumer` does not install or refresh hooks. Existing command hooks follow the
-shared symlink when it changes, but new events, changed timeouts and embedded OpenCode/Kilo/Pi
-adapter source require a separate `hooks install --agent AGENT` using the updated helper.
-Hook installation requires a usable active shared binary. Run the active binary so its
-templates match the command path written into agent configuration.
-
-[`HookManager`](../src/hooks.rs) reconciles owned entries and preserves foreign entries;
-unsupported configuration shapes are reported and left alone. `hooks status --agent AGENT
---json` reports configuration state; it does not establish that the host trusts or has loaded
-the hooks. Codex trust is handled by Codex's `/hooks` or the consumer's trust UI.
-Hooklinesinker never edits Codex's `config.toml` or its `trusted_hash` entries.
-
-See the [README path reference](../README.md#paths) for agent configuration locations and
-[hooks and adapters](hooks-and-adapters.md) for ownership, migration and host-specific behavior.
-
-## Remove a consumer
-
-`uninstall --consumer me` removes that registration; an unknown name fails without changing
-the shared installation. While another consumer remains, hooks
-and the active binary stay. If any remaining registration cannot be read or parsed, cleanup
-stops with an error and preserves the shared hooks and binary. After a complete registry
-read confirms the last consumer has left, removal attempts hook cleanup for every supported
-agent, then removes the registration, the active symlink and any declared executable (the
-declared binary itself is not touched). An I/O failure before completion
-keeps the last registration so a retry can finish cleanup;
-unsupported configurations remain untouched. Version directories, ledger/health files and
-installation directories remain. [`Installer::uninstall_consumer`](../src/install.rs) owns
-this sequence; [CLI tests](../tests/cli.rs) cover retention of version directories.
-
-`hooks uninstall --agent AGENT` removes that agent's managed hooks independently of consumer
-registration and therefore affects every consumer. `just uninstall` removes only Cargo's
-installed command; it does not unregister consumers or remove the shared installation.
-
-## Shared paths and isolated checks
-
-[`paths.rs`](../src/paths.rs) puts binaries under `$XDG_DATA_HOME/hooklinesinker` and private
-state under `$XDG_STATE_HOME/hooklinesinker`, defaulting to `~/.local/share` and
-`~/.local/state`. Both tool roots are `0700`. The stable executable is
-`bin/hooklinesinker`, a relative symlink into `versions/<version>/hooklinesinker`.
-Consumers read state through the CLI's JSON commands; the files are private implementation.
-
-Separate XDG data/state directories are sufficient for an isolated activation experiment
-using only `install`, `version` and `consumers`. They do not relocate agent configuration:
-last-consumer `uninstall` and `hooks install|uninstall` can still touch host configuration.
-See the [shared-upgrade procedure](tests/shared-upgrade/README.md) for a bounded check.
-
-## Goose CLI plugin
-
-Goose hooks install into `~/.agents/plugins/hooklinesinker/hooks/hooks.json`. An absolute
-`GOOSE_PATH_ROOT` replaces the home root; relative values are ignored, matching Goose.
-The file contains grouped native commands under `hooks`, with five-second timeouts and
-`.*` regex matchers for tool events. No manifest is needed. The installer reconciles only
-owned commands and preserves foreign entries; it does not modify Goose plugin settings.
-Goose itself auto-discovers new plugin directories and may add them as enabled in its
-`config.yaml`. Explicit disabled entries and scoped `enabledPlugins`/`disabledPlugins`
-settings can prevent execution even when `hooks status` reports the file installed.
-
-Antigravity's `~/.gemini/config/hooks.json` definition is **provisional** and included in
-all-agent configuration management. Its status warns that hooks can miss completion after
-background work or cancellation. An `installed` result establishes the
-configuration shape only; it does not establish supported Antigravity session tracking.
-See [Antigravity limits](hooks-and-adapters.md#antigravity-cli--provisional-support-blocked).
-
-
-## Kilo CLI plugin
-
-Kilo installs a standalone generated plugin at
-`$KILO_CONFIG_DIR/plugins/hooklinesinker-kilo.ts`. Without that override, the root is
-`$XDG_CONFIG_HOME/kilo`, otherwise `~/.config/kilo`. Absolute overrides are required.
-`KILO_PURE=true` and `--pure` prevent external plugin loading even when hook status reports
-installed. No OpenCode legacy asset is removed by Kilo installation or uninstallation.
-Both absolute and home-relative generated binary paths are recognized. See the
-[Kilo adapter contract](hooks-and-adapters.md#kilo-cli) for supported states and live coverage.
+If verification fails, remove the new-major registrations and restore the old registrations and
+hooks with a retained old-major binary. Don’t repoint the active symlink by hand. The installer’s
+protocol check protects the consumers that share it.

@@ -23,7 +23,9 @@ The flow starts in [`run_ingest`](../src/main.rs), which delegates to
    without a socket keeps its stored terminal unless the default server reports a detached pane
    in the stored tmux session. Commands run with `$TMUX` removed, and `tmux` is looked up in
    `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin` when it is not on `PATH`, since apps
-   started from Finder get launchd's `PATH`.
+   started from Finder get launchd's `PATH`. To refresh terminal identity on attach, include
+   `ITERM_SESSION_ID`, `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`, `KITTY_PID`, and `WEZTERM_PANE`
+   in tmux's `update-environment`.
 2. Map command-hook events through `events.rs` and adapter-specific events through
    `normalize.rs` to a phase update, removal, or ignored event. Event names outside an
    agent's vocabulary become ingest diagnostics.
@@ -309,11 +311,12 @@ ledger lock, using the merge rules in [`details.rs`](../src/details.rs), and eve
   For Claude it is the number of live entries in `background_tasks[]` when the event carries
   that array, and otherwise the stored count, reset to 0 when a turn starts. Other agents report
   0.
-- **`activity.turns`** counts the binding's turn starts (`UserPromptSubmit`; Kimi `TurnStarted`;
-  Pi `agent_start`). It is stored with the record, survives every other event, and starts at 0 for
-  a new binding, including the one a `/clear` creates. A `Stop` held at `working`, Pi's held
-  settle, child events and annotations never count a turn, so the count stays right while a
-  session is held working across a turn boundary. Records from older binaries read as 0.
+- **`activity.turns`** counts observed turn starts for the binding: `UserPromptSubmit` for most
+  command-hook hosts, `TurnStarted` for Kimi, `beforeSubmitPrompt` for Cursor, and `agent_start`
+  for Pi. [OpenCode 2.x](hooks-and-adapters.md#opencode) counts delivered root user prompts without
+  changing phase; OpenCode 1.x, Kilo, and Antigravity do not increment the count. It starts at 0
+  for a new binding, including after `/clear`. Held stops, child events, and annotations never
+  count a turn. Records from older binaries read as 0.
 
 Some events only annotate a session. They are recorded but not forwarded, so a model switch or similar refresh adds no delivery and cannot change a phase: the stored record
 takes their details and keeps its phase, hold, children and retirement state, and the values
@@ -356,26 +359,11 @@ stored as retired again and forwarded as `running:false`.
 
 ## Consumer contract and delivery
 
-[`protocol.rs`](../src/protocol.rs) defines the wire contract: camelCase keys,
-kebab-case agent names, and snake_case phases. One protocol major versions all
-consumer-facing envelopes, capability registrations, and status records. Consumers must reject unknown
-envelope majors, skip records with unsupported majors, and surface `problems`.
-An unrecognized phase string deserializes to `unknown` rather than failing the record,
-so a future phase added in a protocol minor degrades instead of breaking. `Agent` remains
-closed: unknown values fail typed decoding. A generic unknown-agent fallback would need
-a protocol-major decision because an unimplemented producer has no hook table,
-executable names, or lifecycle mapping.
-
-Implemented agent additions retain protocol 1: current Juggler and ringleader consumers
-decode agent names as strings. Older Rust SDKs must upgrade or skip unknown-agent records
-before typed decoding, and exhaustive matches may need changes. Crate release compatibility
-must be decided before publishing; see [native CLI validation](reference/agent-validation.md).
-
-Optional additive fields preserve compatibility. Other incompatible wire changes need a
-protocol bump and coordinated Juggler and ringleader changes. Consumers read state
-through CLI JSON commands; the private files are an implementation detail.
-The crate exports only this protocol model and the CLI entry point; stores, hook
-reconciliation, normalization, and lifecycle operations remain internal.
+[`protocol.rs`](../src/protocol.rs) defines the [consumer wire contract](consumer-integration.md#protocol-1).
+A single protocol major covers query envelopes, consumer registrations, and status records.
+Incompatible wire changes need a protocol bump and coordinated Juggler and ringleader releases.
+The crate exports this protocol model and the CLI entry point; stores, hook reconciliation,
+normalization, and lifecycle operations remain internal.
 
 [`SinkFanout`](../src/sinks.rs) posts one event per request, sequentially across
 consumers with the `status` capability and a sink. Delivery is best effort and

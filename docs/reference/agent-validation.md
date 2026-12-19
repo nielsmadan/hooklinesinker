@@ -1,12 +1,12 @@
 # Native CLI validation
 
-Eleven agents are supported; Antigravity is a twelfth configuration profile with
-provisional lifecycle support. Configuration status reports owned artifact integrity,
+Eleven agents are supported. Antigravity and Cursor have hook configuration profiles but
+are not counted as supported. Configuration status reports the installed artifact’s state,
 not host discovery, trust, authentication, or successful hook delivery.
 
-Cursor is the thirteenth configuration profile. Its implementation was checked against
-the installed CLI `2026.11.05-86047df` on 2026-11-07, including the bundle's hook loader,
-response validation and lifecycle call sites. Fixture coverage includes generated
+Cursor’s implementation was checked against the installed CLI `2026.11.05-86047df` on
+2026-11-07, including the bundle's hook loader, response validation, and lifecycle call sites.
+Fixture coverage includes generated
 commands, neutral responses on handled failures, configuration preservation/drift,
 conversation identity, project-directory precedence, startup ordering, tool/stop
 transitions, resume, parallel conversations, child isolation and producer detection.
@@ -85,7 +85,7 @@ location filtering and hook backlog. Those are fixture checks, not native observ
 
 ## What fixtures establish
 
-The built CLI was exercised for all twelve profiles: missing/install/status,
+Before Cursor was added, the built CLI was exercised for the other twelve profiles: missing/install/status,
 byte-preserving reinstallation, uninstall, two-consumer retention, and final-consumer
 removal. Controlled processes exercised normalized lifecycle, PID attribution, polling
 and loopback-sink parity, malformed input recovery, delayed sinks, and owner death.
@@ -116,4 +116,4 @@ prerequisite exists; it does not justify changing the user's active configuratio
 Protocol remains 1. Older Rust SDKs have a closed `Agent` enum: upgrade before typed
 decoding of `devin`, `goose`, `copilot`, `kilo`, `cursor`, or `antigravity`, or skip unknown-agent
 records before decoding. Exhaustive matches may need changes. See the
-[wire compatibility contract](../../README.md#protocol-1).
+[wire compatibility contract](../consumer-integration.md#protocol-1).

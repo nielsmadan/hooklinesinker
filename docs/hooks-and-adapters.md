@@ -118,8 +118,8 @@ No transcript or prompt is read. See the upstream [index format](https://github.
 The tool is set by `PreToolUse` and `PermissionRequest` and cleared by `PostToolUse` and
 `PostToolUseFailure`. Each agent's [event table](../src/events.rs) declares these roles beside
 the phase. Droid's `PostToolUse` has no phase of its own: it refreshes the tool without changing
-the phase. A turn starts on `UserPromptSubmit` (Kimi: `TurnStarted`, Pi: `agent_start`) and
-increments `activity.turns`.
+the phase. [Turn counts](status-lifecycle.md#session-details) follow each agent's own turn or
+prompt-delivery event rather than changes to `working`.
 Problems are snake_case tokens, so `RateLimitError` becomes `rate_limit_error`.
 
 Claude's `PostModelSwitch` (no matcher, five seconds) and Pi's `session_info_changed`,
