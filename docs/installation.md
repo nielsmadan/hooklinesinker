@@ -168,8 +168,8 @@ Goose itself auto-discovers new plugin directories and may add them as enabled i
 settings can prevent execution even when `hooks status` reports the file installed.
 
 Antigravity's `~/.gemini/config/hooks.json` definition is **provisional** and included in
-all-agent configuration management. Its status reason advertises the blocked CLI ownership,
-background-settlement, and live timeout validation. An `installed` result establishes the
+all-agent configuration management. Its status warns that hooks can miss completion after
+background work or cancellation. An `installed` result establishes the
 configuration shape only; it does not establish supported Antigravity session tracking.
 See [Antigravity limits](hooks-and-adapters.md#antigravity-cli--provisional-support-blocked).
 

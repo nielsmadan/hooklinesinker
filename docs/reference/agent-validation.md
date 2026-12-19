@@ -23,24 +23,46 @@ process to continue; do not copy credential stores. Native delivery remains a re
 validation gate; source inspection and payload fixtures do not close it.
 
 The five additions were initially checked on 2026-11-01; the Antigravity row includes
-follow-up probes on 2026-11-13–14. Versions are evidence pins, not minimum-version promises.
+follow-up probes on 2026-11-13–14 and 2026-12-19. Versions are evidence pins, not minimum-version promises.
 
 | CLI | Contract pin | Native observation | Remaining native checks |
 |---|---|---|---|
 | Devin | 3000.11.234, build `92c83011d113`; bundled hook documentation | Version/help and isolated auth status; prompt stopped at login | Discovery, inherited Claude suppression, tool/permission/stop/end delivery and owner death |
 | Goose | 1.57.0; source `30bba95105e59bc3e7df624cf6b4d433690cfe12` | Version/help; prompt stopped because no provider was configured | Discovery and complete turn/tool/failure/session-end delivery; desktop remains outside scope |
 | GitHub Copilot | 1.0.105; official hook reference | Version/help; prompt stopped during account-validation network request, including after public CA retry | Discovery, sandbox access, inherited Claude suppression, permission notifications, `/clear`, and crash/timeout handling |
-| Antigravity | `agy` 1.5.8 and 1.5.9 (1.1.11 and 1.4.12 earlier) | Authenticated print/interactive probes captured CLI-owned callbacks, separate child conversations, and parent `Stop(false)` without a later settling event; 1.5.8 sent `transcript_full.jsonl` | Unsupported: idle settlement and child identity are insufficient. Cancellation, killed-child settlement, backend lifetime, and host timeout/crash handling remain unverified. See the [decision](../decisions/0006-antigravity-hooks-cannot-establish-reliable-status.md). |
+| Antigravity | `agy` 1.6.1, following 1.5.8 and 1.5.9 | Native hooks carried a root ID and `transcript_full.jsonl`. An ordinary late-finishing child and a targeted child kill both let the root reach idle. An early child message reproduced the missing final root `Stop`. | Provisional: root idle settlement and cancellation remain unreliable. Interactive Esc, nested children, approval waits, backend survival and host timeout/crash handling were not retested. |
 | Kilo | 7.8.25; source `b3b2f3d1d9460e3de0bcf528d757c0e8ac4cbb2c` | Generated standalone plugin loaded; explicit-model turn succeeded; actual Kilo PID and native disposal removal observed | Background children/wake settlement, overlapping permissions, compaction and long-lived shared backend teardown |
 
 The Kilo turn used `openrouter/openai/gpt-4.1-mini`. Its default provider selection
-failed before that successful explicit-model run. Antigravity's successful callback delivery
-does not establish lifecycle support; the local transcript-path fix was withdrawn. An earlier helper-only probe found that a held status
-lock delayed neutral `Stop` output by 10.518 seconds. Ingest now shares a 1.5-second
-deadline across lock waits and delivery; controlled Cursor and Antigravity CLI fixtures
-require their neutral responses before the five-second host deadline while the lock stays
-held. SIGTERM produced no neutral output in the earlier probe. Host handling of termination
-and timeouts remains unverified. See [the Antigravity support gates](../hooks-and-adapters.md#antigravity-cli--provisional-support-blocked).
+failed before that successful explicit-model run.
+
+## Antigravity CLI recheck
+
+On 2026-12-19 the real `agy` 1.6.1 ran in an isolated home against a loopback model
+fixture. The model was scripted, but the CLI created, messaged, and stopped real child
+conversations. The [1.5.22 release notes](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.22)
+record the fix: “Fixed custom `hooks.json` command hooks omitting `rootConversationId` (including inside subagents) and `PostToolUse result` fields from their JSON input payloads.”
+
+- When the child sent an update before completing, the root ran again and emitted a second
+  `Stop(fullyIdle: false)`. The child then emitted `Stop(fullyIdle: true)`, but no later root
+  `Stop` arrived within 15 seconds with the CLI still alive. This reproduced both with the
+  recorder alone and with the generated Hooklinesinker hooks installed.
+- Cancelling an active ACP turn returned `cancelled`, but emitted no settling hook during
+  10 seconds with the process alive. [#1348](https://github.com/google-antigravity/antigravity-cli/issues/1348)
+  is the related interactive interruption report: “After Esc or Ctrl+C, no hook runs at all:
+  no `Stop`, no `PostInvocation`, and nothing later, not even when the next prompt is sent.”
+
+With the generated hooks installed, both `sessions --json` and a recording sink saw only the
+root, under the real CLI PID. A plain turn reached idle and an ordinary late child settled
+through the root's `Stop(true)`. An early child update still left the root working. After
+the CLI exited, the root was no longer reported as live.
+
+An earlier helper-only probe found that a held status lock delayed neutral `Stop` output by
+10.518 seconds. Ingest now shares a 1.5-second deadline across lock waits and delivery;
+controlled Cursor and Antigravity CLI fixtures require neutral responses before the
+five-second host deadline while the lock stays held. SIGTERM produced no neutral output
+in the earlier probe. See [ADR 0006](../decisions/0006-antigravity-hooks-cannot-establish-reliable-status.md)
+for the remaining support criteria.
 
 ## OpenCode 2.x adapter
 

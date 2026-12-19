@@ -481,17 +481,16 @@ an actual inner Claude process and callbacks with unknown provenance retain Clau
 
 ## Antigravity provisional lifecycle
 
-Antigravity support is blocked pending real CLI ownership and eventual background-settlement
-verification. Preparatory hooks require a positive CLI ancestor plus the documented CLI
-transcript subtree; callbacks from App/IDE or without that owner are ignored, including their
-inherited terminal/tmux metadata. A shared backend cannot keep a closed CLI session alive.
+The provisional hooks require a positive CLI ancestor, a path in the CLI transcript subtree,
+and an explicit self-root ID (`rootConversationId == conversationId`). Child or unclassified
+callbacks cannot create their own rows or update the root. Separate roots on one CLI process
+remain independent. A shared backend cannot keep a closed CLI session alive.
 
-Fixture behavior is `SessionStart` → idle, `PreInvocation` → working (zero turn increments),
-`PostToolUse` → refresh, and `Stop` → idle only for boolean `fullyIdle: true`. False holds working;
-missing or ill-typed values leave state unchanged and record health. No later completion is
-inferred. Separate conversation IDs remain independent, and only an actual recorded CLI owner
-can establish process liveness. A fully functioning native lifecycle has not been demonstrated;
-see [integration limits](hooks-and-adapters.md#antigravity-cli--provisional-support-blocked).
+For a root, `SessionStart` reports idle, `PreInvocation` reports working without adding a user
+turn, and `PostToolUse` refreshes details. `Stop` reports idle only for boolean `fullyIdle: true`.
+False holds working; missing or ill-typed values leave state unchanged and record health.
+A child stopping is not a substitute for root settlement. Missing root hooks after background
+work or cancellation still block support; see [integration limits](hooks-and-adapters.md#antigravity-cli--provisional-support-blocked).
 
 
 ## Kilo CLI lifecycle

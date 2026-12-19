@@ -16,6 +16,7 @@ use crate::state::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
+use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 // A sweep backlog is unbounded, each sink send costs up to ~600ms of ureq timeouts, and
@@ -48,7 +49,7 @@ pub(crate) struct IngestContext<'a> {
     pub now: Timestamp,
 }
 
-fn antigravity_cli_transcript(input: &str) -> bool {
+fn antigravity_cli_root(input: &str) -> bool {
     let Ok(native) = serde_json::from_str::<serde_json::Value>(input) else {
         return false;
     };
@@ -58,24 +59,32 @@ fn antigravity_cli_transcript(input: &str) -> bool {
     else {
         return false;
     };
-    let Some(transcript) = native
+    if native
+        .get("rootConversationId")
+        .and_then(serde_json::Value::as_str)
+        != Some(id)
+        || id.trim().is_empty()
+        || id.contains(['/', '\\'])
+        || matches!(id, "." | "..")
+    {
+        return false;
+    }
+    let Some(path) = native
         .get("transcriptPath")
         .and_then(serde_json::Value::as_str)
+        .map(Path::new)
     else {
         return false;
     };
-    let path = std::path::Path::new(transcript);
-    !id.is_empty()
-        && !id.contains(['/', '\\'])
-        && path.is_absolute()
-        && !path
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-        && path.ends_with(
-            std::path::Path::new(".gemini/antigravity-cli/brain")
-                .join(id)
-                .join(".system_generated/logs/transcript.jsonl"),
-        )
+    let logs_dir = Path::new(".gemini/antigravity-cli/brain")
+        .join(id)
+        .join(".system_generated/logs");
+    path.is_absolute()
+        && !path.components().any(|part| part == Component::ParentDir)
+        && path
+            .file_name()
+            .is_some_and(|name| name == "transcript.jsonl" || name == "transcript_full.jsonl")
+        && path.parent().is_some_and(|dir| dir.ends_with(logs_dir))
 }
 
 pub(crate) fn handle_ingest(
@@ -102,7 +111,7 @@ pub(crate) fn handle_ingest(
             .liveness
             .nearest_agent(hook_pid)
             .is_some_and(|(host, _)| host == agent)
-            || !antigravity_cli_transcript(input))
+            || !antigravity_cli_root(input))
     {
         return IngestOutcome { problem: None };
     }

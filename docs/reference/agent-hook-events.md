@@ -266,10 +266,11 @@ its replacement; detached late end hooks remove only their named session.
 Antigravity CLI is **provisional; support blocked**. The preparatory subscription is
 `SessionStart` (idle), `PreInvocation` (working, not a turn), `PostToolUse` (refresh), and
 `Stop` (boolean `fullyIdle` decides idle/working). `PreToolUse` and `PostInvocation` are not
-subscribed. Missing/invalid fullyIdle is an ingest health error without a state transition.
-The [official hook contract](https://antigravity.google/docs/hooks) was checked 2026-11-01;
-1.1.11 and 1.4.12 isolated prompts were authentication-blocked. No real ownership or eventual
-Stop(false) settlement contract is established. See the
+subscribed. A root `Stop` with missing or invalid `fullyIdle` records a health problem without
+a state transition. The [hook contract](https://antigravity.google/docs/hooks/#common-input-fields)
+says `rootConversationId` is “Equal to `conversationId` in a top-level conversation.” A child
+`Stop` with `fullyIdle: true` does not settle the root. On `agy` 1.6.1 (2026-12-19), the root
+did not always emit a later settling hook. See the
 [full limits](../hooks-and-adapters.md#antigravity-cli--provisional-support-blocked).
 
 

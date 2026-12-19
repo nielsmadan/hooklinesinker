@@ -592,7 +592,11 @@ const fn events(agent: Agent) -> (&'static str, &'static str, &'static str) {
 fn start(agent: Agent, id: &str, source: &str) -> Value {
     match agent {
         Agent::Antigravity => {
-            json!({"conversationId": id, "transcriptPath": format!("/home/test/.gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl")})
+            json!({
+                "conversationId": id,
+                "rootConversationId": id,
+                "transcriptPath": format!("/home/test/.gemini/antigravity-cli/brain/{id}/.system_generated/logs/transcript.jsonl")
+            })
         }
         Agent::Cursor => json!({"conversation_id": id}),
         Agent::Pi => json!({"session_id": id, "reason": source}),
@@ -3069,28 +3073,91 @@ fn antigravity_requires_cli_provenance_and_retains_independent_conversations() {
     assert_eq!(row["session"]["model"], "gemini-test");
     let mut second = input.clone();
     second["conversationId"] = Value::from("fork");
+    second["rootConversationId"] = Value::from("fork");
     second["transcriptPath"] = Value::from(
         "/home/test/.gemini/antigravity-cli/brain/fork/.system_generated/logs/transcript.jsonl",
     );
     f.send(Agent::Antigravity, "SessionStart", &second);
-    let mut idle = input.clone();
+    let mut idle = input;
     idle["fullyIdle"] = Value::Bool(true);
     f.send(Agent::Antigravity, "Stop", &idle);
     assert_eq!(f.ids(), ["antigravity-conversation", "fork"]);
     assert_eq!(f.record("antigravity-conversation")["phase"], "idle");
-    for product in [
-        "antigravity",
-        "antigravity-ide",
-        "antigravity-cli/../antigravity-cli",
-    ] {
-        let mut foreign = input.clone();
-        foreign["transcriptPath"] = Value::from(format!(
-            "/home/test/.gemini/{product}/brain/antigravity-conversation/.system_generated/logs/transcript.jsonl"
-        ));
-        f.send(Agent::Antigravity, "PreInvocation", &foreign);
-        assert_eq!(f.record("antigravity-conversation")["phase"], "idle");
-    }
     assert_eq!(f.store.running(&BackendOnly).unwrap(), []);
+}
+
+#[test]
+fn antigravity_rejects_transcript_paths_outside_the_named_cli_conversation() {
+    let mut f = Fixture::new();
+    f.owner.nearest = Some(Agent::Antigravity);
+    let agent = Agent::Antigravity;
+    let root = start(agent, "root", "startup");
+    f.send(agent, "SessionStart", &root);
+    let before = f.bodies();
+    for path in [
+        "/home/test/.gemini/antigravity/brain/root/.system_generated/logs/transcript_full.jsonl",
+        "/home/test/.gemini/antigravity-ide/brain/root/.system_generated/logs/transcript.jsonl",
+        "/home/test/.gemini/antigravity-cli/../antigravity-cli/brain/root/.system_generated/logs/transcript_full.jsonl",
+        "/home/test/.gemini/antigravity-cli/brain/other/.system_generated/logs/transcript_full.jsonl",
+        "/home/test/.gemini/antigravity-cli/brain/root/.system_generated/logs/transcript_full.jsonl.bak",
+        ".gemini/antigravity-cli/brain/root/.system_generated/logs/transcript_full.jsonl",
+    ] {
+        let mut foreign = root.clone();
+        foreign["transcriptPath"] = path.into();
+        f.send(agent, "PreInvocation", &foreign);
+        assert_eq!(f.record("root")["phase"], "idle", "{path}");
+        assert_eq!(f.bodies(), before, "{path}");
+    }
+}
+
+#[test]
+fn antigravity_child_hooks_never_publish_or_settle_the_root() {
+    let mut f = Fixture::new();
+    f.owner.nearest = Some(Agent::Antigravity);
+    let agent = Agent::Antigravity;
+    let mut root = start(agent, "root", "startup");
+    let mut child = start(agent, "child", "startup");
+    child["rootConversationId"] = "root".into();
+    child["fullyIdle"] = true.into();
+    f.send(agent, "SessionStart", &child);
+    f.send(agent, "SessionStart", &root);
+    f.send(agent, "PreInvocation", &root);
+    root["fullyIdle"] = false.into();
+    f.send(agent, "Stop", &root);
+    let before = f.bodies();
+    for event in ["PreInvocation", "PostToolUse", "Stop"] {
+        f.send(agent, event, &child);
+    }
+    assert_eq!(f.ids(), ["root"]);
+    assert_eq!(f.record("root")["phase"], "working");
+    assert_eq!(f.bodies(), before);
+    root["fullyIdle"] = true.into();
+    f.send(agent, "Stop", &root);
+    assert_eq!(f.record("root")["phase"], "idle");
+    let bodies = f.bodies();
+    assert_eq!(bodies.len(), 4);
+    assert_eq!(bodies.last().unwrap()["phase"], "idle");
+}
+
+#[test]
+fn antigravity_hooks_without_a_self_root_id_do_not_create_rows() {
+    let mut f = Fixture::new();
+    f.owner.nearest = Some(Agent::Antigravity);
+    let agent = Agent::Antigravity;
+    let root = start(agent, "unclassified", "startup");
+    let mut missing = root.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("rootConversationId");
+    f.send(agent, "SessionStart", &missing);
+    for invalid in [Value::Null, json!(42), json!("")] {
+        let mut input = root.clone();
+        input["rootConversationId"] = invalid;
+        f.send(agent, "PreInvocation", &input);
+    }
+    assert_eq!(f.ids(), Vec::<String>::new());
+    assert_eq!(f.bodies(), Vec::<Value>::new());
 }
 
 #[test]

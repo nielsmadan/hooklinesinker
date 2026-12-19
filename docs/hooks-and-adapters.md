@@ -422,8 +422,8 @@ included in all-agent configuration management; `hooks status` and installation 
 its configuration as provisional even when the four definitions are installed correctly.
 Do not interpret `installed` as proof of a usable lifecycle.
 
-Native probes on 2026-11-13–14 found that parents can remain working after their children
-finish and that child callbacks lack authoritative parentage. Hls remains hooks-only;
+Native probes on `agy` 1.6.1 confirmed that Antigravity identifies child conversations, but the
+root can still remain working after a child finishes or a turn is cancelled. Hls remains hooks-only;
 status-line integration is out of scope. See the [support decision and reopening criteria](decisions/0006-antigravity-hooks-cannot-establish-reliable-status.md).
 
 The named definition `hooklinesinker` in `~/.gemini/config/hooks.json` subscribes
@@ -442,25 +442,25 @@ broken stdout, and host timeouts cannot guarantee a response. Storage lock waits
 ingest's 1.5-second deadline, including error reporting. Real host timeout behavior
 remains unverified. No permission hook is subscribed and no approval is emitted.
 
-Callbacks require both a positively identified `agy`/`antigravity` CLI ancestor and a matching
-absolute `.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl`
-path. App/IDE paths, traversal paths, unknown owners, and detached backends produce no rows or
-terminal attribution. No transcript contents are read. `conversationId`, `transcriptPath`,
-`modelName`, and `toolCall.name` supply identity/details. The current directory wins when it is
-inside a listed absolute workspace; otherwise the first valid workspace wins. Git discovery
-uses that effective directory. `PreInvocation` reports working without counting a user turn;
-`PostToolUse` refreshes details. Stop requires boolean `fullyIdle`: true reports idle, false
-reports working; missing or invalid values record health and leave existing state unchanged.
+Callbacks require a positively identified `agy`/`antigravity` CLI ancestor and an absolute
+`.gemini/antigravity-cli/brain/<conversationId>/.system_generated/logs/` path ending in
+`transcript.jsonl` or `transcript_full.jsonl`. App/IDE paths, traversal paths, unknown owners,
+and detached backends produce no rows or terminal attribution. No transcript contents are read.
 
-Initial isolated probes with `agy` 1.1.11 and `antigravity` 1.4.12 were authentication-blocked.
-Later authenticated probes with `agy` 1.5.8 and 1.5.9 captured hooks under the real CLI and
-confirmed the lifecycle gaps described in the decision. The observed `transcript_full.jsonl`
-name is rejected by the current path guard; its local compatibility fix was withdrawn because
-successful ingestion still left idle parents working. Separate conversations remain independent,
-and a live backend is never substituted for the recorded CLI owner. Cancellation, killed-child
-settlement, backend survival after CLI exit, and host timeout/crash handling remain unverified.
-No permission, compaction, session-end or complete child state is inferred. These probes do not
-establish support.
+A callback is recorded only when `rootConversationId` equals `conversationId`. Antigravity CLI
+started sending this field in [1.5.22](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.22).
+Child callbacks and payloads without a usable root ID are ignored, even when hook status says
+`installed`. Independent roots stay separate, even when they share a CLI process.
+
+The hook's current directory wins when it is inside a listed absolute workspace; otherwise the
+first valid workspace wins. Git discovery uses that effective directory.
+`PreInvocation` reports working without counting a user turn; `PostToolUse` refreshes details.
+A root `Stop` requires boolean `fullyIdle`: true reports idle, false reports working; missing or
+invalid values record health and leave existing state unchanged.
+
+A child's `Stop` cannot settle its root, and Hooklinesinker does not infer a replacement when
+the root hook never arrives. See [native validation](reference/agent-validation.md) for what
+still fails. No permission, compaction, session-end, or complete child state is inferred.
 
 
 ## Kilo CLI

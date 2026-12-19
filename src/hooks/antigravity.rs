@@ -7,7 +7,7 @@ use crate::protocol::Agent;
 use std::{io, path::Path};
 
 const PROVISIONAL: &str =
-    "provisional: CLI ownership and eventual background settlement are not verified";
+    "provisional: hooks can miss completion after background work or cancellation";
 
 fn owned(entry: &Value, binary: BinaryLocation<'_>, event: &str) -> bool {
     entry.get("type").is_none_or(|kind| kind == "command")
