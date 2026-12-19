@@ -306,7 +306,7 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
         assert!(problem.contains(lock), "{problem}");
         if health_recorded {
             assert!(
-                store
+                f.store
                     .health_problems()
                     .unwrap()
                     .iter()
