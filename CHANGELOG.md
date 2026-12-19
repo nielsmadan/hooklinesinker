@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.8.0 - 2026-12-19
+
+### Features
+
+- Add status revisions
+
+### Fixes
+
+- Retry temporarily busy executable probes (#31)
+
 ## 1.7.1 - 2026-12-19
 
 ### Fixes
