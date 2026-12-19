@@ -327,6 +327,8 @@ fn diverged(current: &StatusEvent, sent: &StatusEvent) -> bool {
         || current.running != sent.running
         || current.session != sent.session
         || current.activity != sent.activity
+        || current.terminal != sent.terminal
+        || current.tmux != sent.tmux
 }
 
 // Fan-out runs unlocked, so a concurrent ingest can deliver an older aggregate after ours.
@@ -625,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn convergence_resends_when_only_the_details_moved_on() {
+    fn convergence_detects_details_and_navigation_changes() {
         let sent: StatusEvent = serde_json::from_value(serde_json::json!({
             "protocol": 1,
             "bindingId": "b",
@@ -651,5 +653,22 @@ mod tests {
         let mut switched = sent.clone();
         switched.session.model = Some("gpt-5.5-codex".into());
         assert!(diverged(&switched, &sent));
+
+        let mut attached = sent.clone();
+        attached.terminal = Some(crate::protocol::TerminalIdentity {
+            session_id: Some("new-tab".into()),
+            terminal_type: Some("iterm2".into()),
+            kitty_listen_on: None,
+            kitty_pid: None,
+        });
+        assert!(diverged(&attached, &sent));
+
+        let mut moved = sent.clone();
+        moved.tmux = Some(crate::protocol::TmuxIdentity {
+            pane: Some("%0".into()),
+            session_name: Some("work".into()),
+            socket: None,
+        });
+        assert!(diverged(&moved, &sent));
     }
 }

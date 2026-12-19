@@ -1345,19 +1345,7 @@ fn no_terminal_env_vars_means_no_terminal_identity() {
 
 #[test]
 fn tmux_pane_resolves_session_name_via_the_injected_command_runner() {
-    let env = FakeEnvSource::new()
-        .with_var("TMUX_PANE", "%3")
-        .with_command(
-            "tmux",
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                "%3",
-                environment::TMUX_PANE_FORMAT,
-            ],
-            "1,,work",
-        );
+    let env = tmux_reports_source(None, "%3,1,,$0,work").with_var("TMUX_PANE", "%3");
     let gathered = environment::gather_environment(&env, "/tmp".into());
     let tmux = gathered.tmux.unwrap();
     assert_eq!(tmux.pane.as_deref(), Some("%3"));
@@ -1368,26 +1356,13 @@ const TMUX_VAR: &str = "/private/tmp/tmux-501/default,123,4";
 const TMUX_SOCKET: &str = "/private/tmp/tmux-501/default";
 
 fn tmux_pane_source(terminal: (&str, &str), report: Option<&str>) -> FakeEnvSource {
-    let source = FakeEnvSource::new()
+    let source = report.map_or_else(FakeEnvSource::new, |report| {
+        tmux_reports_source(Some(TMUX_SOCKET), &format!("%5,{report}"))
+    });
+    source
         .with_var(terminal.0, terminal.1)
         .with_var("TMUX", TMUX_VAR)
-        .with_var("TMUX_PANE", "%5");
-    match report {
-        Some(report) => source.with_command(
-            "tmux",
-            &[
-                "-S",
-                TMUX_SOCKET,
-                "display-message",
-                "-p",
-                "-t",
-                "%5",
-                environment::TMUX_PANE_FORMAT,
-            ],
-            report,
-        ),
-        None => source,
-    }
+        .with_var("TMUX_PANE", "%5")
 }
 
 const ITERM: (&str, &str) = ("ITERM_SESSION_ID", "w2t9p0:10935D3A");
@@ -1395,7 +1370,7 @@ const ITERM: (&str, &str) = ("ITERM_SESSION_ID", "w2t9p0:10935D3A");
 #[test]
 fn detached_tmux_session_withholds_inherited_terminal_identity() {
     for terminal in [ITERM, ("KITTY_WINDOW_ID", "7"), ("WEZTERM_PANE", "3")] {
-        let source = tmux_pane_source(terminal, Some("0,,juggler-case"));
+        let source = tmux_pane_source(terminal, Some("0,,$0,juggler-case"));
         let gathered = environment::gather_environment(&source, "/tmp".into());
         assert_eq!(gathered.terminal, None, "{terminal:?}");
         let tmux = gathered.tmux.unwrap();
@@ -1406,8 +1381,8 @@ fn detached_tmux_session_withholds_inherited_terminal_identity() {
 }
 
 #[test]
-fn attached_tmux_session_keeps_terminal_identity() {
-    for report in ["1,,work", "0,2,work"] {
+fn attached_tmux_without_terminal_metadata_keeps_inherited_identity() {
+    for report in ["1,,$0,work", "0,2,$0,work"] {
         let source = tmux_pane_source(ITERM, Some(report));
         let gathered = environment::gather_environment(&source, "/tmp".into());
         assert_eq!(
@@ -1417,6 +1392,64 @@ fn attached_tmux_session_keeps_terminal_identity() {
         );
         assert_eq!(gathered.tmux.unwrap().session_name.as_deref(), Some("work"));
     }
+}
+
+#[test]
+fn tmux_session_environment_replaces_the_inherited_terminal_as_a_unit() {
+    let source = tmux_pane_source(("KITTY_WINDOW_ID", "old"), Some("1,,$0,work"))
+        .with_var("KITTY_PID", "123")
+        .with_command(
+            "tmux",
+            &["-S", TMUX_SOCKET, "show-environment", "-t", "$0"],
+            "-KITTY_WINDOW_ID\nITERM_SESSION_ID=new-tab",
+        );
+    let terminal = environment::gather_environment(&source, "/tmp".into())
+        .terminal
+        .unwrap();
+    assert_eq!(terminal.terminal_type.as_deref(), Some("iterm2"));
+    assert_eq!(terminal.session_id.as_deref(), Some("new-tab"));
+    assert_eq!(terminal.kitty_pid, None);
+}
+
+#[test]
+fn tmux_prefers_the_most_recent_identified_client_in_its_session() {
+    let source = tmux_pane_source(
+        ITERM,
+        Some(concat!(
+            "2,,$0,work\n",
+            "$0,10,5,,,older-tab,,\n",
+            "$0,11,6,7,456,,,unix:/tmp/kitty,window\n",
+            "$1,99,99,,,unrelated-tab,,"
+        )),
+    )
+    .with_var("KITTY_LISTEN_ON", "unix:/tmp/old");
+    let terminal = environment::gather_environment(&source, "/tmp".into())
+        .terminal
+        .unwrap();
+    assert_eq!(terminal.terminal_type.as_deref(), Some("kitty"));
+    assert_eq!(terminal.session_id.as_deref(), Some("7"));
+    assert_eq!(
+        terminal.kitty_listen_on.as_deref(),
+        Some("unix:/tmp/kitty,window")
+    );
+    assert_eq!(terminal.kitty_pid.as_deref(), Some("456"));
+    assert_eq!(source.calls_to("tmux"), 1);
+}
+
+#[test]
+fn tmux_uses_the_attached_sibling_of_a_grouped_session() {
+    let source = tmux_pane_source(
+        ITERM,
+        Some("0,1,$0,work\n%5,1,1,$1,sibling\n$1,10,5,,,,42,"),
+    );
+    let gathered = environment::gather_environment(&source, "/tmp".into());
+    let terminal = gathered.terminal.unwrap();
+    assert_eq!(terminal.terminal_type.as_deref(), Some("wezterm"));
+    assert_eq!(terminal.session_id.as_deref(), Some("42"));
+    assert_eq!(
+        gathered.tmux.unwrap().session_name.as_deref(),
+        Some("sibling")
+    );
 }
 
 #[test]
@@ -1435,20 +1468,9 @@ fn unanswered_tmux_query_keeps_terminal_identity() {
 
 #[test]
 fn tmux_pane_without_tmux_socket_keeps_terminal_identity() {
-    let source = FakeEnvSource::new()
+    let source = tmux_reports_source(None, "%5,0,,$0,work")
         .with_var("ITERM_SESSION_ID", "w2t9p0:10935D3A")
-        .with_var("TMUX_PANE", "%5")
-        .with_command(
-            "tmux",
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                "%5",
-                environment::TMUX_PANE_FORMAT,
-            ],
-            "0,,work",
-        );
+        .with_var("TMUX_PANE", "%5");
     let gathered = environment::gather_environment(&source, "/tmp".into());
     assert_eq!(
         gathered.terminal.unwrap().session_id.as_deref(),
@@ -1472,7 +1494,7 @@ fn no_tmux_pane_runs_no_tmux_query() {
 
 #[test]
 fn detached_remote_tmux_session_keeps_its_remote_host() {
-    let source = tmux_pane_source(ITERM, Some("0,,work"))
+    let source = tmux_pane_source(ITERM, Some("0,,$0,work"))
         .with_var("SSH_CONNECTION", "1.2.3.4 1 5.6.7.8 22")
         .with_var("USER", "alice")
         .with_var("HOSTNAME", "build.example.com");
@@ -1498,23 +1520,32 @@ fn stored_tmux_status(pane: &str, socket: Option<&str>) -> StatusEvent {
     }
 }
 
-fn list_panes_source(socket: Option<&str>, panes: &str) -> FakeEnvSource {
+fn tmux_reports_source(socket: Option<&str>, reports: &str) -> FakeEnvSource {
     let mut args = Vec::new();
     if let Some(socket) = socket {
         args.extend(["-S", socket]);
     }
-    args.extend(["list-panes", "-a", "-F", environment::TMUX_PANES_FORMAT]);
-    FakeEnvSource::new().with_command("tmux", &args, panes)
+    args.extend([
+        "list-panes",
+        "-a",
+        "-F",
+        environment::TMUX_PANES_FORMAT,
+        ";",
+        "list-clients",
+        "-F",
+        environment::TMUX_CLIENTS_FORMAT,
+    ]);
+    FakeEnvSource::new().with_command("tmux", &args, reports)
 }
 
 fn recheck(source: &FakeEnvSource, status: StatusEvent) -> StatusEvent {
-    environment::withhold_detached_terminals(source, vec![status]).remove(0)
+    environment::refresh_tmux_terminals(source, vec![status]).remove(0)
 }
 
 #[test]
 fn stored_session_detached_since_its_last_hook_loses_its_terminal() {
     for socket in [Some(TMUX_SOCKET), None] {
-        let source = list_panes_source(socket, "%1,1,,other\n%5,0,,juggler-case");
+        let source = tmux_reports_source(socket, "%1,1,,$1,other\n%5,0,,$0,juggler-case");
         let read = recheck(&source, stored_tmux_status("%5", socket));
         assert_eq!(read.terminal, None, "{socket:?}");
         assert_eq!(
@@ -1526,10 +1557,59 @@ fn stored_session_detached_since_its_last_hook_loses_its_terminal() {
 }
 
 #[test]
-fn stored_session_still_attached_keeps_its_terminal() {
-    let source = list_panes_source(Some(TMUX_SOCKET), "%5,1,,juggler-case");
+fn stored_session_without_live_terminal_metadata_keeps_its_terminal() {
+    let source = tmux_reports_source(Some(TMUX_SOCKET), "%5,1,,$0,juggler-case");
     let stored = stored_tmux_status("%5", Some(TMUX_SOCKET));
     assert_eq!(recheck(&source, stored.clone()), stored);
+}
+
+#[test]
+fn listing_uses_the_remaining_client_even_if_the_session_environment_is_stale() {
+    let source = tmux_reports_source(
+        Some(TMUX_SOCKET),
+        "%5,1,,$0,juggler-case\n$0,10,5,,,remaining-tab,,",
+    )
+    .with_command(
+        "tmux",
+        &["-S", TMUX_SOCKET, "show-environment", "-t", "$0"],
+        "ITERM_SESSION_ID=departed-tab",
+    );
+    let stored = stored_tmux_status("%5", Some(TMUX_SOCKET));
+    let read = recheck(&source, stored.clone());
+    assert_eq!(
+        read.terminal.unwrap().session_id.as_deref(),
+        Some("remaining-tab")
+    );
+    assert_eq!(read.binding_id, stored.binding_id);
+    assert_eq!(source.calls_to("tmux"), 1);
+}
+
+#[test]
+fn a_session_reattached_since_its_last_hook_recovers_its_terminal_on_listing() {
+    let source = tmux_reports_source(
+        Some(TMUX_SOCKET),
+        "%5,1,,$0,juggler-case\n%6,1,,$0,juggler-case\n$0,10,5,,,,,",
+    )
+    .with_command(
+        "tmux",
+        &["-S", TMUX_SOCKET, "show-environment", "-t", "$0"],
+        "WEZTERM_PANE=42",
+    );
+    let stored = vec![
+        StatusEvent {
+            terminal: None,
+            ..stored_tmux_status("%5", Some(TMUX_SOCKET))
+        },
+        stored_tmux_status("%6", Some(TMUX_SOCKET)),
+    ];
+    let read = environment::refresh_tmux_terminals(&source, stored.clone());
+    for (record, before) in read.iter().zip(stored.iter()) {
+        let terminal = record.terminal.as_ref().unwrap();
+        assert_eq!(terminal.terminal_type.as_deref(), Some("wezterm"));
+        assert_eq!(terminal.session_id.as_deref(), Some("42"));
+        assert_eq!(record.binding_id, before.binding_id);
+    }
+    assert_eq!(source.calls_to("tmux"), 2);
 }
 
 #[test]
@@ -1537,8 +1617,8 @@ fn unanswered_or_missing_panes_keep_the_terminal() {
     let stored = stored_tmux_status("%5", Some(TMUX_SOCKET));
     for source in [
         FakeEnvSource::new(),
-        list_panes_source(Some(TMUX_SOCKET), "%6,0,,juggler-case"),
-        list_panes_source(Some(TMUX_SOCKET), "%5,x,,juggler-case"),
+        tmux_reports_source(Some(TMUX_SOCKET), "%6,0,,$0,juggler-case"),
+        tmux_reports_source(Some(TMUX_SOCKET), "%5,x,,$0,juggler-case"),
     ] {
         assert_eq!(recheck(&source, stored.clone()), stored);
     }
@@ -1555,19 +1635,37 @@ fn default_server_must_name_the_same_session_for_a_socketless_record() {
         ..stored.clone()
     };
     assert_eq!(
-        recheck(&list_panes_source(None, "%5,0,,other"), stored.clone()),
+        recheck(&tmux_reports_source(None, "%5,0,,$1,other"), stored.clone()),
         stored
     );
     assert_eq!(
-        recheck(&list_panes_source(None, "%5,0,,"), unnamed.clone()),
+        recheck(&tmux_reports_source(None, "%5,0,,$0,"), unnamed.clone()),
         unnamed
     );
 }
 
 #[test]
-fn records_sharing_a_socket_cost_one_tmux_query() {
-    let source = list_panes_source(Some(TMUX_SOCKET), "%5,0,,juggler-case\n%6,0,,juggler-case");
-    let read = environment::withhold_detached_terminals(
+fn matching_attached_default_server_preserves_a_socketless_records_terminal() {
+    let source = tmux_reports_source(None, "%5,1,,$0,juggler-case\n$0,10,5,,,unrelated-tab,,");
+    let stored = stored_tmux_status("%5", None);
+    for stored in [
+        stored.clone(),
+        StatusEvent {
+            terminal: None,
+            ..stored
+        },
+    ] {
+        assert_eq!(recheck(&source, stored.clone()), stored);
+    }
+}
+
+#[test]
+fn detached_records_sharing_a_socket_cost_one_tmux_query() {
+    let source = tmux_reports_source(
+        Some(TMUX_SOCKET),
+        "%5,0,,$0,juggler-case\n%6,0,,$0,juggler-case",
+    );
+    let read = environment::refresh_tmux_terminals(
         &source,
         vec![
             stored_tmux_status("%5", Some(TMUX_SOCKET)),
@@ -1580,7 +1678,7 @@ fn records_sharing_a_socket_cost_one_tmux_query() {
 }
 
 #[test]
-fn records_without_a_terminal_or_a_tmux_pane_run_no_tmux_query() {
+fn records_without_a_tmux_pane_run_no_tmux_query() {
     let source = FakeEnvSource::new();
     let stored = stored_tmux_status("%5", Some(TMUX_SOCKET));
     let unchecked = vec![
@@ -1589,12 +1687,15 @@ fn records_without_a_terminal_or_a_tmux_pane_run_no_tmux_query() {
             ..stored.clone()
         },
         StatusEvent {
-            terminal: None,
+            tmux: Some(hooklinesinker::protocol::TmuxIdentity {
+                pane: None,
+                ..stored.tmux.clone().unwrap()
+            }),
             ..stored
         },
     ];
     assert_eq!(
-        environment::withhold_detached_terminals(&source, unchecked.clone()),
+        environment::refresh_tmux_terminals(&source, unchecked.clone()),
         unchecked
     );
     assert_eq!(source.calls_to("tmux"), 0);
@@ -1602,7 +1703,7 @@ fn records_without_a_terminal_or_a_tmux_pane_run_no_tmux_query() {
 
 #[test]
 fn sessions_json_rechecks_tmux_attachment() {
-    let source = list_panes_source(Some(TMUX_SOCKET), "%5,0,,juggler-case");
+    let source = tmux_reports_source(Some(TMUX_SOCKET), "%5,0,,$0,juggler-case");
     let envelope = hooklinesinker::state::SessionsEnvelope {
         sessions: vec![stored_tmux_status("%5", Some(TMUX_SOCKET))],
         problems: Vec::new(),
@@ -1657,20 +1758,9 @@ fn remote_host_is_none_without_ssh_connection() {
 
 #[test]
 fn a_populated_environment_lands_on_the_normalized_status_event() {
-    let env = FakeEnvSource::new()
+    let env = tmux_reports_source(None, "%3,1,,$0,work")
         .with_var("KITTY_WINDOW_ID", "7")
         .with_var("TMUX_PANE", "%3")
-        .with_command(
-            "tmux",
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                "%3",
-                environment::TMUX_PANE_FORMAT,
-            ],
-            "1,,work",
-        )
         .with_command(
             "git",
             &["-C", "/tmp/project", "rev-parse", "--show-toplevel"],
@@ -1889,20 +1979,11 @@ fn ingest_fans_out_the_recorded_event_to_registered_status_sinks() {
 #[test]
 fn claude_replacement_uses_tmux_pane_identity_when_session_names_change() {
     let environment = |pane: &str, name: Option<&str>| {
-        let mut source = FakeEnvSource::new().with_var("TMUX_PANE", pane);
-        if let Some(name) = name {
-            source = source.with_command(
-                "tmux",
-                &[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    pane,
-                    environment::TMUX_PANE_FORMAT,
-                ],
-                &format!("1,,{name}"),
-            );
-        }
+        let source = name
+            .map_or_else(FakeEnvSource::new, |name| {
+                tmux_reports_source(None, &format!("{pane},1,,$0,{name}"))
+            })
+            .with_var("TMUX_PANE", pane);
         environment::gather_environment(&source, "/tmp/project".into())
     };
     for (old_name, new_name, new_pane) in [
@@ -1982,7 +2063,7 @@ fn claude_replacement_uses_tmux_pane_identity_when_session_names_change() {
 
 #[test]
 fn claude_replacement_retires_across_tmux_attachment_changes() {
-    for (old_report, new_report) in [("0,,work", "1,,work"), ("1,,work", "0,,work")] {
+    for (old_report, new_report) in [("0,,$0,work", "1,,$0,work"), ("1,,$0,work", "0,,$0,work")] {
         let store = store();
         let process = test_process();
         let liveness = FakeProcessLookup::with_owner(process.clone());
