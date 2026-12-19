@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.7.1 - 2026-12-19
+
+### Fixes
+
+- Refresh terminal identity on tmux reattach (#30)
+- Accept Antigravity root hooks
+
 ## 1.7.0 - 2026-12-15
 
 ### Features
