@@ -10,8 +10,7 @@ workflows:
         - 'actions/upload-artifact@v7.0.2'
         - 'extractions/setup-just@v4.0.0'
         - 'swatinem/rust-cache@v2.9.3'
-    '.github/workflows/dependabot-auto-merge.yml':
-        - 'dependabot/fetch-metadata@v3.1.0'
+    '.github/workflows/dependabot-auto-merge.yml': []
     '.github/workflows/release.yml':
         - 'actions/attest-build-provenance@v4.2.2'
         - 'actions/checkout@v7.0.1'
@@ -59,11 +58,6 @@ dependencies:
         commit: 'sha1-cf430e030ddbb5b0abf93d22962f4752f3646cd9'
         owner_id: 44036562
         repo_id: 192625955
-    'dependabot/fetch-metadata@v3.1.0':
-        ref: 'v3.1.0'
-        commit: 'sha1-25dd0e34f4fe68f24cc83900b1fe3fe149efef98'
-        owner_id: 27347476
-        repo_id: 371068214
     'extractions/setup-crate@0551596312d4008a6dfbc4d3c38fa20eaef46d2d':
         ref: 'v2.0.0'
         commit: 'sha1-0551596312d4008a6dfbc4d3c38fa20eaef46d2d'
