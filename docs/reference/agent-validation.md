@@ -38,6 +38,40 @@ failed before that successful explicit-model run.
 
 ## Antigravity CLI recheck
 
+### agy 1.6.2 interactive
+
+On 2026-12-23, real `agy` 1.6.2 and Hooklinesinker 1.8.0 ran in disposable homes with
+a loopback Gemini endpoint. The fixture scripted model responses and used the native
+interactive CLI, including its ordinary per-terminal language server.
+
+- The ledger was empty before the first prompt. That prompt's root `SessionStart`
+  recorded the native UUID under the independently checked CLI PID and start time.
+  A `SessionStart` probe named `aaa-order-probe` saw an empty ledger. A probe named
+  `zz-callboard-autojoin` saw the committed root before `PreInvocation`, including
+  with the canonical Hooklinesinker command installed. A separate multiline
+  `--prompt-interactive` fixture exposed its first-line marker in the native hook's
+  `lastUserInput` at both probe positions.
+- A plain turn reached idle on the root's `Stop(fullyIdle: true)`. A child that reported
+  only on completion also settled through a final root `Stop(true)`. With an early
+  child update, the root emitted a second `Stop(false)` before the child emitted its own
+  `Stop(true)`. The root still showed working 15 seconds after the child hook.
+- Esc interrupted a turn while the model request was outstanding. The root stayed
+  working, with neither `PostInvocation` nor `Stop` observed during the next ten
+  seconds with the CLI alive.
+- Immediately after `/new` the original row remained visible. A prompt in the new
+  conversation added a second root under the same process generation. Bellhop 0.5.0
+  reported both conversations reachable. Selecting the original through `/resume`
+  left both records unchanged until the next prompt ran under the original UUID.
+  Both rows disappeared from live polling after the CLI exited.
+
+Capture the original UUID during startup and match its `process.pid` and
+`process.startedAt` to the launch. The ledger records observations of each root, and
+multiple roots can share a process and a reachable language server. An in-flight turn
+with no fresh root `Stop(true)` has unknown settlement. Verify exit independently
+against the pinned process generation.
+
+### agy 1.6.1 loopback recheck
+
 On 2026-12-19 the real `agy` 1.6.1 ran in an isolated home against a loopback model
 fixture. The model was scripted, but the CLI created, messaged, and stopped real child
 conversations. The [1.5.22 release notes](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.22)
