@@ -422,9 +422,9 @@ included in all-agent configuration management; `hooks status` and installation 
 its configuration as provisional even when the four definitions are installed correctly.
 Do not interpret `installed` as proof of a usable lifecycle.
 
-Native probes on `agy` 1.6.1 confirmed that Antigravity identifies child conversations, but the
-root can still remain working after a child finishes or a turn is cancelled. Hls remains hooks-only;
-status-line integration is out of scope. See the [support decision and reopening criteria](decisions/0006-antigravity-hooks-cannot-establish-reliable-status.md).
+Native probes through `agy` 1.6.2 confirmed that Antigravity identifies child conversations.
+An early child update or a cancelled turn can leave the root's last observed phase at working.
+See the [support decision and reopening criteria](decisions/0006-antigravity-hooks-cannot-establish-reliable-status.md).
 
 The named definition `hooklinesinker` in `~/.gemini/config/hooks.json` subscribes
 `SessionStart`, `PreInvocation`, `PostToolUse`, and `Stop`. Tool events use matcher groups;

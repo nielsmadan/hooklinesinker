@@ -34,16 +34,18 @@ The flow starts in [`run_ingest`](../src/main.rs), which delegates to
 4. Send the normalized event and synthetic removals to registered status sinks.
 
 `session.id` identifies an agent conversation. `bindingId` hashes the agent,
-session ID, host, PID, and process start time. Resuming one conversation in two
-processes therefore produces two bindings. macOS renames the host as networks change
+session ID, host, PID, and process start time. Different recorded process identities
+give one conversation separate bindings. macOS renames the host as networks change
 (`MacBookPro.fritz.box`, then `…local`). When an event's binding has no record but the same
 agent, session ID, remote host, PID, and start time already have one, the event takes over that
 record's `bindingId` and `process`, so the session keeps its binding, children, and retired
 marker, and consumers never see it re-keyed. Other records of that session and process, left
 by versions that re-keyed on a rename, are deleted without a removal event: a `running:false`
 carrying the live session's terminal and session ID would remove its row in consumers that key
-on the terminal. PID reuse does not preserve a binding:
-[`SystemProcessLookup`](../src/processes.rs) checks both PID and start time. Liveness checks
+on the terminal. `process.startedAt` is the operating system's process start time from sysinfo,
+formatted as RFC 3339 in UTC to whole seconds. [`SystemProcessLookup`](../src/processes.rs)
+checks both PID and that start time. A different start second distinguishes a reused PID.
+Reuse within the same reported second produces the same process identity. Liveness checks
 reuse the ancestor-discovery snapshot during one ingest transaction, avoiding a second full
 process-table scan. `sessions` and `doctor` use `SystemProcessLiveness`, which refreshes only
 the requested PID and holds no process table.
