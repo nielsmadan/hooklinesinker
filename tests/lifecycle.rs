@@ -3727,3 +3727,230 @@ fn kilo_compaction_completion_preserves_phase_and_independent_roots() {
     );
     assert_eq!(fixture.ids(), ["offline", "waiting"]);
 }
+
+fn parallel_fixture(agent: Agent) -> Fixture {
+    let mut fixture = Fixture::new();
+    fixture.owner.shared = agent == Agent::Codex;
+    fixture.owner.nearest = (agent == Agent::Antigravity).then_some(Agent::Antigravity);
+    fixture
+}
+
+fn binding_of(fixture: &Fixture, session_id: &str) -> String {
+    fixture.record(session_id)["bindingId"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn age_record(fixture: &Fixture, session_id: &str) {
+    let (path, mut value) = fixture
+        .records()
+        .into_iter()
+        .find(|(_, value)| value["session"]["id"] == session_id)
+        .unwrap();
+    value["observedAt"] = json!("2020-01-01T00:00:00Z");
+    std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+#[test]
+fn a_second_recorded_root_withdraws_retention_and_the_original_then_expires() {
+    for agent in [Agent::Codex, Agent::Antigravity] {
+        let fixture = parallel_fixture(agent);
+        fixture.send(agent, events(agent).0, &start(agent, "original", "startup"));
+        fixture
+            .store
+            .retain(&binding_of(&fixture, "original"), &fixture.owner)
+            .unwrap();
+
+        age_record(&fixture, "original");
+        fixture.send(
+            agent,
+            events(agent).0,
+            &start(agent, "replacement", "startup"),
+        );
+        assert_eq!(fixture.ids(), ["replacement"], "{agent:?}");
+
+        age_record(&fixture, "replacement");
+        fixture.store.sweep(&fixture.owner).unwrap();
+        assert!(fixture.records().is_empty(), "{agent:?}");
+    }
+}
+
+#[test]
+fn a_root_that_ends_on_the_same_generation_leaves_retention_in_place() {
+    let fixture = parallel_fixture(Agent::Codex);
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    fixture
+        .store
+        .retain(&binding_of(&fixture, "original"), &fixture.owner)
+        .unwrap();
+
+    fixture.send(
+        Agent::Codex,
+        "SessionEnd",
+        &start(Agent::Codex, "ended", "startup"),
+    );
+    assert_eq!(fixture.record("original")["retained"], true);
+
+    age_record(&fixture, "original");
+    fixture.store.sweep(&fixture.owner).unwrap();
+    assert_eq!(fixture.ids(), ["original"]);
+}
+
+#[test]
+fn child_activity_and_another_process_generation_leave_retention_in_place() {
+    let mut fixture = parallel_fixture(Agent::Codex);
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    fixture
+        .store
+        .retain(&binding_of(&fixture, "original"), &fixture.owner)
+        .unwrap();
+
+    fixture.send(
+        Agent::Codex,
+        "SubagentStart",
+        &json!({"session_id": "child-session", "agent_id": "worker-1"}),
+    );
+    assert!(
+        fixture
+            .records()
+            .iter()
+            .any(|(_, value)| value["session"]["id"] == "child-session")
+    );
+    assert_eq!(fixture.record("original")["retained"], true);
+
+    fixture.owner.identity.pid = 43;
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "elsewhere", "startup"),
+    );
+    assert_eq!(fixture.record("original")["retained"], true);
+
+    age_record(&fixture, "original");
+    fixture.store.sweep(&fixture.owner).unwrap();
+    assert!(fixture.ids().contains(&"original".to_string()));
+}
+
+#[test]
+fn ending_a_retained_codex_root_releases_its_retention() {
+    let fixture = parallel_fixture(Agent::Codex);
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    fixture
+        .store
+        .retain(&binding_of(&fixture, "original"), &fixture.owner)
+        .unwrap();
+
+    fixture.send(
+        Agent::Codex,
+        "SessionEnd",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    let record = fixture.record("original");
+    assert!(record.get("retained").is_none());
+    assert_eq!(record["retired"], true);
+    assert_eq!(fixture.ids(), Vec::<String>::new());
+
+    age_record(&fixture, "original");
+    fixture.store.sweep(&fixture.owner).unwrap();
+    assert_eq!(fixture.records().len(), 0);
+}
+
+#[test]
+fn ordinary_updates_to_a_retained_binding_keep_its_flag() {
+    let fixture = parallel_fixture(Agent::Codex);
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    let binding = binding_of(&fixture, "original");
+    fixture.store.retain(&binding, &fixture.owner).unwrap();
+
+    fixture.send(
+        Agent::Codex,
+        "UserPromptSubmit",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    fixture.send(
+        Agent::Codex,
+        "SubagentStart",
+        &json!({"session_id": "original", "agent_id": "worker-1"}),
+    );
+    fixture.send(
+        Agent::Codex,
+        "Stop",
+        &start(Agent::Codex, "original", "startup"),
+    );
+
+    let record = fixture.record("original");
+    assert_eq!(record["retained"], true);
+    assert_eq!(record["bindingId"], binding);
+    assert_eq!(record["running"], true);
+}
+
+#[test]
+fn retain_keeps_the_status_revision_and_observed_time() {
+    let fixture = parallel_fixture(Agent::Codex);
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    let before = fixture.record("original");
+    assert!(!before["revision"].is_null());
+
+    fixture
+        .store
+        .retain(&binding_of(&fixture, "original"), &fixture.owner)
+        .unwrap();
+
+    let mut expected = before;
+    expected["retained"] = json!(true);
+    let after = fixture.record("original");
+    assert_eq!(after, expected);
+
+    fixture
+        .store
+        .retain(&binding_of(&fixture, "original"), &fixture.owner)
+        .unwrap();
+    assert_eq!(fixture.record("original"), expected);
+}
+
+#[test]
+fn a_root_with_child_activity_stays_retainable() {
+    let fixture = parallel_fixture(Agent::Codex);
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    fixture.send(
+        Agent::Codex,
+        "SubagentStart",
+        &json!({"session_id": "original", "agent_id": "worker-1"}),
+    );
+    fixture.send(
+        Agent::Codex,
+        "SubagentStop",
+        &json!({"session_id": "original", "agent_id": "worker-1"}),
+    );
+
+    fixture
+        .store
+        .retain(&binding_of(&fixture, "original"), &fixture.owner)
+        .unwrap();
+    assert_eq!(fixture.record("original")["retained"], true);
+}

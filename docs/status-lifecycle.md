@@ -128,6 +128,7 @@ delivery. Explicit resume/selection reactivates them. Ingest sweeps discard mark
 process exit without sending duplicate removals; reads never delete them.
 Parallel records sharing a long-lived host process expire after 24 hours without an update;
 the sweep emits one removal and prevents abandoned server sessions from accumulating forever.
+A launcher can exempt one Codex or Antigravity root from that expiry; see [Retention](#retention).
 
 Lifecycle decisions follow ingest order. Native hooks provide no sequence number to
 distinguish a delayed resume from an intentional return, or an unseen delayed session
@@ -336,7 +337,8 @@ dead, retired and unreadable records, while keeping the revision clock, consumer
 the health log, hooks and installed binaries. If reset can’t assign a revision to a dead
 binding it needs to announce, it leaves that record for a later retry. The result reports the
 problem and counts only successful removals. Reset can still remove records that need no
-announcement. If both the clock and its initialization marker are missing, reset also keeps
+announcement. Reset also removes the retained flag with its record: when the binding reappears, its
+launcher must call `sessions retain` again. If both the clock and its initialization marker are missing, reset also keeps
 revised records until recovery so it can still tell that the ledger was initialized.
 
 Reset announces dead sessions the way the ingest sweep would. After releasing the lock it sends
@@ -359,6 +361,36 @@ already running no longer hold their root working: only a child's start event cr
 entry, so the root reads its own phase until children started after the reset report. A binding
 retired before the reset is no longer protected from late hooks; a late end hook for it is
 stored as retired again and forwarded as `running:false`.
+
+## Retention
+
+`hooklinesinker sessions retain <binding-id> [--json]` keeps one live parallel root past the
+24-hour sweep. A launcher calls it once, after its managed worker is ready, with the binding ID it
+verified at readiness. Hooklinesinker does not authenticate the caller; that launcher is the
+intended caller. Only a parallel Codex or Antigravity root with a live, local process is eligible.
+The call is refused, exiting 1 and giving the reason (in `problems` with `--json`), when the binding is missing
+or has ended, is not parallel, belongs to another agent, was started by child activity rather
+than a root, was started over SSH (its record names a remote host), has no verifiably live
+process, shares its process with another live binding of the same agent, or when the ledger holds
+an unreadable record. A repeat call on a retained binding succeeds.
+
+Retention writes one private flag. The status, phase, `observedAt` and revision stay as they were,
+retain emits no event, and `sessions --json` shows nothing new. Later updates to the same live
+binding keep the flag. Ending the binding clears it, and process death or reuse removes the binding
+as usual. Unretained parallel records keep the 24-hour TTL. Status payloads remain on protocol 1.
+
+A different root withdraws retention. When Hooklinesinker records a running root with a different
+native session ID on the same agent and process generation, the earlier binding's flag is cleared
+before that ingest's sweep. The earlier binding then follows the ordinary age rule and can expire
+in the same ingest. An ended root, child activity under a root, and a root in another process
+generation do not withdraw it. If the flag write fails, the binding stays retained and the failure
+is recorded as a sweep health record. A withdrawn binding can be retained again only after the
+competing binding has ended or been removed.
+
+Limit: a switch to a new root that emits no hook is invisible to Hooklinesinker. The old root keeps
+its retention until a hook for the new root arrives or the old process ends. Retention does not
+choose the foreground session, and the launcher owns shutdown decisions; retention only keeps the
+row visible.
 
 ## Consumer contract and delivery
 
@@ -500,6 +532,7 @@ turn, and `PostToolUse` refreshes details. `Stop` reports idle only for boolean 
 False holds working; missing or ill-typed values leave state unchanged and record health.
 A child stopping is not a substitute for root settlement. Missing root hooks after background
 work or cancellation still block support; see [integration limits](hooks-and-adapters.md#antigravity-cli--provisional-support-blocked).
+A root can be kept past the sweep with `sessions retain`; see [Retention](#retention).
 
 
 ## Kilo CLI lifecycle

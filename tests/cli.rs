@@ -81,7 +81,7 @@ fn command_help_describes_the_primary_actions() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     for text in [
         "Own agent status hooks and serve normalized session state",
-        "List running sessions, or delete every session record",
+        "List running sessions, retain one, or delete every session record",
         "Register a consumer and activate this binary",
         "Install, inspect, or remove agent hooks",
     ] {
@@ -2203,5 +2203,202 @@ console.log(JSON.stringify({{...result, elapsed:Date.now()-started}}));
             .stdout(response);
     }
     drop(lock);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+fn rfc3339(epoch_seconds: u64) -> String {
+    let output = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import datetime, sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))",
+            &epoch_seconds.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+struct Sleeper(std::process::Child);
+
+impl Sleeper {
+    fn start() -> Self {
+        Self(
+            std::process::Command::new("sleep")
+                .arg("600")
+                .spawn()
+                .unwrap(),
+        )
+    }
+
+    fn identity(&self) -> Value {
+        let pid = sysinfo::Pid::from_u32(self.0.id());
+        let mut system = sysinfo::System::new().unwrap();
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing(),
+        );
+        let started = system.process(pid).unwrap().start_time();
+        serde_json::json!({
+            "pid": self.0.id(),
+            "startedAt": rfc3339(started),
+            "host": "test-host",
+        })
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn write_parallel_record(
+    status_dir: &std::path::Path,
+    binding_id: &str,
+    agent: &str,
+    session_id: &str,
+    process: &Value,
+    observed_at: &str,
+) {
+    let record = serde_json::json!({
+        "protocol": 1,
+        "bindingId": binding_id,
+        "agent": agent,
+        "event": "PreToolUse",
+        "phase": "working",
+        "running": true,
+        "observedAt": observed_at,
+        "session": {"id": session_id, "cwd": "/tmp", "transcriptPath": null},
+        "process": process,
+        "terminal": null,
+        "tmux": null,
+        "git": null,
+        "remoteHost": null,
+        "parallel": true,
+    });
+    std::fs::write(
+        status_dir.join(format!("{binding_id}.json")),
+        record.to_string(),
+    )
+    .unwrap();
+}
+
+fn session_ids(temp: &std::path::Path) -> Vec<String> {
+    let output = hooklinesinker_isolated(temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    value["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|session| session["session"]["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn sweep_ledger(temp: &std::path::Path) {
+    hooklinesinker_isolated(temp)
+        .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+        .write_stdin(r#"{"session_id":"sweeper"}"#)
+        .assert()
+        .success();
+}
+
+#[test]
+fn sessions_retain_keeps_live_roots_past_the_sweep_until_their_processes_exit() {
+    let temp = unique_temp_dir("sessions-retain-sweep");
+    let status_dir = private_state_dir(&temp).join("status");
+    std::fs::create_dir_all(&status_dir).unwrap();
+    let kept_codex = Sleeper::start();
+    let kept_antigravity = Sleeper::start();
+    let lapsed_codex = Sleeper::start();
+    let kept_codex_id = format!("{:064x}", 1);
+    let kept_antigravity_id = format!("{:064x}", 2);
+    let lapsed_id = format!("{:064x}", 3);
+    let aged = "2020-01-01T00:00:00Z";
+    write_parallel_record(
+        &status_dir,
+        &kept_codex_id,
+        "codex",
+        "kept-codex",
+        &kept_codex.identity(),
+        aged,
+    );
+    write_parallel_record(
+        &status_dir,
+        &kept_antigravity_id,
+        "antigravity",
+        "kept-antigravity",
+        &kept_antigravity.identity(),
+        aged,
+    );
+    write_parallel_record(
+        &status_dir,
+        &lapsed_id,
+        "codex",
+        "lapsed",
+        &lapsed_codex.identity(),
+        aged,
+    );
+
+    for binding_id in [&kept_codex_id, &kept_antigravity_id] {
+        let retained = hooklinesinker_isolated(&temp)
+            .args(["sessions", "retain", binding_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(retained.status.success());
+        let value: Value = serde_json::from_slice(&retained.stdout).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"protocol": 1, "bindingId": binding_id, "retained": true, "problems": []})
+        );
+    }
+
+    sweep_ledger(&temp);
+    let listed = session_ids(&temp);
+    assert!(listed.contains(&"kept-codex".to_string()), "{listed:?}");
+    assert!(
+        listed.contains(&"kept-antigravity".to_string()),
+        "{listed:?}"
+    );
+    assert!(!listed.contains(&"lapsed".to_string()), "{listed:?}");
+
+    drop(kept_codex);
+    sweep_ledger(&temp);
+    let listed = session_ids(&temp);
+    assert!(!listed.contains(&"kept-codex".to_string()), "{listed:?}");
+    assert!(
+        listed.contains(&"kept-antigravity".to_string()),
+        "{listed:?}"
+    );
+    assert!(!status_dir.join(format!("{kept_codex_id}.json")).exists());
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn sessions_retain_reports_a_refusal_in_the_json_envelope_and_exits_nonzero() {
+    let temp = unique_temp_dir("sessions-retain-missing");
+    let binding_id = format!("{:064x}", 9);
+
+    let output = hooklinesinker_isolated(&temp)
+        .args(["sessions", "retain", &binding_id, "--json"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["bindingId"], binding_id);
+    assert_eq!(value["retained"], false);
+    assert!(
+        value["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("no status record")
+    );
     std::fs::remove_dir_all(temp).unwrap();
 }

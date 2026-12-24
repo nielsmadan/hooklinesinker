@@ -83,6 +83,18 @@ impl ChildTracking {
         }
     }
 
+    pub(crate) fn is_child_event(self, event: &str) -> bool {
+        match self {
+            Self::Untracked => false,
+            Self::SharedSession {
+                child_start,
+                child_stop,
+                ..
+            } => event == child_start || event == child_stop,
+            Self::LinkedSessions { child_stop, .. } => event == child_stop,
+        }
+    }
+
     pub(crate) const fn root_interrupt(self) -> Option<&'static str> {
         match self {
             Self::Untracked | Self::LinkedSessions { .. } => None,

@@ -21,7 +21,7 @@ pub(super) enum Command {
         #[arg(long, help = "Native agent event name")]
         event: String,
     },
-    #[command(about = "List running sessions, or delete every session record")]
+    #[command(about = "List running sessions, retain one, or delete every session record")]
     Sessions {
         #[arg(long, global = true, help = "Emit the versioned JSON envelope")]
         json: bool,
@@ -80,12 +80,19 @@ pub(super) enum Command {
     },
 }
 
-#[derive(Clone, Copy, Subcommand)]
+#[derive(Clone, Subcommand)]
 pub(super) enum SessionsCommand {
     #[command(
         about = "Delete every session record, live, dead or retired; hooks and consumer registrations are kept"
     )]
     Reset,
+    #[command(
+        about = "Keep one live parallel Codex or Antigravity root past the age sweep until it ends, its process exits, or a competing root is recorded"
+    )]
+    Retain {
+        #[arg(help = "Binding ID the launcher verified at worker readiness")]
+        binding_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Subcommand)]
