@@ -3802,8 +3802,39 @@ fn a_root_that_ends_on_the_same_generation_leaves_retention_in_place() {
 }
 
 #[test]
-fn child_activity_and_another_process_generation_leave_retention_in_place() {
-    let mut fixture = parallel_fixture(Agent::Codex);
+fn a_child_hook_with_agent_id_on_the_same_generation_leaves_retention_in_place() {
+    let fixture = parallel_fixture(Agent::Codex);
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    fixture
+        .store
+        .retain(&binding_of(&fixture, "original"), &fixture.owner)
+        .unwrap();
+
+    fixture.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "child-session", "agent_id": "worker-1"}),
+    );
+    assert!(
+        fixture
+            .records()
+            .iter()
+            .any(|(_, value)| value["session"]["id"] == "child-session")
+    );
+
+    age_record(&fixture, "original");
+    fixture.store.sweep(&fixture.owner).unwrap();
+    assert!(fixture.ids().contains(&"original".to_string()));
+    assert_eq!(fixture.record("original")["retained"], true);
+}
+
+#[test]
+fn a_child_boundary_without_agent_id_on_the_same_generation_leaves_retention_in_place() {
+    let fixture = parallel_fixture(Agent::Codex);
     fixture.send(
         Agent::Codex,
         "SessionStart",
@@ -3817,15 +3848,27 @@ fn child_activity_and_another_process_generation_leave_retention_in_place() {
     fixture.send(
         Agent::Codex,
         "SubagentStart",
-        &json!({"session_id": "child-session", "agent_id": "worker-1"}),
+        &json!({"session_id": "boundary-session"}),
     );
-    assert!(
-        fixture
-            .records()
-            .iter()
-            .any(|(_, value)| value["session"]["id"] == "child-session")
-    );
+
+    age_record(&fixture, "original");
+    fixture.store.sweep(&fixture.owner).unwrap();
+    assert!(fixture.ids().contains(&"original".to_string()));
     assert_eq!(fixture.record("original")["retained"], true);
+}
+
+#[test]
+fn a_root_on_another_process_generation_leaves_retention_in_place() {
+    let mut fixture = parallel_fixture(Agent::Codex);
+    fixture.send(
+        Agent::Codex,
+        "SessionStart",
+        &start(Agent::Codex, "original", "startup"),
+    );
+    fixture
+        .store
+        .retain(&binding_of(&fixture, "original"), &fixture.owner)
+        .unwrap();
 
     fixture.owner.identity.pid = 43;
     fixture.send(

@@ -365,14 +365,21 @@ stored as retired again and forwarded as `running:false`.
 ## Retention
 
 `hooklinesinker sessions retain <binding-id> [--json]` keeps one live parallel root past the
-24-hour sweep. A launcher calls it once, after its managed worker is ready, with the binding ID it
-verified at readiness. Hooklinesinker does not authenticate the caller; that launcher is the
-intended caller. Only a parallel Codex or Antigravity root with a live, local process is eligible.
-The call is refused, exiting 1 and giving the reason (in `problems` with `--json`), when the binding is missing
-or has ended, is not parallel, belongs to another agent, was started by child activity rather
-than a root, was started over SSH (its record names a remote host), has no verifiably live
-process, shares its process with another live binding of the same agent, or when the ledger holds
-an unreadable record. A repeat call on a retained binding succeeds.
+24-hour sweep. The launcher calls it once, after its managed worker is ready, with the binding ID it
+verified at readiness. The launcher provides that root identity; Hooklinesinker does not
+authenticate the caller and cannot check it from the ledger. `retain` checks the latest ledger event
+for that binding. Only a parallel Codex or Antigravity root with a live, local process
+is eligible. The call is refused, exiting 1 and giving the reason (in `problems` with
+`--json`), when the binding is missing or has ended, is not parallel, belongs to another agent, has
+a current event that names a child boundary (`SubagentStart` or `SubagentStop`), has a remote host
+(the SSH refusal applies when the record names a remote host, the checked field), has
+no verifiably live process, shares its process with another live binding of the same agent, or when
+the ledger holds an unreadable record. The current event is not a complete record of how the binding
+began, so this check does not replace the launcher's evidence. A repeat call succeeds while the
+binding remains eligible, since ambiguity is rejected before the idempotent path.
+
+A refusal for an unreadable record means the ledger is damaged. The caller reports that refusal and
+retries the call after the ledger recovers.
 
 Retention writes one private flag. The status, phase, `observedAt` and revision stay as they were,
 retain emits no event, and `sessions --json` shows nothing new. Later updates to the same live
