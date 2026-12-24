@@ -438,13 +438,14 @@ also prints the joined problem to stderr, which agent hosts ignore. An event nam
 an agent's vocabulary is itself recorded, so a vocabulary change is visible rather than
 silent. Store-open and stdin-read failures return before normalization and sweeping.
 The health log retains at most 50 problems, and a repeat of an identical problem refreshes
-its entry instead of evicting the other 49. Each problem carries a `kind` — `sink` with the
-consumer name, `ingest`, `sweep`, or `other` — which is what `doctor` classifies its
-last-sink-error check on; records written before the field read back as `other`.
+its entry instead of evicting the other 49. Each problem carries a `kind` such as `sink`
+with the consumer name, `sinkLookup`, `ingest`, `sweep`, or `other`. Records written before
+the field read back as `other`.
 `observedAt` is parsed once, at deserialization, so an unparseable timestamp fails the
 health read and is reported rather than replaying forever as a current fault.
-`sessions --json` includes problems from the last ten minutes except sink failures, which
-`doctor` reports as each sink's state alongside the last sink failure.
+`sessions --json` includes problems from the last ten minutes except sink delivery and
+consumer lookup failures. `doctor` reports each sink's state and shows the most recent
+delivery or lookup failure in `last_sink_error`.
 Ledger writes use a lock and atomic replacement, with private state permissions.
 Session envelopes retain valid records and report unreadable or malformed records in
 `problems`; malformed health JSON is also reported, rather than treated as an empty log.

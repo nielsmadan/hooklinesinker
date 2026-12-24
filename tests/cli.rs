@@ -969,6 +969,38 @@ fn doctor_does_not_fail_on_a_stale_sink_error() {
     assert!(last_sink_error.contains("sink juggler failed"));
 }
 
+#[test]
+fn consumer_lock_timeout_is_a_sink_diagnostic() {
+    use fs2::FileExt;
+
+    let temp = unique_temp_dir("sink-consumer-lock-timeout");
+    let lock_path = private_state_dir(&temp).join("consumers.lock");
+    let lock = std::fs::File::create(&lock_path).unwrap();
+    lock.lock_exclusive().unwrap();
+    let ingest = hooklinesinker_isolated(&temp)
+        .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+        .write_stdin(r#"{"session_id":"cli-session"}"#)
+        .output()
+        .unwrap();
+    assert!(ingest.status.success());
+    drop(lock);
+
+    let output = hooklinesinker_isolated(&temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["problems"], serde_json::json!([]));
+    assert_eq!(
+        doctor_last_sink_error(&temp),
+        format!(
+            "sink consumer lookup failed: timed out waiting for {}",
+            lock_path.display()
+        )
+    );
+}
+
 // Records written before `kind` existed still parse; they classify as `other`, so doctor
 // reports no sink error rather than guessing from the message text.
 #[test]

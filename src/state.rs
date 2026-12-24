@@ -41,6 +41,7 @@ pub(crate) enum HealthKind {
     Sink {
         consumer: String,
     },
+    SinkLookup,
     Ingest,
     Sweep,
     #[default]
@@ -68,7 +69,7 @@ impl HealthProblem {
     }
 
     pub(crate) const fn is_sink_failure(&self) -> bool {
-        matches!(self.kind, HealthKind::Sink { .. })
+        matches!(self.kind, HealthKind::Sink { .. } | HealthKind::SinkLookup)
     }
 
     pub(crate) const fn is_ingest_failure(&self) -> bool {

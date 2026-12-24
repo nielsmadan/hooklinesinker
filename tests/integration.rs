@@ -3871,7 +3871,7 @@ fn partial_sweep_failure_still_delivers_successful_removals() {
 }
 
 #[test]
-fn damaged_consumer_record_reports_health_while_valid_sink_receives_event() {
+fn damaged_consumer_record_reports_sink_health_while_valid_sink_receives_event() {
     let root = temp_home();
     let consumers = ConsumerStore::open(root.clone()).unwrap();
     consumers
@@ -3906,6 +3906,8 @@ fn damaged_consumer_record_reports_health_while_valid_sink_receives_event() {
             .message
             .contains("broken.json")
     );
+    let envelope = store.sessions_envelope(&liveness);
+    assert!(envelope.problems.is_empty(), "{:?}", envelope.problems);
 }
 
 #[test]

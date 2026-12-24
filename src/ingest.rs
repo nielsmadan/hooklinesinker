@@ -406,7 +406,7 @@ fn fan_out_to_sinks(
         Ok(snapshot) => snapshot,
         Err(e) => {
             problems.push(HealthProblem::new(
-                HealthKind::Other,
+                HealthKind::SinkLookup,
                 format!("sink consumer lookup failed: {e}"),
             ));
             return FanOutOutcome {
@@ -417,7 +417,7 @@ fn fan_out_to_sinks(
     };
     for problem in snapshot.problems {
         problems.push(HealthProblem::new(
-            HealthKind::Other,
+            HealthKind::SinkLookup,
             format!("sink consumer lookup failed: {problem}"),
         ));
     }
