@@ -406,7 +406,7 @@ fn fan_out_to_sinks(
         Ok(snapshot) => snapshot,
         Err(e) => {
             problems.push(HealthProblem::new(
-                HealthKind::SinkLookup,
+                HealthKind::SinkFanout,
                 format!("sink consumer lookup failed: {e}"),
             ));
             return FanOutOutcome {
@@ -417,7 +417,7 @@ fn fan_out_to_sinks(
     };
     for problem in snapshot.problems {
         problems.push(HealthProblem::new(
-            HealthKind::SinkLookup,
+            HealthKind::SinkFanout,
             format!("sink consumer lookup failed: {problem}"),
         ));
     }
@@ -437,7 +437,7 @@ fn fan_out_to_sinks(
         .claim_sink_retries(&status_consumers, ctx.now)
         .unwrap_or_else(|e| {
             problems.push(HealthProblem::new(
-                HealthKind::Other,
+                HealthKind::SinkFanout,
                 format!("failed to read sink states: {e}"),
             ));
             SinkStates::new()
@@ -462,13 +462,13 @@ fn fan_out_to_sinks(
         && let Err(e) = ctx.store.update_sink_states(&finished.changes)
     {
         problems.push(HealthProblem::new(
-            HealthKind::Other,
+            HealthKind::SinkFanout,
             format!("failed to record sink states: {e}"),
         ));
     }
     if undelivered > 0 {
         problems.push(HealthProblem::new(
-            HealthKind::Sweep,
+            HealthKind::SinkFanout,
             format!(
                 "sink fan-out exceeded its {}ms budget; {undelivered} sink delivery attempt(s) were skipped",
                 SINK_FANOUT_BUDGET.as_millis()
