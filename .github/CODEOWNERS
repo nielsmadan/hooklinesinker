@@ -1,4 +1,3 @@
-* @nielsmadan
-/Cargo.toml
-/Cargo.lock
-/rust-toolchain.toml
+/.github/CODEOWNERS @nielsmadan
+/.github/workflows/release.yml @nielsmadan
+/.github/workflows/dependabot-auto-merge.yml @nielsmadan
