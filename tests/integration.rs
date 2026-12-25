@@ -3482,6 +3482,8 @@ fn a_corrupt_sink_state_file_still_delivers_and_is_reported() {
             .problem
             .is_some_and(|p| p.contains("failed to read sink states")),
     );
+    let envelope = store.sessions_envelope(&all_alive());
+    assert!(envelope.problems.is_empty(), "{:?}", envelope.problems);
 }
 
 #[test]
@@ -3871,7 +3873,7 @@ fn partial_sweep_failure_still_delivers_successful_removals() {
 }
 
 #[test]
-fn damaged_consumer_record_reports_health_while_valid_sink_receives_event() {
+fn damaged_consumer_record_reports_sink_health_while_valid_sink_receives_event() {
     let root = temp_home();
     let consumers = ConsumerStore::open(root.clone()).unwrap();
     consumers
@@ -3906,6 +3908,8 @@ fn damaged_consumer_record_reports_health_while_valid_sink_receives_event() {
             .message
             .contains("broken.json")
     );
+    let envelope = store.sessions_envelope(&liveness);
+    assert!(envelope.problems.is_empty(), "{:?}", envelope.problems);
 }
 
 #[test]
@@ -4069,6 +4073,8 @@ fn a_slow_sink_cannot_stretch_a_sweep_backlog_past_the_fanout_budget() {
             .any(|p| p.message.contains("sink delivery attempt(s) were skipped")),
         "the dropped events were not recorded: {problems:?}"
     );
+    let envelope = store.sessions_envelope(&liveness);
+    assert!(envelope.problems.is_empty(), "{:?}", envelope.problems);
 }
 
 #[test]
