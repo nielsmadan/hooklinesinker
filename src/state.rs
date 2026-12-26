@@ -111,11 +111,17 @@ struct StoredStatusWire {
     children: Children,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     held: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retained: bool,
 }
 
 // `parallel` and `own_phase` are resolved once, at the read boundary: a legacy record
 // without them infers them there, so nothing downstream carries the optional forms.
 #[derive(Clone)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent lifecycle markers on one record"
+)]
 struct StoredStatus {
     status: StatusEvent,
     own_phase: Phase,
@@ -124,6 +130,7 @@ struct StoredStatus {
     held: bool,
     parallel: bool,
     retired: bool,
+    retained: bool,
 }
 
 impl From<StoredStatusWire> for StoredStatus {
@@ -139,6 +146,7 @@ impl From<StoredStatusWire> for StoredStatus {
             status: wire.status,
             parallel,
             retired: wire.retired,
+            retained: wire.retained,
         }
     }
 }
@@ -150,6 +158,11 @@ impl StoredStatus {
             && self.status.event == OPENCODE_PLUGIN_UNLOADED
     }
 
+    // An ended binding keeps no protection, so the age sweep applies to it as usual.
+    const fn holds_retention(&self) -> bool {
+        self.retained && !self.retired
+    }
+
     fn write(&self, path: &Path) -> io::Result<()> {
         let wire = StoredStatusWire {
             status: self.status.clone(),
@@ -159,6 +172,7 @@ impl StoredStatus {
             move_seq: self.move_seq,
             children: self.children.clone(),
             held: self.held,
+            retained: self.retained,
         };
         let bytes = serde_json::to_vec_pretty(&wire)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -517,11 +531,29 @@ impl LockedLedger<'_> {
             SessionContext::Relocated(seq) => Some(seq),
             _ => previous.and_then(|stored| stored.move_seq),
         };
-        *event = self.persist_session(event, own_phase, children, mode.is_parallel(), move_seq)?;
+        let retained = previous.is_some_and(StoredStatus::holds_retention) && event.running;
+        *event = self.persist_session(
+            event,
+            own_phase,
+            children,
+            mode.is_parallel(),
+            move_seq,
+            retained,
+        )?;
+        let withdraws = matches!(signals.claim, ChildClaim::Root)
+            && event.running
+            && !profile(event.agent)
+                .child_tracking
+                .is_child_event(&event.event);
+        let (records, problems) = if withdraws {
+            withdraw_retention(event, snapshot.records, snapshot.problems)
+        } else {
+            (snapshot.records, snapshot.problems)
+        };
         let retired = self.reconcile_existing_records(
             Some(event),
-            snapshot.records,
-            snapshot.problems,
+            records,
+            problems,
             mode.retires_superseded(),
             liveness,
         );
@@ -656,6 +688,7 @@ impl LockedLedger<'_> {
         children: Children,
         parallel: bool,
         move_seq: Option<u64>,
+        retained: bool,
     ) -> io::Result<StatusEvent> {
         let path = self.store.binding_path(&event.binding_id)?;
         if !event.running && event.process.is_none() {
@@ -669,6 +702,7 @@ impl LockedLedger<'_> {
             held: false,
             parallel,
             retired: !event.running,
+            retained,
         };
         Ok(self.write_status(&path, stored)?.status)
     }
@@ -784,6 +818,62 @@ impl LockedLedger<'_> {
 }
 
 impl StatusStore {
+    // Writes only the private flag, so the status, its revision and observedAt stay as they were.
+    pub(crate) fn retain<L: ProcessLiveness + ?Sized>(
+        &self,
+        binding_id: &str,
+        liveness: &L,
+    ) -> io::Result<()> {
+        let _guard = self.lock()?;
+        let path = self.binding_path(binding_id)?;
+        let snapshot = self.read_all()?;
+        if !snapshot.problems.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the status ledger has unreadable records, so the binding's eligibility cannot be established: {}",
+                    snapshot.problems.join("; ")
+                ),
+            ));
+        }
+        let Some((_, target)) = snapshot
+            .records
+            .iter()
+            .find(|(record_path, _)| *record_path == path)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no status record for binding {binding_id}"),
+            ));
+        };
+        if let Some(reason) = retention_refusal(target, binding_id, liveness) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("binding {binding_id} cannot be retained: {reason}"),
+            ));
+        }
+        if snapshot
+            .records
+            .iter()
+            .any(|(other_path, other)| *other_path != path && shares_generation(target, other))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "binding {binding_id} cannot be retained: another live binding shares its process"
+                ),
+            ));
+        }
+        if target.retained {
+            return Ok(());
+        }
+        StoredStatus {
+            retained: true,
+            ..target.clone()
+        }
+        .write(&path)
+    }
+
     #[cfg(test)]
     pub(crate) fn end(&self, binding_id: &str) -> io::Result<()> {
         let _guard = self.lock()?;
@@ -1182,6 +1272,7 @@ fn attach_child(
             held,
             parallel: root.parallel,
             retired: root.retired,
+            retained: root.holds_retention(),
         },
         visible,
     })
@@ -1536,7 +1627,82 @@ fn is_sweepable(
     };
     let age = now.seconds_since(observed);
     event.process.is_none() && (observed > now || age > UNVERIFIABLE_RECORD_TTL_SECS)
-        || stored.parallel && age > SHARED_RECORD_TTL_SECS
+        || stored.parallel && !stored.holds_retention() && age > SHARED_RECORD_TTL_SECS
+}
+
+// Only a different session of the same agent and process generation supersedes retention.
+fn supersedes_retention(root: &StatusEvent, stored: &StoredStatus) -> bool {
+    stored.holds_retention()
+        && stored.status.agent == root.agent
+        && stored.status.session.id != root.session.id
+        && same_process(stored.status.process.as_ref(), root.process.as_ref())
+}
+
+// A failed write keeps the record retained, as on disk, and reports the problem.
+fn withdraw_retention(
+    root: &StatusEvent,
+    records: Vec<(PathBuf, StoredStatus)>,
+    mut problems: Vec<String>,
+) -> (Vec<(PathBuf, StoredStatus)>, Vec<String>) {
+    let records = records
+        .into_iter()
+        .map(|(path, stored)| {
+            if !supersedes_retention(root, &stored) {
+                return (path, stored);
+            }
+            let withdrawn = StoredStatus {
+                retained: false,
+                ..stored.clone()
+            };
+            match withdrawn.write(&path) {
+                Ok(()) => (path, withdrawn),
+                Err(e) => {
+                    problems.push(format!(
+                        "failed to withdraw retention from status record {}: {e}",
+                        path.display()
+                    ));
+                    (path, stored)
+                }
+            }
+        })
+        .collect();
+    (records, problems)
+}
+
+// A live, local, parallel root of an agent whose hooks name their own sessions.
+fn retention_refusal(
+    stored: &StoredStatus,
+    binding_id: &str,
+    liveness: &(impl ProcessLiveness + ?Sized),
+) -> Option<&'static str> {
+    let event = &stored.status;
+    if event.binding_id != binding_id {
+        Some("its record names another binding")
+    } else if stored.retired || !event.running {
+        Some("the binding has ended")
+    } else if !stored.parallel || !matches!(event.agent, Agent::Codex | Agent::Antigravity) {
+        Some("only parallel Codex and Antigravity roots can be retained")
+    } else if profile(event.agent)
+        .child_tracking
+        .is_child_event(&event.event)
+    {
+        Some("its record was started by child activity, not a root")
+    } else if event.remote_host.is_some() {
+        Some("its hook ran over SSH, so its record names a remote host")
+    } else if !is_live(event, liveness) {
+        Some("its process is not verifiably alive")
+    } else {
+        None
+    }
+}
+
+fn shares_generation(stored: &StoredStatus, other: &StoredStatus) -> bool {
+    !other.retired
+        && other.status.agent == stored.status.agent
+        && same_process(
+            stored.status.process.as_ref(),
+            other.status.process.as_ref(),
+        )
 }
 
 #[cfg(test)]
@@ -1634,6 +1800,55 @@ mod tests {
         record["observedAt"] = json!(observed_at);
         record["process"] = json!({"pid": pid, "startedAt": "2026-10-08T00:00:00Z", "host": "h"});
         StoredStatus::from(serde_json::from_value::<StoredStatusWire>(record).unwrap())
+    }
+
+    fn root_event(session_id: &str, pid: u32) -> StatusEvent {
+        let mut value = legacy_record();
+        value["session"]["id"] = json!(session_id);
+        value["process"] = json!({"pid": pid, "startedAt": "2026-10-08T00:00:00Z", "host": "h"});
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn only_a_different_session_on_the_same_generation_supersedes_retention() {
+        let retained = StoredStatus {
+            retained: true,
+            ..candidate_root(7, "2026-10-08T00:00:00Z")
+        };
+        assert!(supersedes_retention(&root_event("c", 7), &retained));
+        assert!(!supersedes_retention(&root_event("p", 7), &retained));
+        assert!(!supersedes_retention(&root_event("c", 8), &retained));
+        let mut other_agent = root_event("c", 7);
+        other_agent.agent = Agent::Antigravity;
+        assert!(!supersedes_retention(&other_agent, &retained));
+        let ended = StoredStatus {
+            retired: true,
+            ..retained
+        };
+        assert!(!supersedes_retention(&root_event("c", 7), &ended));
+        let unretained = candidate_root(7, "2026-10-08T00:00:00Z");
+        assert!(!supersedes_retention(&root_event("c", 7), &unretained));
+    }
+
+    #[test]
+    fn a_failed_withdrawal_keeps_the_record_retained_and_reports_it() {
+        let blocked = std::env::temp_dir()
+            .join(format!("hls-missing-{}", std::process::id()))
+            .join("record.json");
+        let retained = StoredStatus {
+            retained: true,
+            ..candidate_root(7, "2026-10-08T00:00:00Z")
+        };
+        let (records, problems) = withdraw_retention(
+            &root_event("c", 7),
+            vec![(blocked.clone(), retained)],
+            Vec::new(),
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, blocked);
+        assert!(records[0].1.retained);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].starts_with("failed to withdraw retention from status record"));
     }
 
     #[test]

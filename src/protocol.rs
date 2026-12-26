@@ -67,6 +67,16 @@ pub struct SessionsResetResponse {
     pub problems: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SessionsRetainResponse {
+    pub protocol: u16,
+    pub binding_id: String,
+    pub retained: bool,
+    pub problems: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookState {
@@ -579,6 +589,18 @@ mod tests {
         assert_eq!(
             (reset.removed, reset.problems),
             (2, vec!["stuck record".to_string()])
+        );
+
+        let retain: SessionsRetainResponse = serde_json::from_value(serde_json::json!({
+            "protocol": 1,
+            "bindingId": "abc",
+            "retained": true,
+            "problems": []
+        }))
+        .unwrap();
+        assert_eq!(
+            (retain.binding_id, retain.retained),
+            ("abc".to_string(), true)
         );
 
         let doctor: DoctorResponse = serde_json::from_value(serde_json::json!({

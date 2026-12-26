@@ -4860,3 +4860,132 @@ fn kilo_adapter_statuses_normalize_with_native_directory() {
         assert_eq!(event.session.cwd, "/tmp/kilo-project");
     }
 }
+
+fn parallel_root(agent: Agent, session_id: &str, pid: u32, started_at: u64) -> StatusEvent {
+    StatusEvent {
+        agent,
+        ..status(session_id, pid, started_at)
+    }
+}
+
+fn seed_root(
+    root: &std::path::Path,
+    event: &StatusEvent,
+    edit: impl FnOnce(&mut serde_json::Value),
+) {
+    StatusStore::open(root).unwrap().record(event).unwrap();
+    let path = root
+        .join("status")
+        .join(format!("{}.json", event.binding_id));
+    let mut wire: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    wire["parallel"] = serde_json::json!(true);
+    edit(&mut wire);
+    std::fs::write(&path, serde_json::to_vec(&wire).unwrap()).unwrap();
+}
+
+fn read_wire(root: &std::path::Path, binding_id: &str) -> serde_json::Value {
+    let path = root.join("status").join(format!("{binding_id}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn retain_refuses_each_binding_it_cannot_verify_and_says_why() {
+    let liveness = FakeProcessLookup::new();
+    liveness.set_alive(630, "80");
+    let refusal = |root: &std::path::Path, id: &str| {
+        StatusStore::open(root)
+            .unwrap()
+            .retain(id, &liveness)
+            .unwrap_err()
+            .to_string()
+    };
+
+    let root = temp_home();
+    seed_root(
+        &root,
+        &parallel_root(Agent::Codex, "present", 630, 80),
+        |_| {},
+    );
+    assert!(refusal(&root, &test_binding_id("absent")).contains("no status record"));
+    assert!(refusal(&root, "not-a-binding").contains("64 lowercase hexadecimal"));
+
+    let root = temp_home();
+    let retired = parallel_root(Agent::Codex, "ended", 630, 80);
+    seed_root(&root, &retired, |wire| wire["retired"] = true.into());
+    assert!(refusal(&root, &retired.binding_id).contains("the binding has ended"));
+
+    let root = temp_home();
+    let stopped = parallel_root(Agent::Codex, "stopped", 630, 80);
+    seed_root(&root, &stopped, |wire| wire["running"] = false.into());
+    assert!(refusal(&root, &stopped.binding_id).contains("the binding has ended"));
+
+    let root = temp_home();
+    let mismatched = parallel_root(Agent::Codex, "mismatched", 630, 80);
+    seed_root(&root, &mismatched, |wire| {
+        wire["bindingId"] = test_binding_id("another-binding").into();
+    });
+    assert!(refusal(&root, &mismatched.binding_id).contains("names another binding"));
+
+    let root = temp_home();
+    let exclusive = parallel_root(Agent::Codex, "exclusive", 630, 80);
+    seed_root(&root, &exclusive, |wire| wire["parallel"] = false.into());
+    assert!(refusal(&root, &exclusive.binding_id).contains("only parallel Codex and Antigravity"));
+
+    let root = temp_home();
+    let claude = parallel_root(Agent::Claude, "claude", 630, 80);
+    seed_root(&root, &claude, |_| {});
+    assert!(refusal(&root, &claude.binding_id).contains("only parallel Codex and Antigravity"));
+
+    let root = temp_home();
+    let remote = parallel_root(Agent::Antigravity, "remote", 630, 80);
+    seed_root(&root, &remote, |wire| {
+        wire["remoteHost"] = "box.example".into();
+    });
+    assert!(refusal(&root, &remote.binding_id).contains("names a remote host"));
+
+    let root = temp_home();
+    let child = parallel_root(Agent::Codex, "child-started", 630, 80);
+    seed_root(&root, &child, |wire| wire["event"] = "SubagentStart".into());
+    assert!(refusal(&root, &child.binding_id).contains("started by child activity"));
+
+    let root = temp_home();
+    let dead = parallel_root(Agent::Codex, "dead", 631, 81);
+    seed_root(&root, &dead, |_| {});
+    assert!(refusal(&root, &dead.binding_id).contains("not verifiably alive"));
+
+    let root = temp_home();
+    let present = parallel_root(Agent::Codex, "unreadable", 630, 80);
+    seed_root(&root, &present, |_| {});
+    std::fs::write(root.join("status").join("damaged.json"), "{").unwrap();
+    assert!(refusal(&root, &present.binding_id).contains("unreadable records"));
+}
+
+#[test]
+fn a_competing_live_binding_in_the_same_process_blocks_retention_until_it_ends() {
+    let root = temp_home();
+    let first = parallel_root(Agent::Codex, "first", 650, 100);
+    let second = parallel_root(Agent::Codex, "second", 650, 100);
+    seed_root(&root, &first, |_| {});
+    seed_root(&root, &second, |_| {});
+    let liveness = FakeProcessLookup::new();
+    liveness.set_alive(650, "100");
+    let store = StatusStore::open(&root).unwrap();
+
+    let refusal = store
+        .retain(&first.binding_id, &liveness)
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("shares its process"), "{refusal}");
+
+    seed_root(&root, &second, |wire| wire["retired"] = true.into());
+    store.retain(&first.binding_id, &liveness).unwrap();
+    assert_eq!(read_wire(&root, &first.binding_id)["retained"], true);
+
+    seed_root(&root, &second, |_| {});
+    let refusal = store
+        .retain(&first.binding_id, &liveness)
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("shares its process"), "{refusal}");
+}

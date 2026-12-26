@@ -12,7 +12,8 @@ use crate::paths;
 use crate::processes::{SystemProcessLiveness, SystemProcessLookup};
 use crate::protocol::{
     Agent, Capability, Consumer, ConsumersResponse, DoctorCheck, DoctorResponse, PROTOCOL_VERSION,
-    ProtocolResponse, SessionsResetResponse, SessionsResponse, VersionResponse,
+    ProtocolResponse, SessionsResetResponse, SessionsResponse, SessionsRetainResponse,
+    VersionResponse,
 };
 use crate::sinks::UreqHttpClient;
 use crate::state::{HealthKind, HealthProblem, ResetOutcome, SessionsEnvelope, StatusStore};
@@ -36,6 +37,10 @@ pub fn run() {
             json,
             command: Some(SessionsCommand::Reset),
         } => run_sessions_reset(json),
+        Command::Sessions {
+            json,
+            command: Some(SessionsCommand::Retain { binding_id }),
+        } => run_sessions_retain(&binding_id, json),
         Command::Sessions {
             json,
             command: None,
@@ -240,6 +245,38 @@ fn run_sessions_reset(json: bool) {
     if failed {
         std::process::exit(1);
     }
+}
+
+fn run_sessions_retain(binding_id: &str, json: bool) {
+    let (retained, problems) = match retain_binding(binding_id) {
+        Ok(()) => (true, Vec::new()),
+        Err(problem) => (false, vec![problem]),
+    };
+    for problem in &problems {
+        eprintln!("problem: {problem}");
+    }
+    if json {
+        print_json(&SessionsRetainResponse {
+            protocol: PROTOCOL_VERSION,
+            binding_id: binding_id.to_string(),
+            retained,
+            problems,
+        });
+    } else if retained {
+        stdoutln!("retained binding {binding_id}");
+    }
+    if !retained {
+        std::process::exit(1);
+    }
+}
+
+fn retain_binding(binding_id: &str) -> Result<(), String> {
+    let root = paths::state_root().map_err(|e| format!("failed to locate the state store: {e}"))?;
+    let store = StatusStore::open(&root)
+        .map_err(|e| format!("failed to open state store {}: {e}", root.display()))?;
+    store
+        .retain(binding_id, &SystemProcessLiveness)
+        .map_err(|e| e.to_string())
 }
 
 fn reset_ledger() -> Result<ResetOutcome, String> {
