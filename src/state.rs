@@ -192,6 +192,11 @@ pub(crate) struct ResetOutcome {
     pub problems: Vec<String>,
 }
 
+pub(crate) struct LiveSessionsSnapshot {
+    pub sessions: Vec<StatusEvent>,
+    pub problems: Vec<String>,
+}
+
 pub(crate) enum CurrentStatus {
     Stored(StatusEvent),
     Removed {
@@ -330,44 +335,81 @@ impl StatusStore {
         sent: &StatusEvent,
         deadline: Instant,
     ) -> io::Result<Option<CurrentStatus>> {
+        Ok(self
+            .reconcile_deliveries(std::slice::from_ref(sent), deadline)?
+            .into_iter()
+            .next()
+            .map(|(_, status)| status))
+    }
+
+    pub(crate) fn reconcile_deliveries(
+        &self,
+        sent: &[StatusEvent],
+        deadline: Instant,
+    ) -> io::Result<Vec<(usize, CurrentStatus)>> {
         let lock_deadline = self.deadline.map_or(deadline, |limit| limit.min(deadline));
         let guard = LockGuard::acquire_until(&self.lock_path, lock_deadline)?;
         let mut ledger = self.locked_ledger(guard);
-        let path = self.binding_path(&sent.binding_id)?;
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<StoredStatusWire>(&bytes)
-                .map(|wire| Some(CurrentStatus::Stored(wire.status)))
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("failed to parse status record {}: {e}", path.display()),
-                    )
-                }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !sent.running => Ok(None),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let adopted_by = if matches!(
-                    profile(sent.agent).child_tracking,
-                    ChildTracking::LinkedSessions { .. }
-                ) {
-                    let snapshot = self.read_all()?;
-                    find_linked_root(&snapshot.records, sent, &child_key(&sent.session.id))
-                        .filter(|root| !root.retired)
-                        .map(|root| Box::new(root.status.clone()))
-                } else {
-                    None
-                };
-                if Instant::now() >= lock_deadline {
-                    return Ok(None);
-                }
-                // Reassert the binding's absence before a later hook can recreate it.
-                let removal = ledger.removal_event(sent.clone())?;
-                Ok(Some(CurrentStatus::Removed {
-                    removal,
-                    adopted_by,
-                }))
+        let mut snapshot: Option<StatusSnapshot> = None;
+        let mut reconciled = Vec::new();
+        for (index, event) in sent.iter().enumerate() {
+            if Instant::now() >= lock_deadline {
+                break;
             }
-            Err(e) => Err(e),
+            let path = self.binding_path(&event.binding_id)?;
+            match fs::read(&path) {
+                Ok(bytes) => {
+                    let wire = serde_json::from_slice::<StoredStatusWire>(&bytes).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("failed to parse status record {}: {e}", path.display()),
+                        )
+                    })?;
+                    reconciled.push((index, CurrentStatus::Stored(wire.status)));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !event.running => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let adopted_by = if matches!(
+                        profile(event.agent).child_tracking,
+                        ChildTracking::LinkedSessions { .. }
+                    ) {
+                        if Instant::now() >= lock_deadline {
+                            break;
+                        }
+                        if snapshot.is_none() {
+                            snapshot = Some(self.read_all()?);
+                        }
+                        snapshot
+                            .as_ref()
+                            .and_then(|snap| {
+                                find_linked_root(
+                                    &snap.records,
+                                    event,
+                                    &child_key(&event.session.id),
+                                )
+                            })
+                            .filter(|root| !root.retired)
+                            .map(|root| Box::new(root.status.clone()))
+                    } else {
+                        None
+                    };
+                    if Instant::now() >= lock_deadline {
+                        break;
+                    }
+                    // Reassert the binding's absence before a later hook can recreate it.
+                    let removal = ledger.removal_event(event.clone())?;
+                    reconciled.push((
+                        index,
+                        CurrentStatus::Removed {
+                            removal,
+                            adopted_by,
+                        },
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
         }
+        Ok(reconciled)
     }
 }
 
@@ -1089,6 +1131,28 @@ impl StatusStore {
             problems.push(e.to_string());
         }
         Ok(problems)
+    }
+
+    pub(crate) fn live_tmux_sessions<L: ProcessLiveness + ?Sized>(
+        &self,
+        socket: &str,
+        liveness: &L,
+    ) -> io::Result<LiveSessionsSnapshot> {
+        let _guard = self.lock()?;
+        let snapshot = self.read_all()?;
+        let mut sessions: Vec<_> = snapshot
+            .records
+            .into_iter()
+            .filter(|(_, stored)| !stored.retired)
+            .map(|(_, stored)| stored.status)
+            .filter(|event| crate::environment::matches_tmux_socket(event, socket))
+            .filter(|event| is_live(event, liveness))
+            .collect();
+        sessions.sort_by_cached_key(|event| Timestamp::parse(&event.observed_at));
+        Ok(LiveSessionsSnapshot {
+            sessions,
+            problems: snapshot.problems,
+        })
     }
 
     pub(crate) fn sessions_envelope<L: ProcessLiveness + ?Sized>(

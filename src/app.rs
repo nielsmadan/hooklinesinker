@@ -4,7 +4,7 @@ mod cli;
 use crate::consumers::ConsumerStore;
 use crate::environment::{self, EnvSource, SystemEnv};
 use crate::hooks::{HookManager, HookRoots, HookState, HookStatus};
-use crate::ingest::{self, IngestContext};
+use crate::ingest::{self, IngestContext, RefreshContext};
 use crate::install::{
     ExecutableChoice, ExecutableSource, InstallRoots, InstalledVersion, Installer, UninstallOutcome,
 };
@@ -12,8 +12,8 @@ use crate::paths;
 use crate::processes::{SystemProcessLiveness, SystemProcessLookup};
 use crate::protocol::{
     Agent, Capability, Consumer, ConsumersResponse, DoctorCheck, DoctorResponse, PROTOCOL_VERSION,
-    ProtocolResponse, SessionsResetResponse, SessionsResponse, SessionsRetainResponse,
-    VersionResponse,
+    ProtocolResponse, SessionsRefreshTmuxResponse, SessionsResetResponse, SessionsResponse,
+    SessionsRetainResponse, VersionResponse,
 };
 use crate::sinks::UreqHttpClient;
 use crate::state::{HealthKind, HealthProblem, ResetOutcome, SessionsEnvelope, StatusStore};
@@ -41,6 +41,10 @@ pub fn run() {
             json,
             command: Some(SessionsCommand::Retain { binding_id }),
         } => run_sessions_retain(&binding_id, json),
+        Command::Sessions {
+            json,
+            command: Some(SessionsCommand::RefreshTmux { socket }),
+        } => run_sessions_refresh_tmux(&socket, json),
         Command::Sessions {
             json,
             command: None,
@@ -268,6 +272,91 @@ fn run_sessions_retain(binding_id: &str, json: bool) {
     if !retained {
         std::process::exit(1);
     }
+}
+
+fn run_sessions_refresh_tmux(socket: &str, json: bool) {
+    let outcome = refresh_tmux_ledger(socket);
+    for problem in &outcome.problems {
+        eprintln!("problem: {problem}");
+    }
+    if json {
+        print_json(&SessionsRefreshTmuxResponse {
+            protocol: PROTOCOL_VERSION,
+            socket: socket.to_string(),
+            refreshed: outcome.refreshed,
+            problems: outcome.problems,
+        });
+    } else if !outcome.failed {
+        let noun = if outcome.refreshed == 1 {
+            "session"
+        } else {
+            "sessions"
+        };
+        stdoutln!("refreshed {} {noun}", outcome.refreshed);
+    }
+    if outcome.failed {
+        std::process::exit(1);
+    }
+}
+
+fn refresh_tmux_ledger(socket: &str) -> ingest::RefreshTmuxOutcome {
+    if socket.is_empty() {
+        return ingest::RefreshTmuxOutcome {
+            refreshed: 0,
+            problems: vec!["tmux socket path is empty".to_string()],
+            failed: true,
+        };
+    }
+    let deadline = std::time::Instant::now() + ingest::INGEST_BUDGET;
+    let root = match paths::state_root() {
+        Ok(root) => root,
+        Err(e) => {
+            return ingest::RefreshTmuxOutcome {
+                refreshed: 0,
+                problems: vec![format!("failed to locate the state store: {e}")],
+                failed: true,
+            };
+        }
+    };
+    let store = match StatusStore::open(&root) {
+        Ok(store) => store.with_deadline(deadline),
+        Err(e) => {
+            return ingest::RefreshTmuxOutcome {
+                refreshed: 0,
+                problems: vec![format!(
+                    "failed to open state store {}: {e}",
+                    root.display()
+                )],
+                failed: true,
+            };
+        }
+    };
+    let consumers = match ConsumerStore::open(&root) {
+        Ok(consumers) => consumers,
+        Err(e) => {
+            let message = format!("failed to open consumer store: {e}");
+            let mut problems = vec![message.clone()];
+            if let Err(health_err) =
+                store.record_health(HealthProblem::new(HealthKind::SinkFanout, message))
+            {
+                problems.push(format!("failed to record health problems: {health_err}"));
+            }
+            return ingest::RefreshTmuxOutcome {
+                refreshed: 0,
+                problems,
+                failed: false,
+            };
+        }
+    };
+    let http_client = UreqHttpClient::new();
+    let ctx = RefreshContext {
+        store: &store,
+        liveness: &SystemProcessLiveness,
+        consumers: Some(&consumers),
+        http_client: &http_client,
+        now: crate::processes::Timestamp::now(),
+    };
+    ingest::refresh_tmux_sessions(&ctx, &SystemEnv, socket)
 }
 
 fn retain_binding(binding_id: &str) -> Result<(), String> {

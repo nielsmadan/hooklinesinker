@@ -92,6 +92,17 @@ impl TmuxReports {
 pub(crate) trait EnvSource {
     fn var(&self, name: &str) -> Option<String>;
     fn command_output(&self, program: &str, args: &[&str]) -> Option<String>;
+    fn command_output_until(
+        &self,
+        program: &str,
+        args: &[&str],
+        deadline: Instant,
+    ) -> Option<String> {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        self.command_output(program, args)
+    }
     fn local_hostname(&self) -> String;
 }
 
@@ -103,10 +114,22 @@ impl EnvSource for SystemEnv {
     }
 
     fn command_output(&self, program: &str, args: &[&str]) -> Option<String> {
+        self.command_output_until(program, args, Instant::now() + COMMAND_TIMEOUT)
+    }
+
+    fn command_output_until(
+        &self,
+        program: &str,
+        args: &[&str],
+        deadline: Instant,
+    ) -> Option<String> {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
         let child = spawn_with_fallback(program, args).ok()?;
-        let output =
-            wait_with_deadline(child, Instant::now() + COMMAND_TIMEOUT, COMMAND_OUTPUT_CAP)
-                .ok()??;
+        let effective_deadline = (now + COMMAND_TIMEOUT).min(deadline);
+        let output = wait_with_deadline(child, effective_deadline, COMMAND_OUTPUT_CAP).ok()??;
         output
             .status
             .success()
@@ -226,7 +249,7 @@ fn detect_tmux(
     // Pane ids are per server, so without $TMUX the default server may not own this pane.
     let terminal = match (socket, report) {
         (Some(socket), Some(report)) => reports.displayed_terminal(report, inherited, |id| {
-            session_terminal(env, Some(socket), id)
+            session_terminal(env, Some(socket), id, None)
         }),
         _ => inherited,
     };
@@ -240,19 +263,28 @@ fn detect_tmux(
     )
 }
 
-fn tmux_output(env: &dyn EnvSource, socket: Option<&str>, command: &[&str]) -> Option<String> {
+fn tmux_output(
+    env: &dyn EnvSource,
+    socket: Option<&str>,
+    command: &[&str],
+    deadline: Option<Instant>,
+) -> Option<String> {
     let mut args = Vec::new();
     if let Some(socket) = socket {
         args.extend(["-S", socket]);
     }
     args.extend(command);
-    env.command_output("tmux", &args)
+    deadline.map_or_else(
+        || env.command_output("tmux", &args),
+        |limit| env.command_output_until("tmux", &args, limit),
+    )
 }
 
 fn session_terminal(
     env: &dyn EnvSource,
     socket: Option<&str>,
     session_id: &str,
+    deadline: Option<Instant>,
 ) -> Option<TerminalIdentity> {
     if !session_id
         .strip_prefix('$')
@@ -260,7 +292,12 @@ fn session_terminal(
     {
         return None;
     }
-    let output = tmux_output(env, socket, &["show-environment", "-t", session_id])?;
+    let output = tmux_output(
+        env,
+        socket,
+        &["show-environment", "-t", session_id],
+        deadline,
+    )?;
     detect_terminal(|name| {
         output.lines().find_map(|line| {
             let (key, value) = line.split_once('=')?;
@@ -293,8 +330,68 @@ fn rechecked_tmux(status: &StatusEvent) -> Option<&TmuxIdentity> {
     status.tmux.as_ref().filter(|tmux| tmux.pane.is_some())
 }
 
+pub(crate) fn matches_tmux_socket(status: &StatusEvent, socket: &str) -> bool {
+    status
+        .tmux
+        .as_ref()
+        .is_some_and(|tmux| tmux.pane.is_some() && tmux.socket.as_deref() == Some(socket))
+}
+
+pub(crate) struct TmuxSocketReports {
+    reports: TmuxReports,
+}
+
+impl TmuxSocketReports {
+    pub(crate) fn refresh_status_until(
+        &self,
+        env: &dyn EnvSource,
+        socket: &str,
+        status: StatusEvent,
+        session_terminals: &mut HashMap<String, Option<TerminalIdentity>>,
+        deadline: Option<Instant>,
+    ) -> Option<StatusEvent> {
+        let tmux = status.tmux.as_ref()?;
+        if tmux.socket.as_deref() != Some(socket) {
+            return None;
+        }
+        let panes = tmux
+            .pane
+            .as_deref()
+            .and_then(|pane| self.reports.panes.get(pane))?;
+        let report = self.reports.select_pane(panes)?;
+        if report.attachment == TmuxAttachment::Unknown {
+            return None;
+        }
+        let terminal = self
+            .reports
+            .displayed_terminal(report, status.terminal, |id| {
+                session_terminals
+                    .entry(id.to_string())
+                    .or_insert_with(|| session_terminal(env, Some(socket), id, deadline))
+                    .clone()
+            });
+        Some(StatusEvent { terminal, ..status })
+    }
+}
+
+pub(crate) fn query_tmux_socket_until(
+    env: &dyn EnvSource,
+    socket: &str,
+    deadline: Option<Instant>,
+) -> Option<TmuxSocketReports> {
+    try_list_tmux(env, Some(socket), deadline).map(|reports| TmuxSocketReports { reports })
+}
+
 fn list_tmux(env: &dyn EnvSource, socket: Option<&str>) -> TmuxReports {
-    let Some(output) = tmux_output(
+    try_list_tmux(env, socket, None).unwrap_or_default()
+}
+
+fn try_list_tmux(
+    env: &dyn EnvSource,
+    socket: Option<&str>,
+    deadline: Option<Instant>,
+) -> Option<TmuxReports> {
+    let output = tmux_output(
         env,
         socket,
         &[
@@ -307,9 +404,8 @@ fn list_tmux(env: &dyn EnvSource, socket: Option<&str>) -> TmuxReports {
             "-F",
             TMUX_CLIENTS_FORMAT,
         ],
-    ) else {
-        return TmuxReports::default();
-    };
+        deadline,
+    )?;
     let mut reports = TmuxReports::default();
     for line in output.lines() {
         if line.starts_with('%')
@@ -330,7 +426,7 @@ fn list_tmux(env: &dyn EnvSource, socket: Option<&str>) -> TmuxReports {
             reports.clients.insert(session_id, client);
         }
     }
-    reports
+    Some(reports)
 }
 
 fn recheck_terminal(
@@ -370,7 +466,7 @@ fn recheck_terminal(
         (Some(socket), _) => reports.displayed_terminal(report, status.terminal, |id| {
             session_terminals
                 .entry((socket.to_string(), id.to_string()))
-                .or_insert_with(|| session_terminal(env, Some(socket), id))
+                .or_insert_with(|| session_terminal(env, Some(socket), id, None))
                 .clone()
         }),
     };

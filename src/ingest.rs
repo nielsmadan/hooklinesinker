@@ -2,10 +2,10 @@ use crate::agents::{ChildTracking, profile};
 use crate::children::ChildEvent;
 use crate::consumers::ConsumerStore;
 use crate::details::{Details, EventTraits, HookScope};
+use crate::environment::{self, EnvSource};
 use crate::lifecycle::{ChildClaim, SessionContext, awaits_user, clears_children};
 use crate::normalize::{HookEnvironment, Normalized, canonical_native_input, normalize};
-use crate::processes::ProcessLookup;
-use crate::processes::Timestamp;
+use crate::processes::{ProcessLiveness, ProcessLookup, Timestamp};
 use crate::protocol::{Agent, StatusEvent};
 use crate::sinks::{
     HttpClient, SinkFanout, SinkState, SinkStates, next_sink_state, sink_backing_off, status_sink,
@@ -14,7 +14,7 @@ use crate::state::{
     CurrentStatus, HealthKind, HealthProblem, IngestSessionOutcome, IngestSignals, ResetOutcome,
     StatusStore, SweepOutcome,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
@@ -47,6 +47,44 @@ pub(crate) struct IngestContext<'a> {
     pub consumers: Option<&'a ConsumerStore>,
     pub http_client: &'a dyn HttpClient,
     pub now: Timestamp,
+}
+
+pub(crate) struct RefreshContext<'a> {
+    pub store: &'a StatusStore,
+    pub liveness: &'a dyn ProcessLiveness,
+    pub consumers: Option<&'a ConsumerStore>,
+    pub http_client: &'a dyn HttpClient,
+    pub now: Timestamp,
+}
+
+#[derive(Clone, Copy)]
+struct FanOutContext<'a> {
+    store: &'a StatusStore,
+    consumers: Option<&'a ConsumerStore>,
+    http_client: &'a dyn HttpClient,
+    now: Timestamp,
+}
+
+impl<'a> From<&IngestContext<'a>> for FanOutContext<'a> {
+    fn from(ctx: &IngestContext<'a>) -> Self {
+        Self {
+            store: ctx.store,
+            consumers: ctx.consumers,
+            http_client: ctx.http_client,
+            now: ctx.now,
+        }
+    }
+}
+
+impl<'a> From<&RefreshContext<'a>> for FanOutContext<'a> {
+    fn from(ctx: &RefreshContext<'a>) -> Self {
+        Self {
+            store: ctx.store,
+            consumers: ctx.consumers,
+            http_client: ctx.http_client,
+            now: ctx.now,
+        }
+    }
 }
 
 fn antigravity_cli_root(input: &str) -> bool {
@@ -233,7 +271,13 @@ pub(crate) fn handle_normalized(
     }
 
     let deadline = delivery_deadline(store);
-    let fan_out = fan_out_to_sinks(ctx, forwarded.as_ref(), swept, deadline);
+    let fan_out = fan_out_to_sinks(
+        ctx.into(),
+        forwarded.as_slice(),
+        swept,
+        deadline,
+        &BTreeSet::new(),
+    );
     problems.extend(fan_out.problems);
     if convergence_needed
         && fan_out.had_status_sink
@@ -261,7 +305,14 @@ pub(crate) fn handle_normalized(
 pub(crate) fn reset_sessions(ctx: &IngestContext) -> io::Result<ResetOutcome> {
     let mut outcome = ctx.store.reset(ctx.liveness)?;
     let deadline = delivery_deadline(ctx.store);
-    let delivery = fan_out_to_sinks(ctx, None, outcome.ended.clone(), deadline).problems;
+    let delivery = fan_out_to_sinks(
+        ctx.into(),
+        &[],
+        outcome.ended.clone(),
+        deadline,
+        &BTreeSet::new(),
+    )
+    .problems;
     if !delivery.is_empty()
         && let Err(e) = ctx.store.record_health_many(delivery)
     {
@@ -270,6 +321,192 @@ pub(crate) fn reset_sessions(ctx: &IngestContext) -> io::Result<ResetOutcome> {
             .push(format!("failed to record health problems: {e}"));
     }
     Ok(outcome)
+}
+
+pub(crate) struct RefreshTmuxOutcome {
+    pub refreshed: usize,
+    pub problems: Vec<String>,
+    pub failed: bool,
+}
+
+pub(crate) fn refresh_tmux_sessions(
+    ctx: &RefreshContext,
+    env: &dyn EnvSource,
+    socket: &str,
+) -> RefreshTmuxOutcome {
+    if socket.is_empty() {
+        return RefreshTmuxOutcome {
+            refreshed: 0,
+            problems: vec!["tmux socket path is empty".to_string()],
+            failed: true,
+        };
+    }
+    let snapshot = match ctx.store.live_tmux_sessions(socket, ctx.liveness) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            return RefreshTmuxOutcome {
+                refreshed: 0,
+                problems: vec![format!("failed to read live sessions: {e}")],
+                failed: true,
+            };
+        }
+    };
+    let mut problems = snapshot.problems;
+    if snapshot.sessions.is_empty() {
+        return RefreshTmuxOutcome {
+            refreshed: 0,
+            problems,
+            failed: false,
+        };
+    }
+    let deadline = delivery_deadline(ctx.store);
+    let Some(tmux_reports) = environment::query_tmux_socket_until(env, socket, Some(deadline))
+    else {
+        problems.push(format!("tmux lookup failed for socket {socket}"));
+        return RefreshTmuxOutcome {
+            refreshed: 0,
+            problems,
+            failed: true,
+        };
+    };
+    let mut session_terminals = HashMap::new();
+    let refreshed_events: Vec<StatusEvent> = snapshot
+        .sessions
+        .into_iter()
+        .filter_map(|status| {
+            tmux_reports.refresh_status_until(
+                env,
+                socket,
+                status,
+                &mut session_terminals,
+                Some(deadline),
+            )
+        })
+        .collect();
+    if refreshed_events.is_empty() {
+        return RefreshTmuxOutcome {
+            refreshed: 0,
+            problems,
+            failed: false,
+        };
+    }
+    let fan_out = fan_out_to_sinks(
+        ctx.into(),
+        &refreshed_events,
+        Vec::new(),
+        deadline,
+        &BTreeSet::new(),
+    );
+    let refreshed = fan_out.delivered_events;
+    let mut health_problems = fan_out.problems;
+    if fan_out.had_status_sink && refreshed > 0 && Instant::now() < deadline {
+        health_problems.extend(reconcile_tmux_refresh(
+            ctx,
+            env,
+            socket,
+            &refreshed_events,
+            deadline,
+            &fan_out.failed,
+        ));
+    }
+    problems.extend(health_problems.iter().map(|p| p.message.clone()));
+    if !health_problems.is_empty()
+        && let Err(e) = ctx.store.record_health_many(health_problems)
+    {
+        problems.push(format!("failed to record health problems: {e}"));
+    }
+    RefreshTmuxOutcome {
+        refreshed,
+        problems,
+        failed: false,
+    }
+}
+
+fn reconcile_tmux_refresh(
+    ctx: &RefreshContext,
+    env: &dyn EnvSource,
+    socket: &str,
+    sent: &[StatusEvent],
+    deadline: Instant,
+    failed_sinks: &BTreeSet<String>,
+) -> Vec<HealthProblem> {
+    let reconciled = match ctx.store.reconcile_deliveries(sent, deadline) {
+        Ok(reconciled) => reconciled,
+        Err(e) => {
+            return vec![HealthProblem::new(
+                HealthKind::Other,
+                format!("failed to reconcile tmux refresh after delivery: {e}"),
+            )];
+        }
+    };
+    if reconciled.is_empty() || Instant::now() >= deadline {
+        return Vec::new();
+    }
+    let fresh_tmux = environment::query_tmux_socket_until(env, socket, Some(deadline));
+    let mut session_terminals = HashMap::new();
+    let mut corrections = Vec::new();
+    let mut removals = Vec::new();
+    for (index, status) in reconciled {
+        match status {
+            CurrentStatus::Stored(mut current) => {
+                if !environment::matches_tmux_socket(&current, socket) {
+                    continue;
+                }
+                if current.running {
+                    if let Some(reports) = fresh_tmux.as_ref()
+                        && let Some(updated) = reports.refresh_status_until(
+                            env,
+                            socket,
+                            current.clone(),
+                            &mut session_terminals,
+                            Some(deadline),
+                        )
+                    {
+                        current = updated;
+                    } else if current.revision == sent[index].revision
+                        && current.observed_at == sent[index].observed_at
+                    {
+                        current.terminal.clone_from(&sent[index].terminal);
+                    }
+                }
+                if should_resend(&current, &sent[index]) {
+                    corrections.push(resend_labelled(&current));
+                }
+            }
+            CurrentStatus::Removed {
+                removal,
+                adopted_by: Some(root),
+            } => {
+                let mut root = *root;
+                if environment::matches_tmux_socket(&root, socket) {
+                    if root.running
+                        && let Some(reports) = fresh_tmux.as_ref()
+                        && let Some(updated) = reports.refresh_status_until(
+                            env,
+                            socket,
+                            root.clone(),
+                            &mut session_terminals,
+                            Some(deadline),
+                        )
+                    {
+                        root = updated;
+                    }
+                    corrections.push(resend_labelled(&root));
+                }
+                removals.push(removal);
+            }
+            CurrentStatus::Removed {
+                removal,
+                adopted_by: None,
+            } => {
+                corrections.push(removal);
+            }
+        }
+    }
+    if (corrections.is_empty() && removals.is_empty()) || Instant::now() >= deadline {
+        return Vec::new();
+    }
+    fan_out_to_sinks(ctx.into(), &corrections, removals, deadline, failed_sinks).problems
 }
 
 fn delivery_deadline(store: &StatusStore) -> Instant {
@@ -355,20 +592,44 @@ fn converge_on_stored_status(
     sent: &StatusEvent,
     deadline: Instant,
 ) -> Vec<HealthProblem> {
+    let no_failed = BTreeSet::new();
     match ctx.store.reconcile_delivery(sent, deadline) {
         Ok(Some(CurrentStatus::Stored(current))) if should_resend(&current, sent) => {
-            fan_out_to_sinks(ctx, Some(&resend_labelled(&current)), Vec::new(), deadline).problems
+            fan_out_to_sinks(
+                ctx.into(),
+                std::slice::from_ref(&resend_labelled(&current)),
+                Vec::new(),
+                deadline,
+                &no_failed,
+            )
+            .problems
         }
         Ok(Some(CurrentStatus::Removed {
             removal,
             adopted_by: Some(root),
         })) => {
-            fan_out_to_sinks(ctx, Some(&resend_labelled(&root)), vec![removal], deadline).problems
+            fan_out_to_sinks(
+                ctx.into(),
+                std::slice::from_ref(&resend_labelled(&root)),
+                vec![removal],
+                deadline,
+                &no_failed,
+            )
+            .problems
         }
         Ok(Some(CurrentStatus::Removed {
             removal,
             adopted_by: None,
-        })) => fan_out_to_sinks(ctx, Some(&removal), Vec::new(), deadline).problems,
+        })) => {
+            fan_out_to_sinks(
+                ctx.into(),
+                std::slice::from_ref(&removal),
+                Vec::new(),
+                deadline,
+                &no_failed,
+            )
+            .problems
+        }
         Ok(_) => Vec::new(),
         Err(e) => vec![HealthProblem::new(
             HealthKind::Ingest,
@@ -380,26 +641,34 @@ fn converge_on_stored_status(
 struct FanOutOutcome {
     problems: Vec<HealthProblem>,
     had_status_sink: bool,
+    delivered_events: usize,
+    failed: BTreeSet<String>,
+}
+
+impl FanOutOutcome {
+    fn skipped(problems: Vec<HealthProblem>, already_failed: &BTreeSet<String>) -> Self {
+        Self {
+            problems,
+            had_status_sink: false,
+            delivered_events: 0,
+            failed: already_failed.clone(),
+        }
+    }
 }
 
 fn fan_out_to_sinks(
-    ctx: &IngestContext,
-    forwarded: Option<&StatusEvent>,
+    ctx: FanOutContext<'_>,
+    forwarded: &[StatusEvent],
     swept: Vec<StatusEvent>,
     deadline: Instant,
+    already_failed: &BTreeSet<String>,
 ) -> FanOutOutcome {
     let mut problems = Vec::new();
-    if forwarded.is_none() && swept.is_empty() {
-        return FanOutOutcome {
-            problems,
-            had_status_sink: false,
-        };
+    if forwarded.is_empty() && swept.is_empty() {
+        return FanOutOutcome::skipped(problems, already_failed);
     }
     let Some(consumers) = ctx.consumers else {
-        return FanOutOutcome {
-            problems,
-            had_status_sink: false,
-        };
+        return FanOutOutcome::skipped(problems, already_failed);
     };
 
     let snapshot = match consumers.snapshot_until(deadline) {
@@ -409,10 +678,7 @@ fn fan_out_to_sinks(
                 HealthKind::SinkFanout,
                 format!("sink consumer lookup failed: {e}"),
             ));
-            return FanOutOutcome {
-                problems,
-                had_status_sink: false,
-            };
+            return FanOutOutcome::skipped(problems, already_failed);
         }
     };
     for problem in snapshot.problems {
@@ -426,10 +692,7 @@ fn fan_out_to_sinks(
         .iter()
         .any(|consumer| status_sink(consumer).is_some())
     {
-        return FanOutOutcome {
-            problems,
-            had_status_sink: false,
-        };
+        return FanOutOutcome::skipped(problems, already_failed);
     }
 
     let stored_states = ctx
@@ -446,11 +709,15 @@ fn fan_out_to_sinks(
         SinkFanout::new(ctx.http_client),
         &status_consumers,
         stored_states,
+        already_failed.clone(),
         ctx.now,
         deadline,
     );
-    if let Some(event) = forwarded {
-        delivery.send(event, Backoff::Respect);
+    let mut delivered_events = 0;
+    for event in forwarded {
+        if delivery.send(event, Backoff::Respect) {
+            delivered_events += 1;
+        }
     }
     for swept_event in swept {
         delivery.send(&synthetic_swept_event(swept_event), Backoff::ThisIngestOnly);
@@ -478,6 +745,8 @@ fn fan_out_to_sinks(
     FanOutOutcome {
         problems,
         had_status_sink: true,
+        delivered_events,
+        failed: finished.failed,
     }
 }
 
@@ -505,6 +774,7 @@ struct DeliveryOutcome {
     problems: Vec<HealthProblem>,
     undelivered: usize,
     changes: BTreeMap<String, Option<SinkState>>,
+    failed: BTreeSet<String>,
 }
 
 impl<'a, C: HttpClient> SinkDelivery<'a, C> {
@@ -512,6 +782,7 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
         fanout: SinkFanout<C>,
         consumers: &'a [crate::protocol::Consumer],
         stored: SinkStates,
+        failed: BTreeSet<String>,
         now: Timestamp,
         deadline: Instant,
     ) -> Self {
@@ -520,7 +791,7 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
             consumers,
             states: stored.clone(),
             stored,
-            failed: BTreeSet::new(),
+            failed,
             now,
             deadline,
             problems: Vec::new(),
@@ -529,7 +800,7 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
     }
 
     // A sink that failed earlier in this ingest is skipped, so a hook pays one timeout at most.
-    fn send(&mut self, event: &StatusEvent, backoff: Backoff) {
+    fn send(&mut self, event: &StatusEvent, backoff: Backoff) -> bool {
         let reachable: Vec<_> = self
             .consumers
             .iter()
@@ -546,6 +817,7 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
             .fanout
             .send_until(event, &reachable, Some(self.deadline));
         self.undelivered += outcome.undelivered;
+        let delivered = !outcome.delivered.is_empty();
         for name in &outcome.delivered {
             self.record(name, Ok(()));
         }
@@ -561,6 +833,7 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
                 message,
             ));
         }
+        delivered
     }
 
     fn record(&mut self, name: &str, result: Result<(), &str>) {
@@ -590,6 +863,7 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
             problems: self.problems,
             undelivered: self.undelivered,
             changes,
+            failed: self.failed,
         }
     }
 }
