@@ -133,13 +133,14 @@ watermarks grow with the number of bindings seen. Neither a poll nor reset marks
 which it’s safe to forget them. Discard them when retiring a source and no longer accepting
 its outstanding deliveries.
 
-A stored status has the same revision in a snapshot and in a `resend:` correction. Equal
-revisions identify the same committed status; a snapshot can still refresh tmux terminal
-metadata at read time. When a record lacks `revision` (older producers, older stored records,
-or forward-only events), fall back to `observedAt` until you’ve seen a valid revision for that
-source and binding. After that, an unrevisioned record can’t supersede it. If you deliberately
-switch to an older producer, hydrate it as a new source. Treat a malformed revision as a bad
-record, not a legacy record. Do not compare sequences across ledger IDs.
+A stored status has the same revision in a snapshot, a `sessions refresh-tmux` delivery, and a
+`resend:` correction. Equal revisions identify the same committed status; a snapshot or
+`sessions refresh-tmux` can still refresh tmux terminal metadata without creating a new
+revision. When a record lacks `revision` (older producers, older stored records, or forward-only
+events), fall back to `observedAt` until you’ve seen a valid revision for that source and
+binding. After that, an unrevisioned record can’t supersede it. If you deliberately switch to an
+older producer, hydrate it as a new source. Treat a malformed revision as a bad record, not a
+legacy record. Do not compare sequences across ledger IDs.
 
 ### Optional details and compatibility
 

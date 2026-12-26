@@ -399,6 +399,60 @@ its retention until a hook for the new root arrives or the old process ends. Ret
 choose the foreground session, and the launcher owns shutdown decisions; retention only keeps the
 row visible.
 
+## Tmux refresh
+
+`hooklinesinker sessions refresh-tmux --socket PATH [--json]` re-sends live sessions on one tmux
+server to registered status sinks with their current terminal identity. A tmux client-change hook
+(`client-attached`, `client-detached`, `client-session-changed`) can invoke it once so idle
+sessions update without waiting for the next agent hook.
+
+The command reads live, unretired ledger records that carry a tmux pane and match `PATH` by exact
+string equality (spaces in `PATH` are preserved; other sockets are isolated even when pane IDs
+collide). It queries the whole socket once via the same batched `list-panes`/`list-clients` lookup
+and `show-environment` fallback used by `sessions --json`, so switching sessions updates both the
+session left behind and the destination. When the last client detaches, the running binding is
+delivered with `terminal: null`; when another identifiable client remains attached, that client
+supplies the terminal. Only `terminal` changes in the delivered payload: `bindingId`, `event`,
+`phase`, `running`, `process.host`, `observedAt`, and `revision` stay as stored. Refresh leaves
+live session records and liveness untouched—it does not treat a refresh as a harness event, sweep
+dead records, or renew liveness (post-delivery reconciliation can still allocate a removal revision
+if a delivered binding was removed in the meantime). It delivers even when the refreshed terminal
+matches the raw ledger record because a sink may have observed an earlier refresh.
+
+If the tmux lookup fails or is unavailable, nothing is delivered—an unavailable report never
+establishes that a pane detached—and the command exits `1`.
+
+Output contract:
+
+- **Plain text:** `refreshed N session` / `refreshed N sessions` on stdout (omitted on fatal
+  failure); any problems on stderr.
+- **JSON (`--json`):** `{"protocol": 1, "socket": PATH, "refreshed": N, "problems": [...]}` where
+  `refreshed` counts live bindings delivered to at least one status sink.
+- **Exit code:** `1` when `--socket` is empty, the state store cannot be opened or read, or the
+  tmux lookup fails; `0` otherwise, including when no live sessions match or when a sink is
+  unreachable or backing off.
+
+Refresh shares ingest's 1.5-second cooperative deadline (1-second fan-out budget, 100 ms
+state-write reserve, 600 ms per-request limit) and `sinks.json` backoff. All tmux queries—initial
+lookup, sequential `show-environment` fallbacks, and reconciliation lookup—are bounded by that
+1-second delivery deadline. Consumer-store and sink failures are recorded under `Sink` /
+`SinkFanout` health kinds so `doctor` surfaces them while `sessions --json` stays ledger-only.
+
+**If the SSH tunnel closes first:** when a remote client disconnects by dropping its SSH tunnel
+before tmux fires `client-detached`, the sink POST times out within the request budget, records
+backoff in `sinks.json` (10 seconds, doubling to 60) and a sink problem for `doctor`, skips the
+remaining sessions in that refresh, and exits `0`. The remote consumer cannot receive the detach
+push over the closed tunnel and recovers through its own disconnect handling or a `sessions --json`
+snapshot once reconnected.
+
+**Concurrency and remaining race window:** after initial delivery, if time remains in the budget,
+refresh reconciles once—re-reading the delivered bindings from the ledger and re-querying the
+requested socket—and sends `resend:` corrections (or removals) for any binding still scoped to
+`PATH` whose stored state or terminal changed during delivery. A hook commit or tmux client change
+that lands after that single reconciliation check, or after the 1.5-second budget expires, is not
+pushed by this one-shot command; the next hook, next `refresh-tmux`, or a consumer snapshot
+recovers it.
+
 ## Consumer contract and delivery
 
 [`protocol.rs`](../src/protocol.rs) defines the [consumer wire contract](consumer-integration.md#protocol-1).

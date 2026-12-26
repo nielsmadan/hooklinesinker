@@ -80,6 +80,7 @@ hooks are provisional: they can miss when a session becomes idle. See the
 | Check the installed Claude Code hook configuration | `hooklinesinker hooks status --agent claude` |
 | Diagnose missing sessions, hook drift, or sink failures | `hooklinesinker doctor` |
 | Keep a managed worker's live parallel root past the 24-hour sweep | `hooklinesinker sessions retain <binding-id>` ([details](docs/status-lifecycle.md#retention)) |
+| Re-send live sessions on one tmux server with current terminal identity | `hooklinesinker sessions refresh-tmux --socket <path>` ([details](docs/status-lifecycle.md#tmux-refresh)) |
 | Remove the standalone registration | `hooklinesinker uninstall --consumer local` |
 
 An `installed` hook status means the configuration matches, not that the host loaded it. See

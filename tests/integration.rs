@@ -8,7 +8,7 @@ use hooklinesinker::normalize::{HookEnvironment, Normalized, normalize};
 use hooklinesinker::processes::{ProcessLiveness, ProcessLookup};
 use hooklinesinker::protocol::{
     Activity, Agent, Capability, Consumer, PROTOCOL_VERSION, Phase, ProcessIdentity,
-    SessionIdentity, StatusEvent,
+    SessionIdentity, StatusEvent, TerminalIdentity, TmuxIdentity,
 };
 use hooklinesinker::sinks::{HttpClient, SinkFanout};
 use hooklinesinker::state::{HealthKind, HealthProblem, StatusStore};
@@ -4988,4 +4988,821 @@ fn a_competing_live_binding_in_the_same_process_blocks_retention_until_it_ends()
         .unwrap_err()
         .to_string();
     assert!(refusal.contains("shares its process"), "{refusal}");
+}
+
+fn tmux_status(
+    session_id: &str,
+    pid: u32,
+    started_at: u64,
+    pane: &str,
+    socket: &str,
+    terminal: Option<TerminalIdentity>,
+) -> StatusEvent {
+    let mut event = status(session_id, pid, started_at);
+    event.agent = Agent::Codex;
+    event.event = "Stop".into();
+    event.phase = Phase::Idle;
+    event.running = true;
+    event.observed_at = format!("2026-12-26T10:{:02}:00Z", started_at % 60);
+    event.terminal = terminal;
+    event.tmux = Some(TmuxIdentity {
+        pane: Some(pane.into()),
+        session_name: Some(format!("sess-{session_id}")),
+        socket: Some(socket.into()),
+    });
+    event
+}
+
+fn kitty_terminal(window_id: &str) -> TerminalIdentity {
+    TerminalIdentity {
+        session_id: Some(window_id.into()),
+        terminal_type: Some("kitty".into()),
+        kitty_listen_on: Some("unix:/tmp/kitty-1".into()),
+        kitty_pid: Some("9001".into()),
+    }
+}
+
+fn iterm_terminal(session_id: &str) -> TerminalIdentity {
+    TerminalIdentity {
+        session_id: Some(session_id.into()),
+        terminal_type: Some("iterm2".into()),
+        kitty_listen_on: None,
+        kitty_pid: None,
+    }
+}
+
+fn run_tmux_refresh(
+    store: &StatusStore,
+    liveness: &dyn ProcessLiveness,
+    consumers: &ConsumerStore,
+    env: &dyn EnvSource,
+    socket: &str,
+) -> (ingest::RefreshTmuxOutcome, Vec<serde_json::Value>) {
+    let client = RecordingHttpClient::default();
+    let ctx = ingest::RefreshContext {
+        store,
+        liveness,
+        consumers: Some(consumers),
+        http_client: &client,
+        now: crate::processes::Timestamp::now(),
+    };
+    let outcome = ingest::refresh_tmux_sessions(&ctx, env, socket);
+    (outcome, client.bodies())
+}
+
+#[test]
+fn refresh_tmux_delivers_attach_switch_second_client_detach_and_isolates_other_sockets() {
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket_a = "/tmp/tmux socket with spaces/main";
+    let socket_b = "/tmp/tmux-other/main";
+    let mut s1 = tmux_status(
+        "codex-1",
+        701,
+        100,
+        "%0",
+        socket_a,
+        Some(kitty_terminal("win-1")),
+    );
+    s1.revision = Some(hooklinesinker::protocol::StatusRevision::new(
+        "ledger-1".into(),
+        7,
+    ));
+    let s2 = tmux_status("codex-2", 702, 101, "%1", socket_a, None);
+    let dead = tmux_status(
+        "codex-dead",
+        704,
+        103,
+        "%2",
+        socket_a,
+        Some(kitty_terminal("win-dead")),
+    );
+    for event in [
+        &s1,
+        &s2,
+        &tmux_status(
+            "codex-other",
+            703,
+            102,
+            "%0",
+            socket_b,
+            Some(kitty_terminal("win-other")),
+        ),
+        &dead,
+        &status("claude-plain", 705, 104),
+    ] {
+        store.record(event).unwrap();
+    }
+    seed_root(
+        &root,
+        &tmux_status("codex-retired", 706, 105, "%3", socket_a, None),
+        |wire| {
+            wire["retired"] = true.into();
+        },
+    );
+    let s1_path = root.join("status").join(format!("{}.json", s1.binding_id));
+    let raw_s1_before = std::fs::read_to_string(&s1_path).unwrap();
+
+    let liveness = FakeProcessLookup::new();
+    for (pid, started) in [
+        (701, "100"),
+        (702, "101"),
+        (703, "102"),
+        (705, "104"),
+        (706, "105"),
+    ] {
+        liveness.set_alive(pid, started);
+    }
+
+    // 1. Attach to s1 (%0) — matches raw ledger terminal, still delivered; s2 detached; others isolated.
+    let attached_s1 = tmux_reports_source(
+        Some(socket_a),
+        "%0,1,,$0,sess-codex-1\n%1,0,,$1,sess-codex-2\n%3,1,,$3,sess-codex-retired\n$0,100,90,win-1,9001,,,unix:/tmp/kitty-1",
+    );
+    let (outcome, bodies) = run_tmux_refresh(&store, &liveness, &consumers, &attached_s1, socket_a);
+    assert!(!outcome.failed && outcome.problems.is_empty() && outcome.refreshed == 2);
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["bindingId"], s1.binding_id);
+    assert_eq!(bodies[0]["event"], "Stop");
+    assert_eq!(bodies[0]["phase"], "idle");
+    assert_eq!(bodies[0]["running"], true);
+    assert_eq!(bodies[0]["observedAt"], s1.observed_at);
+    assert_eq!(bodies[0]["revision"]["sequence"], 7);
+    assert_eq!(bodies[0]["process"]["host"], "test-host");
+    assert_eq!(bodies[0]["terminal"]["sessionId"], "win-1");
+    assert_eq!(bodies[1]["bindingId"], s2.binding_id);
+    assert_eq!(bodies[1]["terminal"], serde_json::Value::Null);
+    assert_eq!(std::fs::read_to_string(&s1_path).unwrap(), raw_s1_before);
+    assert!(
+        root.join("status")
+            .join(format!("{}.json", dead.binding_id))
+            .exists()
+    );
+}
+
+#[test]
+fn refresh_tmux_delivers_switch_second_client_and_detach() {
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket_a = "/tmp/tmux socket with spaces/main";
+    let s1 = tmux_status(
+        "codex-1",
+        701,
+        100,
+        "%0",
+        socket_a,
+        Some(kitty_terminal("win-1")),
+    );
+    let s2 = tmux_status("codex-2", 702, 101, "%1", socket_a, None);
+    store.record(&s1).unwrap();
+    store.record(&s2).unwrap();
+    let liveness = all_alive();
+
+    // Switch client from $0 (%0) to $1 (%1) — updates both bindings.
+    let switched = tmux_reports_source(
+        Some(socket_a),
+        "%0,0,,$0,sess-codex-1\n%1,1,,$1,sess-codex-2\n$1,110,90,win-1,9001,,,unix:/tmp/kitty-1",
+    );
+    let (outcome, bodies) = run_tmux_refresh(&store, &liveness, &consumers, &switched, socket_a);
+    assert!(!outcome.failed && outcome.refreshed == 2 && bodies.len() == 2);
+    assert_eq!(bodies[0]["terminal"], serde_json::Value::Null);
+    assert_eq!(bodies[1]["terminal"]["sessionId"], "win-1");
+
+    // Another identifiable client remains attached on $1 while the Kitty client detached.
+    let second_client = tmux_reports_source(
+        Some(socket_a),
+        "%0,0,,$0,sess-codex-1\n%1,1,,$1,sess-codex-2\n$1,120,95,,,iterm-tab-2,,\n$1,130,96,,,,,",
+    );
+    let (outcome, bodies) =
+        run_tmux_refresh(&store, &liveness, &consumers, &second_client, socket_a);
+    assert!(!outcome.failed && outcome.refreshed == 2);
+    assert_eq!(bodies[1]["terminal"]["sessionId"], "iterm-tab-2");
+    assert_eq!(bodies[1]["terminal"]["terminalType"], "iterm2");
+
+    // Last client detaches — running bindings reach the sink with null terminal.
+    let detached = tmux_reports_source(
+        Some(socket_a),
+        "%0,0,,$0,sess-codex-1\n%1,0,,$1,sess-codex-2",
+    );
+    let (outcome, bodies) = run_tmux_refresh(&store, &liveness, &consumers, &detached, socket_a);
+    assert!(!outcome.failed && outcome.refreshed == 2 && bodies.len() == 2);
+    assert_eq!(bodies[0]["running"], true);
+    assert_eq!(bodies[0]["terminal"], serde_json::Value::Null);
+    assert_eq!(bodies[1]["running"], true);
+    assert_eq!(bodies[1]["terminal"], serde_json::Value::Null);
+}
+
+#[test]
+fn refresh_tmux_unavailable_lookup_delivers_nothing_and_fails() {
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket = "/tmp/tmux-unavailable/default";
+    let session = tmux_status(
+        "codex-1",
+        710,
+        110,
+        "%0",
+        socket,
+        Some(kitty_terminal("win-1")),
+    );
+    store.record(&session).unwrap();
+    let liveness = all_alive();
+    let client = RecordingHttpClient::default();
+    let ctx = ingest::RefreshContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &client,
+        now: crate::processes::Timestamp::now(),
+    };
+
+    // Unavailable tmux command returns None -> fails and delivers nothing.
+    let unavailable = FakeEnvSource::new();
+    let outcome = ingest::refresh_tmux_sessions(&ctx, &unavailable, socket);
+    assert!(outcome.failed);
+    assert_eq!(outcome.refreshed, 0);
+    assert!(
+        outcome
+            .problems
+            .iter()
+            .any(|problem| problem.contains("tmux lookup failed")),
+        "{:?}",
+        outcome.problems
+    );
+    assert_eq!(client.bodies(), [] as [serde_json::Value; 0]);
+
+    // Unparseable attachment state cannot establish a detach -> delivers nothing.
+    let unknown_attachment = tmux_reports_source(Some(socket), "%0,x,,$0,sess-codex-1");
+    let outcome = ingest::refresh_tmux_sessions(&ctx, &unknown_attachment, socket);
+    assert!(!outcome.failed);
+    assert_eq!(outcome.refreshed, 0);
+    assert_eq!(client.bodies(), [] as [serde_json::Value; 0]);
+}
+
+#[test]
+fn refresh_tmux_unavailable_sink_records_backoff_and_doctor_health() {
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket = "/tmp/tmux-sink-down/default";
+    let s1 = tmux_status(
+        "codex-1",
+        720,
+        120,
+        "%0",
+        socket,
+        Some(kitty_terminal("win-1")),
+    );
+    let s2 = tmux_status("codex-2", 721, 121, "%1", socket, None);
+    store.record(&s1).unwrap();
+    store.record(&s2).unwrap();
+
+    let liveness = all_alive();
+    let env = tmux_reports_source(Some(socket), "%0,0,,$0,sess-codex-1\n%1,0,,$1,sess-codex-2");
+    let now = crate::processes::Timestamp::parse("2026-12-26T10:05:00Z").unwrap();
+    let client = CountingHttpClient {
+        fail: std::sync::atomic::AtomicBool::new(true),
+        ..CountingHttpClient::default()
+    };
+    let ctx = ingest::RefreshContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &client,
+        now,
+    };
+
+    let first = ingest::refresh_tmux_sessions(&ctx, &env, socket);
+    assert!(!first.failed);
+    assert_eq!(first.refreshed, 0);
+    assert_eq!(
+        client.calls.load(Ordering::Relaxed),
+        1,
+        "failing sink is skipped for remaining sessions in the same refresh"
+    );
+    assert!(
+        first
+            .problems
+            .iter()
+            .any(|problem| problem.contains("sink juggler failed")),
+        "{:?}",
+        first.problems
+    );
+    let sink_states = store.sink_states().unwrap();
+    assert_eq!(sink_states["juggler"].failures, 1);
+    assert!(sink_states["juggler"].retry_after.is_some());
+    let health = store.health_problems().unwrap();
+    assert!(health.iter().any(HealthProblem::is_sink_failure));
+
+    // Second refresh inside the backoff window skips the sink without calling it.
+    let second_client = CountingHttpClient {
+        fail: std::sync::atomic::AtomicBool::new(true),
+        ..CountingHttpClient::default()
+    };
+    let second_ctx = ingest::RefreshContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &second_client,
+        now: now.after_seconds(5),
+    };
+    let second = ingest::refresh_tmux_sessions(&second_ctx, &env, socket);
+    assert!(!second.failed);
+    assert_eq!(second.refreshed, 0);
+    assert!(second.problems.is_empty(), "{:?}", second.problems);
+    assert_eq!(second_client.calls.load(Ordering::Relaxed), 0);
+}
+
+struct SwitchingTmuxEnv {
+    socket: String,
+    stage: std::cell::Cell<usize>,
+}
+
+impl EnvSource for SwitchingTmuxEnv {
+    fn var(&self, _: &str) -> Option<String> {
+        None
+    }
+
+    fn command_output(&self, program: &str, args: &[&str]) -> Option<String> {
+        if program != "tmux" || args.get(1).copied() != Some(self.socket.as_str()) {
+            return None;
+        }
+        let call = self.stage.get();
+        self.stage.set(call + 1);
+        if call == 0 {
+            Some("%0,0,,$0,work".into())
+        } else {
+            Some("%0,1,,$0,work\n$0,200,100,,,iterm-2,,".into())
+        }
+    }
+
+    fn local_hostname(&self) -> String {
+        "test-host".into()
+    }
+}
+
+struct CommitOnFirstPostClient<'a> {
+    store: &'a StatusStore,
+    liveness: &'a FakeProcessLookup,
+    session_id: &'a str,
+    commit_socket: &'a str,
+    bodies: Mutex<Vec<serde_json::Value>>,
+}
+
+impl HttpClient for CommitOnFirstPostClient<'_> {
+    fn post_json(&self, _: &str, body: &[u8], _: std::time::Duration) -> Result<u16, String> {
+        let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+        let mut bodies = self.bodies.lock().unwrap();
+        let first_delivery = bodies.is_empty();
+        bodies.push(parsed);
+        drop(bodies);
+        if first_delivery {
+            let hook_env = HookEnvironment {
+                terminal: Some(iterm_terminal("iterm-2")),
+                tmux: Some(TmuxIdentity {
+                    pane: Some("%0".into()),
+                    session_name: Some("work".into()),
+                    socket: Some(self.commit_socket.into()),
+                }),
+                ..test_environment()
+            };
+            let hook_ctx = ingest::IngestContext {
+                store: self.store,
+                liveness: self.liveness,
+                consumers: None,
+                http_client: &RecordingHttpClient::default(),
+                now: crate::processes::Timestamp::now(),
+            };
+            let input = format!(
+                r#"{{"session_id":"{}","cwd":"/tmp/project"}}"#,
+                self.session_id
+            );
+            ingest::handle_ingest(
+                &hook_ctx,
+                Agent::Codex,
+                "UserPromptSubmit",
+                &input,
+                &hook_env,
+                900,
+            );
+        }
+        Ok(200)
+    }
+}
+
+#[test]
+fn refresh_tmux_reconciles_once_when_hook_commits_during_delivery() {
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket = "/tmp/tmux-race/default";
+    let liveness = FakeProcessLookup::with_owner(ProcessIdentity {
+        pid: 730,
+        started_at: "130".into(),
+        host: "test-host".into(),
+    });
+    liveness.set_alive(730, "130");
+
+    let initial_env = HookEnvironment {
+        terminal: Some(kitty_terminal("win-1")),
+        tmux: Some(TmuxIdentity {
+            pane: Some("%0".into()),
+            session_name: Some("work".into()),
+            socket: Some(socket.into()),
+        }),
+        ..test_environment()
+    };
+    let seed_ctx = ingest::IngestContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &RecordingHttpClient::default(),
+        now: crate::processes::Timestamp::now(),
+    };
+    ingest::handle_ingest(
+        &seed_ctx,
+        Agent::Codex,
+        "Stop",
+        r#"{"session_id":"race-codex","cwd":"/tmp/project"}"#,
+        &initial_env,
+        900,
+    );
+
+    let env = SwitchingTmuxEnv {
+        socket: socket.into(),
+        stage: std::cell::Cell::new(0),
+    };
+    let client = CommitOnFirstPostClient {
+        store: &store,
+        liveness: &liveness,
+        session_id: "race-codex",
+        commit_socket: socket,
+        bodies: Mutex::new(Vec::new()),
+    };
+    let ctx = ingest::RefreshContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &client,
+        now: crate::processes::Timestamp::now(),
+    };
+    let outcome = ingest::refresh_tmux_sessions(&ctx, &env, socket);
+    assert!(!outcome.failed, "{:?}", outcome.problems);
+    assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
+    assert_eq!(outcome.refreshed, 1);
+
+    let bodies = client.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["phase"], "idle");
+    assert_eq!(bodies[0]["terminal"], serde_json::Value::Null);
+    assert_eq!(bodies[1]["event"], "resend:UserPromptSubmit");
+    assert_eq!(bodies[1]["phase"], "working");
+    assert_eq!(bodies[1]["terminal"]["sessionId"], "iterm-2");
+    assert_eq!(bodies[1]["terminal"]["terminalType"], "iterm2");
+    assert!(
+        bodies[1]["revision"]["sequence"].as_u64().unwrap()
+            > bodies[0]["revision"]["sequence"].as_u64().unwrap()
+    );
+}
+
+#[test]
+fn refresh_tmux_respects_delivery_budget_and_skips_reconcile_when_exhausted() {
+    use std::time::{Duration, Instant};
+
+    struct SlowClient {
+        calls: Mutex<usize>,
+    }
+    impl HttpClient for SlowClient {
+        fn post_json(&self, _: &str, _: &[u8], _: Duration) -> Result<u16, String> {
+            *self.calls.lock().unwrap() += 1;
+            std::thread::sleep(Duration::from_millis(180));
+            Ok(200)
+        }
+    }
+
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket = "/tmp/tmux-budget/default";
+    let s1 = tmux_status("codex-1", 740, 140, "%0", socket, None);
+    let s2 = tmux_status("codex-2", 741, 141, "%1", socket, None);
+    store.record(&s1).unwrap();
+    store.record(&s2).unwrap();
+
+    let store = store.with_deadline(Instant::now() + Duration::from_millis(250));
+
+    let liveness = all_alive();
+    let env = tmux_reports_source(Some(socket), "%0,0,,$0,sess-codex-1\n%1,0,,$1,sess-codex-2");
+    let client = SlowClient {
+        calls: Mutex::new(0),
+    };
+    let ctx = ingest::RefreshContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &client,
+        now: crate::processes::Timestamp::now(),
+    };
+    let outcome = ingest::refresh_tmux_sessions(&ctx, &env, socket);
+    assert!(!outcome.failed);
+    assert_eq!(outcome.refreshed, 1);
+    assert_eq!(*client.calls.lock().unwrap(), 1);
+    assert_eq!(
+        env.calls_to("tmux"),
+        1,
+        "reconcile must not run once the delivery budget is exhausted"
+    );
+    assert!(
+        outcome
+            .problems
+            .iter()
+            .any(|problem| problem.contains("budget")),
+        "{:?}",
+        outcome.problems
+    );
+}
+
+#[test]
+fn refresh_tmux_reconcile_skips_binding_whose_socket_changed_during_delivery() {
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket_a = "/tmp/tmux-scope-a/default";
+    let socket_b = "/tmp/tmux-scope-b/default";
+    let liveness = FakeProcessLookup::with_owner(ProcessIdentity {
+        pid: 750,
+        started_at: "150".into(),
+        host: "test-host".into(),
+    });
+    liveness.set_alive(750, "150");
+
+    let initial_env = HookEnvironment {
+        terminal: Some(kitty_terminal("win-1")),
+        tmux: Some(TmuxIdentity {
+            pane: Some("%0".into()),
+            session_name: Some("work".into()),
+            socket: Some(socket_a.into()),
+        }),
+        ..test_environment()
+    };
+    let seed_ctx = ingest::IngestContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &RecordingHttpClient::default(),
+        now: crate::processes::Timestamp::now(),
+    };
+    ingest::handle_ingest(
+        &seed_ctx,
+        Agent::Codex,
+        "Stop",
+        r#"{"session_id":"moved-codex","cwd":"/tmp/project"}"#,
+        &initial_env,
+        900,
+    );
+
+    let env = tmux_reports_source(Some(socket_a), "%0,0,,$0,work");
+    let client = CommitOnFirstPostClient {
+        store: &store,
+        liveness: &liveness,
+        session_id: "moved-codex",
+        commit_socket: socket_b,
+        bodies: Mutex::new(Vec::new()),
+    };
+    let ctx = ingest::RefreshContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &client,
+        now: crate::processes::Timestamp::now(),
+    };
+    let outcome = ingest::refresh_tmux_sessions(&ctx, &env, socket_a);
+    assert!(!outcome.failed, "{:?}", outcome.problems);
+    assert!(outcome.problems.is_empty(), "{:?}", outcome.problems);
+    let bodies = client.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 1);
+}
+
+#[test]
+fn refresh_tmux_reconcile_handles_removal_and_unavailable_second_lookup() {
+    struct FailSecondLookupEnv {
+        socket: String,
+        calls: std::cell::Cell<usize>,
+    }
+    impl EnvSource for FailSecondLookupEnv {
+        fn var(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn command_output(&self, program: &str, args: &[&str]) -> Option<String> {
+            if program != "tmux" || args.get(1).copied() != Some(self.socket.as_str()) {
+                return None;
+            }
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            (call == 0).then(|| "%0,0,,$0,s0\n%1,0,,$1,s1".into())
+        }
+        fn local_hostname(&self) -> String {
+            "test-host".into()
+        }
+    }
+    struct RemoveSecondOnPostClient<'a> {
+        store: &'a StatusStore,
+        binding_to_remove: String,
+        bodies: Mutex<Vec<serde_json::Value>>,
+    }
+    impl HttpClient for RemoveSecondOnPostClient<'_> {
+        fn post_json(&self, _: &str, body: &[u8], _: std::time::Duration) -> Result<u16, String> {
+            let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+            let mut bodies = self.bodies.lock().unwrap();
+            let first = bodies.is_empty();
+            bodies.push(parsed);
+            drop(bodies);
+            if first {
+                self.store.end(&self.binding_to_remove).unwrap();
+            }
+            Ok(200)
+        }
+    }
+
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket = "/tmp/tmux-reconcile-edge/default";
+    let kept = tmux_status(
+        "codex-kept",
+        755,
+        155,
+        "%0",
+        socket,
+        Some(kitty_terminal("win-stale")),
+    );
+    let removed = tmux_status("codex-removed", 756, 156, "%1", socket, None);
+    store.record(&kept).unwrap();
+    store.record(&removed).unwrap();
+
+    let liveness = all_alive();
+    let env = FailSecondLookupEnv {
+        socket: socket.into(),
+        calls: std::cell::Cell::new(0),
+    };
+    let client = RemoveSecondOnPostClient {
+        store: &store,
+        binding_to_remove: removed.binding_id.clone(),
+        bodies: Mutex::new(Vec::new()),
+    };
+    let ctx = ingest::RefreshContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &client,
+        now: crate::processes::Timestamp::now(),
+    };
+    let outcome = ingest::refresh_tmux_sessions(&ctx, &env, socket);
+    assert!(!outcome.failed && outcome.problems.is_empty());
+    let bodies = client.bodies.lock().unwrap().clone();
+    assert_eq!(
+        bodies.len(),
+        3,
+        "2 initial deliveries + 1 removal, no stale resend for kept"
+    );
+    assert_eq!(bodies[2]["bindingId"], removed.binding_id);
+    assert_eq!(bodies[2]["running"], false);
+}
+
+#[test]
+fn refresh_tmux_bounds_sequential_show_environment_fallbacks_by_deadline() {
+    use std::time::{Duration, Instant};
+
+    struct SlowShowEnv {
+        socket: String,
+        show_env_calls: Mutex<usize>,
+    }
+    impl EnvSource for SlowShowEnv {
+        fn var(&self, _: &str) -> Option<String> {
+            None
+        }
+        fn command_output(&self, program: &str, args: &[&str]) -> Option<String> {
+            if program != "tmux" || args.get(1).copied() != Some(self.socket.as_str()) {
+                return None;
+            }
+            if args.get(2).copied() == Some("list-panes") {
+                return Some("%0,1,,$0,s0\n%1,1,,$1,s1".into());
+            }
+            if args.get(2).copied() == Some("show-environment") {
+                *self.show_env_calls.lock().unwrap() += 1;
+                std::thread::sleep(Duration::from_millis(180));
+                return Some("ITERM_SESSION_ID=iterm-fallback".into());
+            }
+            None
+        }
+        fn local_hostname(&self) -> String {
+            "test-host".into()
+        }
+    }
+
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    consumers
+        .register(&consumer(
+            "juggler",
+            &["status"],
+            Some("http://127.0.0.1:9999/hook"),
+        ))
+        .unwrap();
+
+    let socket = "/tmp/tmux-show-env-budget/default";
+    let s1 = tmux_status("codex-1", 760, 160, "%0", socket, None);
+    let s2 = tmux_status("codex-2", 761, 161, "%1", socket, None);
+    store.record(&s1).unwrap();
+    store.record(&s2).unwrap();
+
+    let store = store.with_deadline(Instant::now() + Duration::from_millis(250));
+
+    let liveness = all_alive();
+    let env = SlowShowEnv {
+        socket: socket.into(),
+        show_env_calls: Mutex::new(0),
+    };
+    let client = RecordingHttpClient::default();
+    let ctx = ingest::RefreshContext {
+        store: &store,
+        liveness: &liveness,
+        consumers: Some(&consumers),
+        http_client: &client,
+        now: crate::processes::Timestamp::now(),
+    };
+    let _ = ingest::refresh_tmux_sessions(&ctx, &env, socket);
+    assert_eq!(
+        *env.show_env_calls.lock().unwrap(),
+        1,
+        "second show-environment fallback must not run after the deadline"
+    );
 }

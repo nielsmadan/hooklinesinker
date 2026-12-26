@@ -21,7 +21,9 @@ pub(super) enum Command {
         #[arg(long, help = "Native agent event name")]
         event: String,
     },
-    #[command(about = "List running sessions, retain one, or delete every session record")]
+    #[command(
+        about = "List running sessions, refresh tmux terminals, retain one, or delete every session record"
+    )]
     Sessions {
         #[arg(long, global = true, help = "Emit the versioned JSON envelope")]
         json: bool,
@@ -92,6 +94,13 @@ pub(super) enum SessionsCommand {
     Retain {
         #[arg(help = "Binding ID the launcher verified at worker readiness")]
         binding_id: String,
+    },
+    #[command(
+        about = "Re-send live sessions on one tmux server to registered sinks with current terminal identity"
+    )]
+    RefreshTmux {
+        #[arg(long, value_name = "PATH", help = "Exact tmux server socket path")]
+        socket: String,
     },
 }
 

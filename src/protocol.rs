@@ -77,6 +77,16 @@ pub struct SessionsRetainResponse {
     pub problems: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct SessionsRefreshTmuxResponse {
+    pub protocol: u16,
+    pub socket: String,
+    pub refreshed: usize,
+    pub problems: Vec<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HookState {
@@ -601,6 +611,18 @@ mod tests {
         assert_eq!(
             (retain.binding_id, retain.retained),
             ("abc".to_string(), true)
+        );
+
+        let refresh: SessionsRefreshTmuxResponse = serde_json::from_value(serde_json::json!({
+            "protocol": 1,
+            "socket": "/tmp/tmux-501/default",
+            "refreshed": 2,
+            "problems": []
+        }))
+        .unwrap();
+        assert_eq!(
+            (refresh.socket, refresh.refreshed),
+            ("/tmp/tmux-501/default".to_string(), 2)
         );
 
         let doctor: DoctorResponse = serde_json::from_value(serde_json::json!({

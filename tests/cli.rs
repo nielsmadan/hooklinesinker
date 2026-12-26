@@ -81,7 +81,7 @@ fn command_help_describes_the_primary_actions() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     for text in [
         "Own agent status hooks and serve normalized session state",
-        "List running sessions, retain one, or delete every session record",
+        "List running sessions, refresh tmux terminals, retain one, or delete every session record",
         "Register a consumer and activate this binary",
         "Install, inspect, or remove agent hooks",
     ] {
@@ -2432,5 +2432,153 @@ fn sessions_retain_reports_a_refusal_in_the_json_envelope_and_exits_nonzero() {
             .unwrap()
             .contains("no status record")
     );
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+fn setup_fake_tmux(temp: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin_dir = temp.join("fake-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_tmux = bin_dir.join("tmux");
+    std::fs::write(
+        &fake_tmux,
+        "#!/bin/sh\nif [ \"$1\" = \"-S\" ] && [ \"$2\" = \"$FAKE_TMUX_SOCKET\" ]; then\n  printf '%%0,0,,$0,s1\\n'\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+    format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
+fn seed_tmux_record(status_dir: &std::path::Path, sleeper: &Sleeper, socket_str: &str) {
+    let binding_id = format!("{:064x}", 0x11);
+    std::fs::write(
+        status_dir.join(format!("{binding_id}.json")),
+        serde_json::to_vec(&serde_json::json!({
+            "protocol": 1, "bindingId": binding_id, "agent": "codex", "event": "Stop",
+            "phase": "idle", "running": true, "observedAt": "2026-12-26T10:00:00Z",
+            "session": { "id": "s1", "cwd": "/tmp/project", "transcriptPath": null },
+            "process": sleeper.identity(), "terminal": null,
+            "tmux": { "pane": "%0", "sessionName": "s1", "socket": socket_str },
+            "git": null, "remoteHost": null
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn sessions_refresh_tmux_cli_contract_and_error_handling() {
+    let temp = unique_temp_dir("sessions-refresh-tmux-cli");
+    let state_dir = private_state_dir(&temp);
+    let status_dir = state_dir.join("status");
+    std::fs::create_dir_all(&status_dir).unwrap();
+
+    let sleeper = Sleeper::start();
+    let socket = temp.join("tmux socket with spaces").join("main");
+    let socket_str = socket.to_str().unwrap().to_string();
+    seed_tmux_record(&status_dir, &sleeper, &socket_str);
+    let path_env = setup_fake_tmux(&temp);
+
+    let run = |fake_socket: &str, args: &[&str]| {
+        hooklinesinker_isolated(&temp)
+            .env("PATH", &path_env)
+            .env("FAKE_TMUX_SOCKET", fake_socket)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let refreshed = run(
+        &socket_str,
+        &[
+            "sessions",
+            "refresh-tmux",
+            "--socket",
+            &socket_str,
+            "--json",
+        ],
+    );
+    assert!(refreshed.status.success());
+    let value: Value = serde_json::from_slice(&refreshed.stdout).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({"protocol": 1, "socket": socket_str, "refreshed": 0, "problems": []})
+    );
+
+    let plain = run(
+        &socket_str,
+        &["sessions", "refresh-tmux", "--socket", &socket_str],
+    );
+    assert!(plain.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&plain.stdout).trim(),
+        "refreshed 0 sessions"
+    );
+
+    let failed = run(
+        "/wrong/socket",
+        &[
+            "sessions",
+            "refresh-tmux",
+            "--socket",
+            &socket_str,
+            "--json",
+        ],
+    );
+    assert_eq!(failed.status.code(), Some(1));
+    let failed_json: Value = serde_json::from_slice(&failed.stdout).unwrap();
+    assert_eq!(failed_json["refreshed"], 0);
+    assert!(
+        failed_json["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("tmux lookup failed")
+    );
+
+    let empty = run(&socket_str, &["sessions", "refresh-tmux", "--socket", ""]);
+    assert_eq!(empty.status.code(), Some(1));
+    assert_eq!(empty.stdout, [] as [u8; 0]);
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("tmux socket path is empty"));
+
+    let consumers_dir = state_dir.join("consumers");
+    std::fs::remove_dir_all(&consumers_dir).unwrap();
+    std::fs::write(&consumers_dir, "not a directory").unwrap();
+    let consumer_err = run(
+        &socket_str,
+        &[
+            "sessions",
+            "refresh-tmux",
+            "--socket",
+            &socket_str,
+            "--json",
+        ],
+    );
+    assert!(consumer_err.status.success());
+    let err_json: Value = serde_json::from_slice(&consumer_err.stdout).unwrap();
+    assert!(
+        err_json["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("failed to open consumer store")
+    );
+    let doctor: Value =
+        serde_json::from_slice(&run(&socket_str, &["doctor", "--json"]).stdout).unwrap();
+    assert!(doctor["checks"].as_array().unwrap().iter().any(|c| {
+        c["name"] == "last_sink_error"
+            && c["detail"]
+                .as_str()
+                .unwrap()
+                .contains("failed to open consumer store")
+    }));
+    let sessions: Value =
+        serde_json::from_slice(&run(&socket_str, &["sessions", "--json"]).stdout).unwrap();
+    assert_eq!(sessions["problems"], serde_json::json!([]));
+
+    drop(sleeper);
     std::fs::remove_dir_all(temp).unwrap();
 }
