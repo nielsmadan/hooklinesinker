@@ -396,7 +396,7 @@ fn run_consumers(json: bool) {
     let mut answered = true;
     let (consumers, problems) = match paths::state_root().and_then(ConsumerStore::open) {
         Ok(store) => match store.snapshot() {
-            Ok(snapshot) => (snapshot.consumers, snapshot.problems),
+            Ok(snapshot) => snapshot.into_parts(),
             Err(e) => {
                 answered = false;
                 (Vec::new(), vec![format!("failed to list consumers: {e}")])
@@ -473,7 +473,6 @@ fn run_install(
     })();
     match result {
         Ok(installed) => {
-            forget_sink_state(consumer_name);
             let sink = registered_sink.as_deref().unwrap_or("poll");
             stdoutln!(
                 "registered consumer {consumer_name} (active version {}, protocol {}, sink {sink}, executable {})",
@@ -489,16 +488,6 @@ fn run_install(
     }
 }
 
-// A registration starts its sink with a clean slate, so a consumer that restarts is tried at once.
-fn forget_sink_state(consumer_name: &str) {
-    let forgotten = paths::state_root()
-        .and_then(StatusStore::open)
-        .and_then(|store| store.forget_sink_state(consumer_name));
-    if let Err(e) = forgotten {
-        eprintln!("problem: failed to clear the sink state of {consumer_name}: {e}");
-    }
-}
-
 fn run_uninstall(consumer_name: &str) {
     let result = (|| -> io::Result<UninstallOutcome> {
         let installer = open_installer()?;
@@ -506,9 +495,6 @@ fn run_uninstall(consumer_name: &str) {
         let hooks = hook_manager(&installer)?;
         installer.uninstall_consumer(&consumers, &hooks, consumer_name)
     })();
-    if result.is_ok() {
-        forget_sink_state(consumer_name);
-    }
     match result {
         Ok(outcome) if outcome.was_last_consumer => {
             stdoutln!(
@@ -962,8 +948,7 @@ fn doctor_recent_ingest_problems(status_store: &io::Result<StatusStore>) -> Doct
     }
 }
 
-// Sinks are best-effort, so an unreachable one is reported here without failing doctor. Only
-// sinks still registered under the same URL are listed.
+// Sinks are best-effort, so an unreachable one is reported here without failing doctor.
 fn doctor_sink_state(
     status_store: &io::Result<StatusStore>,
     consumer_store: &io::Result<ConsumerStore>,
@@ -983,7 +968,7 @@ fn doctor_sink_state(
         .as_ref()
         .ok()
         .and_then(|store| store.snapshot().ok())
-        .map(|snapshot| snapshot.consumers);
+        .map(|snapshot| snapshot.registrations);
     match states {
         Ok(states) => {
             let failing: Vec<String> = states
@@ -991,8 +976,8 @@ fn doctor_sink_state(
                 .filter(|(_, state)| state.is_failing())
                 .filter(|(consumer, state)| {
                     registered.as_ref().is_none_or(|registered| {
-                        registered.iter().any(|c| {
-                            &c.name == *consumer && c.sink.as_deref() == Some(state.sink.as_str())
+                        registered.iter().any(|registration| {
+                            &registration.consumer.name == *consumer && state.matches(registration)
                         })
                     })
                 })

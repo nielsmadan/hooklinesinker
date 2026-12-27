@@ -19,6 +19,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[path = "loopback.rs"]
+mod loopback;
+
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 fn temp_home() -> PathBuf {
@@ -3310,7 +3313,7 @@ fn at(seconds: u64) -> crate::processes::Timestamp {
 fn ingest_with_sink(
     store: &StatusStore,
     consumers: &ConsumerStore,
-    client: &CountingHttpClient,
+    client: &dyn HttpClient,
     pid: u32,
     now: crate::processes::Timestamp,
 ) -> ingest::IngestOutcome {
@@ -3356,6 +3359,70 @@ fn failing_client() -> CountingHttpClient {
 
 fn sent_events(client: &CountingHttpClient) -> Vec<String> {
     client.events.lock().unwrap().clone()
+}
+
+#[test]
+fn concurrent_sink_failures_both_persist() {
+    use std::time::Duration;
+
+    struct LoopbackClient(ureq::Agent);
+
+    impl HttpClient for LoopbackClient {
+        fn post_json(&self, url: &str, body: &[u8], _: Duration) -> Result<u16, String> {
+            self.0
+                .post(url)
+                .header("Content-Type", "application/json")
+                .send(body)
+                .map(|response| response.status().as_u16())
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    let root = temp_home();
+    let store = StatusStore::open(&root).unwrap();
+    let consumers = ConsumerStore::open(&root).unwrap();
+    let listener = loopback::listen();
+    let sink = format!("http://{}/hook", listener.local_addr().unwrap());
+    consumers
+        .register(&consumer("juggler", &["status"], Some(&sink)))
+        .unwrap();
+    // Both requests must reach the fixture before either receives a response.
+    let client = LoopbackClient(
+        ureq::Agent::config_builder()
+            .proxy(None)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(12)))
+            .build()
+            .into(),
+    );
+
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| ingest_with_sink(&store, &consumers, &client, 773, at(0)));
+        let second = scope.spawn(|| ingest_with_sink(&store, &consumers, &client, 774, at(0)));
+        let (first_request, first_event) = loopback::accept_sink_request(&listener);
+        let (second_request, second_event) = loopback::accept_sink_request(&listener);
+        loopback::reject_sink_request(first_request);
+        loopback::reject_sink_request(second_request);
+        let mut ids = [
+            first_event["session"]["id"].as_str().unwrap(),
+            second_event["session"]["id"].as_str().unwrap(),
+        ];
+        ids.sort_unstable();
+        assert_eq!(ids, ["sink-session-773", "sink-session-774"]);
+        for ingest in [first, second] {
+            let outcome = ingest.join().unwrap();
+            assert_eq!(
+                outcome.problem.as_deref(),
+                Some("sink juggler failed: sink responded with status 503")
+            );
+        }
+    });
+
+    let states = store.sink_states().unwrap();
+    let state = &states["juggler"];
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(state.failures, 2, "{state:?}");
+    assert_eq!(state.retry_after, Some(at(20)));
 }
 
 #[test]
@@ -3422,15 +3489,30 @@ fn a_swept_event_is_still_attempted_while_its_sink_backs_off() {
 }
 
 #[test]
+fn a_swept_failure_after_a_successful_retry_starts_a_new_backoff() {
+    let store = store();
+    let consumers = juggler_with_sink();
+    ingest_with_sink(&store, &consumers, &failing_client(), 750, at(0));
+
+    ingest_with_sink(&store, &consumers, &SweptFailingHttpClient, 751, at(11));
+
+    let state = &store.sink_states().unwrap()["juggler"];
+    assert_eq!(state.failures, 1);
+    assert_eq!(state.failing_since, Some(at(11)));
+    assert_eq!(state.retry_after, Some(at(21)));
+    assert_eq!(state.last_error, "connection refused");
+}
+
+#[test]
 fn only_one_hook_claims_a_due_retry() {
     let store = store();
     let consumers = juggler_with_sink();
     ingest_with_sink(&store, &consumers, &failing_client(), 760, at(0));
-    let registered = consumers.list().unwrap();
+    let registered = consumers.snapshot().unwrap().registrations;
     let sink = "http://127.0.0.1:7483/hook";
 
-    let claimant = store.claim_sink_retries(&registered, at(10)).unwrap();
-    let concurrent = store.claim_sink_retries(&registered, at(10)).unwrap();
+    let claimant = store.claim_sink_retries(&registered, at(10), None).unwrap();
+    let concurrent = store.claim_sink_retries(&registered, at(10), None).unwrap();
 
     assert_eq!(
         [
@@ -3442,28 +3524,109 @@ fn only_one_hook_claims_a_due_retry() {
 }
 
 #[test]
-fn a_sink_state_update_keeps_the_states_it_did_not_touch() {
+fn sink_updates_keep_the_states_they_do_not_touch() {
     let store = store();
     let consumers = juggler_with_sink();
     ingest_with_sink(&store, &consumers, &failing_client(), 770, at(0));
-    let juggler = store.sink_states().unwrap()["juggler"].clone();
-    let other = hooklinesinker::sinks::SinkState {
-        sink: "http://127.0.0.1:9000/hook".into(),
-        ..juggler
-    };
+    let before = store.sink_states().unwrap();
+    consumers
+        .register(&consumer(
+            "other",
+            &["status"],
+            Some("http://127.0.0.1:9000/hook"),
+        ))
+        .unwrap();
+    let snapshot = consumers.snapshot().unwrap();
+    let other = snapshot
+        .registrations
+        .iter()
+        .find(|registration| registration.consumer.name == "other")
+        .unwrap();
     store
-        .update_sink_states(&std::collections::BTreeMap::from([(
-            "other".to_string(),
-            Some(other.clone()),
-        )]))
+        .record_sink_outcomes(std::iter::once((other, Err("refused"))), at(1), None)
         .unwrap();
 
+    let states = store.sink_states().unwrap();
+    assert_eq!(states["juggler"], before["juggler"]);
     store.forget_sink_state("juggler").unwrap();
-
     assert_eq!(
         store.sink_states().unwrap(),
-        hooklinesinker::sinks::SinkStates::from([("other".to_string(), other)])
+        hooklinesinker::sinks::SinkStates::from([("other".to_string(), states["other"].clone())])
     );
+}
+
+struct CallbackHttpClient<F>(F);
+
+impl<F: Fn(&str) -> u16> HttpClient for CallbackHttpClient<F> {
+    fn post_json(&self, url: &str, _: &[u8], _: std::time::Duration) -> Result<u16, String> {
+        Ok((self.0)(url))
+    }
+}
+
+#[test]
+fn sink_recovery_and_failure_follow_persistence_order() {
+    for (response, expected_failures) in [(204, 0), (503, 1)] {
+        let store = store();
+        let consumers = juggler_with_sink();
+        let pending = CallbackHttpClient(|_: &str| {
+            ingest_with_sink(&store, &consumers, &failing_client(), 771, at(1));
+            assert_eq!(store.sink_states().unwrap()["juggler"].failures, 1);
+            if response == 503 {
+                ingest_with_sink(
+                    &store,
+                    &consumers,
+                    &CountingHttpClient::default(),
+                    771,
+                    at(11),
+                );
+                assert_eq!(store.sink_states().unwrap()["juggler"].failures, 0);
+            }
+            response
+        });
+
+        ingest_with_sink(&store, &consumers, &pending, 771, at(11));
+
+        let state = &store.sink_states().unwrap()["juggler"];
+        assert_eq!(state.failures, expected_failures);
+        assert_eq!(state.retry_after, (expected_failures == 1).then(|| at(21)));
+        assert_eq!(
+            state.last_error,
+            if response == 204 {
+                "timeout: receive response"
+            } else {
+                "sink responded with status 503"
+            }
+        );
+    }
+}
+
+#[test]
+fn a_pending_outcome_keeps_the_retry_state_of_a_new_registration() {
+    let old_sink = "http://127.0.0.1:7483/hook";
+    for new_sink in [old_sink, "http://127.0.0.1:9000/hook"] {
+        let root = temp_home();
+        let consumers = ConsumerStore::open(&root).unwrap();
+        let store = StatusStore::open(&root).unwrap();
+        consumers
+            .register(&consumer("juggler", &["status"], Some(old_sink)))
+            .unwrap();
+        let pending = CallbackHttpClient(|url: &str| {
+            assert_eq!(url, old_sink);
+            consumers
+                .register(&consumer("juggler", &["status"], Some(new_sink)))
+                .unwrap();
+            ingest_with_sink(&store, &consumers, &failing_client(), 772, at(1));
+            503
+        });
+
+        ingest_with_sink(&store, &consumers, &pending, 772, at(0));
+
+        let state = &store.sink_states().unwrap()["juggler"];
+        assert_eq!(state.sink, new_sink);
+        assert_eq!(state.failures, 1);
+        assert_eq!(state.last_error, "timeout: receive response");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

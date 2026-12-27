@@ -1,3 +1,4 @@
+use crate::consumers::ConsumerRegistration;
 use crate::processes::Timestamp;
 use crate::protocol::{Capability, Consumer, StatusEvent};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,8 @@ pub(crate) type SinkStates = BTreeMap<String, SinkState>;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SinkState {
     pub sink: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_id: Option<[u8; 16]>,
     pub failures: u32,
     pub failing_since: Option<Timestamp>,
     pub retry_after: Option<Timestamp>,
@@ -24,6 +27,11 @@ pub(crate) struct SinkState {
 }
 
 impl SinkState {
+    pub(crate) fn matches(&self, registration: &ConsumerRegistration) -> bool {
+        self.registration_id == registration.registration_id
+            && status_sink(&registration.consumer) == Some(self.sink.as_str())
+    }
+
     pub(crate) const fn is_failing(&self) -> bool {
         self.failures > 0
     }
@@ -59,11 +67,12 @@ pub(crate) fn sink_backing_off(state: Option<&SinkState>, sink: &str, now: Times
 
 pub(crate) fn next_sink_state(
     previous: Option<&SinkState>,
-    sink: &str,
+    registration: &ConsumerRegistration,
     result: Result<(), &str>,
     now: Timestamp,
 ) -> Option<SinkState> {
-    let previous = previous.filter(|state| state.sink == sink);
+    let sink = status_sink(&registration.consumer)?;
+    let previous = previous.filter(|state| state.matches(registration));
     match result {
         Ok(()) => previous.map(|state| SinkState {
             failures: 0,
@@ -74,8 +83,10 @@ pub(crate) fn next_sink_state(
         Err(error) => {
             let continuing = previous.filter(|state| state.is_failing());
             let failures = continuing.map_or(1, |state| state.failures.saturating_add(1));
+            let now = continuing.map_or(now, |state| now.max(state.last_failure_at));
             Some(SinkState {
                 sink: sink.to_string(),
+                registration_id: registration.registration_id,
                 failures,
                 failing_since: Some(
                     continuing
@@ -94,7 +105,7 @@ pub(crate) fn next_sink_state(
 // hook that claimed it pays the timeout.
 pub(crate) fn claim_due_retries(
     states: &SinkStates,
-    consumers: &[Consumer],
+    registrations: &[ConsumerRegistration],
     now: Timestamp,
 ) -> SinkStates {
     states
@@ -102,9 +113,9 @@ pub(crate) fn claim_due_retries(
         .map(|(name, state)| {
             let due = state.is_failing()
                 && !sink_backing_off(Some(state), &state.sink, now)
-                && consumers
-                    .iter()
-                    .any(|c| &c.name == name && c.sink.as_deref() == Some(state.sink.as_str()));
+                && registrations.iter().any(|registration| {
+                    &registration.consumer.name == name && state.matches(registration)
+                });
             let state = if due {
                 SinkState {
                     retry_after: Some(now.after_seconds(backoff_seconds(state.failures))),
@@ -361,12 +372,20 @@ mod tests {
             .after_seconds(seconds)
     }
 
+    fn registration(name: &str, sink: &str) -> ConsumerRegistration {
+        ConsumerRegistration {
+            consumer: consumer(name, &["status"], Some(sink)),
+            registration_id: None,
+        }
+    }
+
     fn failed_times(count: u32) -> SinkState {
+        let registration = registration("juggler", "http://sink");
         (0..count)
             .fold(None, |state: Option<SinkState>, attempt| {
                 next_sink_state(
                     state.as_ref(),
-                    "http://sink",
+                    &registration,
                     Err("timeout: receive response"),
                     at(u64::from(attempt) * 100),
                 )
@@ -394,7 +413,8 @@ mod tests {
     #[test]
     fn a_success_marks_a_failing_sink_reachable_and_keeps_its_last_error() {
         let failing = failed_times(2);
-        let recovered = next_sink_state(Some(&failing), "http://sink", Ok(()), at(500)).unwrap();
+        let registration = registration("juggler", "http://sink");
+        let recovered = next_sink_state(Some(&failing), &registration, Ok(()), at(500)).unwrap();
         assert_eq!(
             recovered,
             SinkState {
@@ -405,7 +425,7 @@ mod tests {
             }
         );
         assert_eq!(
-            next_sink_state(None, "http://sink", Ok(()), at(500)),
+            next_sink_state(None, &registration, Ok(()), at(500)),
             None,
             "a sink that never failed needs no state"
         );
@@ -414,14 +434,22 @@ mod tests {
     #[test]
     fn a_reregistered_sink_starts_with_a_fresh_backoff() {
         let failing = failed_times(4);
-        let state =
-            next_sink_state(Some(&failing), "http://other", Err("refused"), at(900)).unwrap();
-        assert_eq!(state.failures, 1);
-        assert_eq!(state.failing_since, Some(at(900)));
-        assert_eq!(
-            next_sink_state(Some(&failing), "http://other", Ok(()), at(900)),
-            None
-        );
+        for registration in [
+            registration("juggler", "http://other"),
+            ConsumerRegistration {
+                registration_id: Some([1; 16]),
+                ..registration("juggler", "http://sink")
+            },
+        ] {
+            let state =
+                next_sink_state(Some(&failing), &registration, Err("refused"), at(900)).unwrap();
+            assert_eq!(state.failures, 1);
+            assert_eq!(state.failing_since, Some(at(900)));
+            assert_eq!(
+                next_sink_state(Some(&failing), &registration, Ok(()), at(900)),
+                None
+            );
+        }
     }
 
     #[test]
@@ -455,13 +483,13 @@ mod tests {
             ("moved".to_string(), failing),
             ("waiting".to_string(), waiting),
         ]);
-        let consumers = [
-            consumer("due", &["status"], Some("http://sink")),
-            consumer("moved", &["status"], Some("http://other")),
-            consumer("waiting", &["status"], Some("http://sink")),
+        let registrations = [
+            registration("due", "http://sink"),
+            registration("moved", "http://other"),
+            registration("waiting", "http://sink"),
         ];
 
-        let claimed = claim_due_retries(&states, &consumers, now);
+        let claimed = claim_due_retries(&states, &registrations, now);
 
         assert_eq!(
             claimed["due"].retry_after,
