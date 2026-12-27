@@ -1,4 +1,4 @@
-use crate::agents::{ChildTracking, EventSource, profile};
+use crate::agents::{ChildTracking, EventSource, SubagentSource, profile};
 use crate::children::{
     ChildEvent, Children, aggregate_phase, all_idle, child_key, child_phase, completion_holds_root,
     with_child,
@@ -445,6 +445,10 @@ impl LockedLedger<'_> {
         let previous = snapshot.records.iter().find_map(|(_, stored)| {
             (stored.status.binding_id == event.binding_id).then_some(stored)
         });
+        if !matches_session_location(event, previous, signals) {
+            let previous = previous.cloned();
+            return self.store_update(event, previous.as_ref(), None, snapshot, liveness);
+        }
         match signals.traits.kind {
             DetailKind::Annotation => {
                 let current = previous.filter(|stored| !stored.retired).cloned();
@@ -514,9 +518,6 @@ impl LockedLedger<'_> {
         snapshot: StatusSnapshot,
         liveness: &(impl ProcessLiveness + ?Sized),
     ) -> io::Result<IngestSessionOutcome> {
-        if !matches_session_location(event, previous, signals) {
-            return self.store_update(event, previous, None, snapshot, liveness);
-        }
         let SessionDisposition::Store(mode) = session_disposition(event, previous, signals.context)
         else {
             // Ingest is the only sweeper, so a hook for a retired binding still owes the
@@ -839,6 +840,12 @@ impl LockedLedger<'_> {
                 stored.children = all_idle(&stored.children);
                 stored.held = false;
                 stored.status.phase = aggregate_phase(stored.own_phase, &stored.children, false);
+                if profile(stored.status.agent).subagent_source == SubagentSource::TrackedChildren {
+                    stored.status.activity.subagents = 0;
+                }
+                if !matches!(stored.status.phase, Phase::Working | Phase::Permission) {
+                    stored.status.activity.tool = None;
+                }
                 match self.write_status(&path, stored) {
                     Ok(committed) => {
                         outcome.events.push(committed.status.clone());
@@ -1059,10 +1066,7 @@ impl StatusStore {
             problems.retain(|p| p.kind != problem.kind || p.message != problem.message);
             problems.push(problem);
         }
-        if problems.len() > MAX_HEALTH_PROBLEMS {
-            let excess = problems.len() - MAX_HEALTH_PROBLEMS;
-            problems.drain(0..excess);
-        }
+        cap_health_problems(&mut problems);
         write_json_private(&self.health_path, &problems)
     }
 
@@ -1172,7 +1176,7 @@ impl StatusStore {
             .filter(|event| crate::environment::matches_tmux_socket(event, socket))
             .filter(|event| is_live(event, liveness))
             .collect();
-        sessions.sort_by_cached_key(|event| Timestamp::parse(&event.observed_at));
+        sessions.sort_by(|a, b| recency_key(a).cmp(&recency_key(b)));
         Ok(LiveSessionsSnapshot {
             sessions,
             problems: snapshot.problems,
@@ -1211,7 +1215,7 @@ impl StatusStore {
             .map(|(_, event)| event)
             .collect();
         // Consumers replay these in order, so the newest record for a terminal lands last.
-        sessions.sort_by_cached_key(|event| Timestamp::parse(&event.observed_at));
+        sessions.sort_by(|a, b| recency_key(a).cmp(&recency_key(b)));
         let mut problems: Vec<_> = snapshot
             .problems
             .into_iter()
@@ -1319,7 +1323,7 @@ fn attach_child(
     create: bool,
     details: &Details,
 ) -> Option<ChildUpdate> {
-    let children = with_child(&root.children, child_key, phase, create);
+    let children = with_child(&root.children, child_key, phase, create)?;
     let tracking = profile(event.agent).child_tracking;
     let held = root.held
         || tracking.completion_wakes_root()
@@ -1469,6 +1473,17 @@ fn earlier_session(
     }
 }
 
+fn recency_key(event: &StatusEvent) -> (Option<Timestamp>, Option<(&str, u64)>, &str) {
+    (
+        Timestamp::parse(&event.observed_at),
+        event
+            .revision
+            .as_ref()
+            .map(|revision| (revision.ledger_id(), revision.sequence())),
+        event.binding_id.as_str(),
+    )
+}
+
 // After `/clear` the new conversation runs on the same model and settings, under a new title.
 fn superseded_session(
     event: &StatusEvent,
@@ -1478,7 +1493,7 @@ fn superseded_session(
         .iter()
         .map(|(_, stored)| stored)
         .filter(|stored| !stored.parallel && is_superseded_record(event, &stored.status))
-        .max_by_key(|stored| Timestamp::parse(&stored.status.observed_at))
+        .max_by(|a, b| recency_key(&a.status).cmp(&recency_key(&b.status)))
         .map(|stored| SessionIdentity {
             title: None,
             ..stored.status.session.clone()
@@ -1490,9 +1505,10 @@ fn best_root<'a>(
     candidates: impl Iterator<Item = &'a StoredStatus>,
     process: Option<&ProcessIdentity>,
 ) -> Option<&'a StoredStatus> {
-    candidates.max_by_key(|stored| {
-        let in_process = same_process(stored.status.process.as_ref(), process);
-        (in_process, Timestamp::parse(&stored.status.observed_at))
+    candidates.max_by(|a, b| {
+        let a_in = same_process(a.status.process.as_ref(), process);
+        let b_in = same_process(b.status.process.as_ref(), process);
+        (a_in, recency_key(&a.status)).cmp(&(b_in, recency_key(&b.status)))
     })
 }
 
@@ -1540,7 +1556,7 @@ fn rootless_child(
     let phase = child_phase(child_stop, child);
     Some((
         Phase::Idle,
-        with_child(&Children::new(), child_key, phase, true),
+        with_child(&Children::new(), child_key, phase, true)?,
     ))
 }
 
@@ -1617,6 +1633,35 @@ fn session_disposition(
     })
 }
 
+fn cap_health_problems(problems: &mut Vec<HealthProblem>) {
+    let mut sink_excess = problems
+        .iter()
+        .filter(|p| p.is_sink_failure())
+        .count()
+        .saturating_sub(MAX_HEALTH_PROBLEMS);
+    let mut non_sink_excess = problems
+        .iter()
+        .filter(|p| !p.is_sink_failure())
+        .count()
+        .saturating_sub(MAX_HEALTH_PROBLEMS);
+    if sink_excess == 0 && non_sink_excess == 0 {
+        return;
+    }
+    problems.retain(|p| {
+        let excess = if p.is_sink_failure() {
+            &mut sink_excess
+        } else {
+            &mut non_sink_excess
+        };
+        if *excess > 0 {
+            *excess -= 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 pub(crate) struct SessionsEnvelope {
     pub sessions: Vec<StatusEvent>,
     pub problems: Vec<HealthProblem>,
@@ -1689,7 +1734,7 @@ fn binding_before_host_rename<'a>(
         .iter()
         .map(|(_, stored)| &stored.status)
         .filter(|status| is_same_session_in_process(event, status))
-        .max_by_key(|status| Timestamp::parse(&status.observed_at))
+        .max_by(|a, b| recency_key(a).cmp(&recency_key(b)))
 }
 
 fn is_dead(event: &StatusEvent, liveness: &(impl ProcessLiveness + ?Sized)) -> bool {
@@ -2107,5 +2152,453 @@ mod tests {
             StoredStatus::from(serde_json::from_value::<StoredStatusWire>(record).unwrap());
         assert_eq!(stored.status.activity.turns, 0);
         assert_eq!(stored.status.activity.subagents, 1);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("hls-state-{label}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn sink_and_session_health_problems_have_independent_caps() {
+        let dir = TempDir::new("health-caps");
+        let store = StatusStore::open(&dir.0).unwrap();
+
+        store
+            .record_health(HealthProblem::new(HealthKind::Ingest, "ingest-fault"))
+            .unwrap();
+        let sink_burst = (0..=MAX_HEALTH_PROBLEMS).map(|i| {
+            HealthProblem::new(
+                if i % 2 == 0 {
+                    HealthKind::SinkFanout
+                } else {
+                    HealthKind::Sink {
+                        consumer: "push".into(),
+                    }
+                },
+                format!("sink-{i:02}"),
+            )
+        });
+        store.record_health_many(sink_burst).unwrap();
+
+        let after_sink_burst = store.health_problems().unwrap();
+        assert_eq!(after_sink_burst.len(), MAX_HEALTH_PROBLEMS + 1);
+        assert_eq!(after_sink_burst[0].kind, HealthKind::Ingest);
+        assert_eq!(after_sink_burst[0].message, "ingest-fault");
+        assert_eq!(after_sink_burst[1].message, "sink-01");
+        assert_eq!(
+            after_sink_burst.last().unwrap().message,
+            format!("sink-{MAX_HEALTH_PROBLEMS:02}")
+        );
+
+        let session_burst = (0..=MAX_HEALTH_PROBLEMS).map(|i| {
+            HealthProblem::new(
+                if i % 2 == 0 {
+                    HealthKind::Ingest
+                } else {
+                    HealthKind::Sweep
+                },
+                format!("session-{i:02}"),
+            )
+        });
+        store.record_health_many(session_burst).unwrap();
+
+        let after_session_burst = store.health_problems().unwrap();
+        let sink_entries: Vec<&str> = after_session_burst
+            .iter()
+            .filter(|p| p.is_sink_failure())
+            .map(|p| p.message.as_str())
+            .collect();
+        let non_sink_entries: Vec<&str> = after_session_burst
+            .iter()
+            .filter(|p| !p.is_sink_failure())
+            .map(|p| p.message.as_str())
+            .collect();
+        assert_eq!(sink_entries.len(), MAX_HEALTH_PROBLEMS);
+        assert_eq!(non_sink_entries.len(), MAX_HEALTH_PROBLEMS);
+        assert_eq!(sink_entries[0], "sink-01");
+        assert_eq!(non_sink_entries[0], "session-01");
+        assert_eq!(
+            non_sink_entries.last().unwrap(),
+            &format!("session-{MAX_HEALTH_PROBLEMS:02}")
+        );
+    }
+
+    #[test]
+    fn untracked_or_over_capacity_child_events_do_not_mutate_the_root() {
+        let mut root = candidate_root(2, "2026-10-08T00:00:00Z");
+        root.own_phase = Phase::Idle;
+        root.status.phase = Phase::Idle;
+        root.status.activity.tool = None;
+
+        let mut child_event = root_event("p", 2);
+        child_event.event = "PreToolUse".into();
+        child_event.terminal = Some(crate::protocol::TerminalIdentity {
+            session_id: Some("w1t0p0:child".into()),
+            terminal_type: Some("iterm2".into()),
+            kitty_listen_on: None,
+            kitty_pid: None,
+        });
+        let details = Details {
+            tool: Field::Set("Bash".into()),
+            ..Details::default()
+        };
+
+        // Untracked non-permission child event must be ignored without leaking tool or env.
+        assert!(
+            attach_child(
+                &root,
+                &child_event,
+                "unknown",
+                Phase::Working,
+                false,
+                &details
+            )
+            .is_none()
+        );
+
+        // At capacity with all children non-idle, a 65th child must also be ignored cleanly.
+        root.own_phase = Phase::Working;
+        root.status.phase = Phase::Working;
+        root.status.activity.tool = Some("Read".into());
+        root.children = (0..crate::children::MAX_CHILDREN)
+            .map(|i| (format!("c{i:02}"), Phase::Working))
+            .collect();
+        assert!(
+            attach_child(
+                &root,
+                &child_event,
+                "overflow",
+                Phase::Working,
+                true,
+                &details
+            )
+            .is_none()
+        );
+        assert!(
+            attach_child(
+                &root,
+                &child_event,
+                "overflow",
+                Phase::Permission,
+                false,
+                &details
+            )
+            .is_none()
+        );
+    }
+
+    struct AlwaysAlive;
+
+    impl ProcessLiveness for AlwaysAlive {
+        fn process_is_alive(&self, _identity: &ProcessIdentity) -> bool {
+            true
+        }
+    }
+
+    fn opencode_signals<'a>(
+        event: &'a str,
+        context: SessionContext,
+        kind: DetailKind,
+        turn_start: bool,
+        details: &'a Details,
+    ) -> IngestSignals<'a> {
+        IngestSignals {
+            context,
+            claim: ChildClaim::Root,
+            child: ChildEvent {
+                event,
+                mapped: Phase::Idle,
+                running: true,
+                awaiting_user: false,
+            },
+            clears_children: false,
+            details,
+            traits: EventTraits {
+                kind,
+                scope: HookScope::OpenCodeServer,
+                turn_start,
+                ..EventTraits::default()
+            },
+        }
+    }
+
+    #[test]
+    fn stale_location_opencode_refresh_or_create_does_not_mutate_moved_session() {
+        let dir = TempDir::new("st-b1-moved-inbox");
+        let store = StatusStore::open(&dir.0).unwrap();
+        let liveness = AlwaysAlive;
+        let details = Details::default();
+        let binding_id = "1".repeat(64);
+        let process = ProcessIdentity {
+            pid: 42,
+            started_at: "2026-10-08T00:00:00Z".into(),
+            host: "h".into(),
+        };
+        let make_event = |event_name: &str, cwd: &str, observed_at: &str| -> StatusEvent {
+            let mut value = legacy_record();
+            value["bindingId"] = json!(binding_id);
+            value["agent"] = json!("opencode");
+            value["event"] = json!(event_name);
+            value["phase"] = json!("idle");
+            value["observedAt"] = json!(observed_at);
+            value["session"]["cwd"] = json!(cwd);
+            value["process"] = json!(process);
+            serde_json::from_value(value).unwrap()
+        };
+
+        let mut initial = make_event("session.created", "/old", "2026-10-08T00:00:00Z");
+        let create_sig = opencode_signals(
+            "session.created",
+            SessionContext::Parallel,
+            DetailKind::Status,
+            false,
+            &details,
+        );
+        assert!(
+            store
+                .ingest_session(&mut initial, &create_sig, &liveness)
+                .unwrap()
+                .forward
+        );
+
+        let mut moved = make_event("session.moved", "/new", "2026-10-08T00:00:05Z");
+        let move_sig = opencode_signals(
+            "session.moved",
+            SessionContext::Relocated(1),
+            DetailKind::Status,
+            false,
+            &details,
+        );
+        assert!(
+            store
+                .ingest_session(&mut moved, &move_sig, &liveness)
+                .unwrap()
+                .forward
+        );
+        let moved_revision = moved.revision.clone();
+
+        // Delayed session.inbox.delivered from the stale /old directory must be ignored.
+        let mut stale_inbox = make_event("session.inbox.delivered", "/old", "2026-10-08T00:00:06Z");
+        let inbox_sig = opencode_signals(
+            "session.inbox.delivered",
+            SessionContext::Parallel,
+            DetailKind::RefreshOrCreate,
+            true,
+            &details,
+        );
+        assert!(
+            !store
+                .ingest_session(&mut stale_inbox, &inbox_sig, &liveness)
+                .unwrap()
+                .forward
+        );
+        let after_stale = store.running(&liveness).unwrap();
+        assert_eq!(after_stale.len(), 1);
+        assert_eq!(after_stale[0].session.cwd, "/new");
+        assert_eq!(after_stale[0].event, "session.moved");
+        assert_eq!(after_stale[0].observed_at, "2026-10-08T00:00:05Z");
+        assert_eq!(after_stale[0].activity.turns, 0);
+        assert_eq!(after_stale[0].revision, moved_revision);
+
+        // Delivery from the current /new directory updates turns and forwards normally.
+        let mut fresh_inbox = make_event("session.inbox.delivered", "/new", "2026-10-08T00:00:07Z");
+        assert!(
+            store
+                .ingest_session(&mut fresh_inbox, &inbox_sig, &liveness)
+                .unwrap()
+                .forward
+        );
+        let after_fresh = store.running(&liveness).unwrap();
+        assert_eq!(after_fresh[0].session.cwd, "/new");
+        assert_eq!(after_fresh[0].event, "session.inbox.delivered");
+        assert_eq!(after_fresh[0].activity.turns, 1);
+        assert_ne!(after_fresh[0].revision, moved_revision);
+    }
+
+    #[test]
+    fn same_second_observed_at_ties_break_by_revision_then_binding_id() {
+        let dir = TempDir::new("st-b2-ties");
+        let store = StatusStore::open(&dir.0).unwrap();
+        let liveness = AlwaysAlive;
+        let same_second = "2026-10-08T00:00:00Z";
+        let socket = "/tmp/tmux-1000/default";
+        let make_live = |binding_id: String, session_id: &str, seq: Option<u64>, model: &str| {
+            let mut value = legacy_record();
+            value["bindingId"] = json!(binding_id);
+            value["observedAt"] = json!(same_second);
+            value["session"]["id"] = json!(session_id);
+            value["session"]["model"] = json!(model);
+            value["process"] = json!({"pid": 9, "startedAt": "2026-10-08T00:00:00Z", "host": "h"});
+            value["tmux"] = json!({"pane": "%1", "sessionName": "dev", "socket": socket});
+            let mut event: StatusEvent = serde_json::from_value(value).unwrap();
+            event.revision = seq.map(|s| StatusRevision::new("ledger-1".into(), s));
+            event
+        };
+
+        // Binding "000...0" sorts earlier by filename/bindingId, but committed later (seq 2).
+        let newer = make_live("0".repeat(64), "newer", Some(2), "new-model");
+        let older = make_live("f".repeat(64), "older", Some(1), "old-model");
+        store.record(&newer).unwrap();
+        store.record(&older).unwrap();
+
+        let envelope = store.sessions_envelope(&liveness);
+        let ids: Vec<&str> = envelope
+            .sessions
+            .iter()
+            .map(|s| s.session.id.as_str())
+            .collect();
+        assert_eq!(ids, ["older", "newer"]);
+
+        let tmux = store.live_tmux_sessions(socket, &liveness).unwrap();
+        let tmux_ids: Vec<&str> = tmux
+            .sessions
+            .iter()
+            .map(|s| s.session.id.as_str())
+            .collect();
+        assert_eq!(tmux_ids, ["older", "newer"]);
+
+        let to_stored = |event: StatusEvent| StoredStatus {
+            own_phase: event.phase,
+            move_seq: None,
+            children: Children::new(),
+            held: false,
+            parallel: false,
+            retired: false,
+            retained: false,
+            status: event,
+        };
+        let records = vec![
+            (PathBuf::from("newer"), to_stored(newer.clone())),
+            (PathBuf::from("older"), to_stored(older.clone())),
+        ];
+        let replacement = make_live("a".repeat(64), "fresh", Some(3), "unused");
+        assert_eq!(
+            superseded_session(&replacement, &records)
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("new-model")
+        );
+        assert_eq!(
+            best_root(records.iter().map(|(_, s)| s), None)
+                .unwrap()
+                .status
+                .session
+                .id,
+            "newer"
+        );
+
+        let mut renamed_older = older;
+        renamed_older.session.id = "same".into();
+        let mut renamed_newer = newer;
+        renamed_newer.session.id = "same".into();
+        let rename_records = vec![
+            (PathBuf::from("newer"), to_stored(renamed_newer.clone())),
+            (PathBuf::from("older"), to_stored(renamed_older)),
+        ];
+        let mut after_rename = make_live("b".repeat(64), "same", None, "unused");
+        after_rename.process.as_mut().unwrap().host = "renamed".into();
+        assert_eq!(
+            binding_before_host_rename(&after_rename, &rename_records)
+                .unwrap()
+                .binding_id,
+            renamed_newer.binding_id
+        );
+
+        // Without revisions, same-second ties break deterministically by bindingId.
+        let unrevised_a = make_live("a".repeat(64), "a", None, "m-a");
+        let unrevised_b = make_live("b".repeat(64), "b", None, "m-b");
+        assert!(recency_key(&unrevised_a) < recency_key(&unrevised_b));
+    }
+
+    #[test]
+    fn foreground_supersession_clears_stale_subagents_and_tool_on_idle_retired_roots() {
+        let dir = TempDir::new("st-b4-retire");
+        let store = StatusStore::open(&dir.0).unwrap();
+        let liveness = AlwaysAlive;
+        let process = ProcessIdentity {
+            pid: 77,
+            started_at: "2026-10-08T00:00:00Z".into(),
+            host: "h".into(),
+        };
+        let old_binding = "2".repeat(64);
+        let new_binding = "3".repeat(64);
+
+        // Seed an exclusive Codex root with own_phase=Idle, one working child, subagents=1, tool=Bash.
+        let mut old_event = root_event("old-session", 77);
+        old_event.binding_id = old_binding.clone();
+        old_event.phase = Phase::Working;
+        old_event.process = Some(process.clone());
+        old_event.activity.subagents = 1;
+        old_event.activity.tool = Some("Bash".into());
+        let old_stored = StoredStatus {
+            status: old_event,
+            own_phase: Phase::Idle,
+            move_seq: None,
+            children: Children::from([("child-1".to_string(), Phase::Working)]),
+            held: true,
+            parallel: false,
+            retired: false,
+            retained: false,
+        };
+        old_stored
+            .write(&store.binding_path(&old_binding).unwrap())
+            .unwrap();
+
+        // A new exclusive foreground session on the same process supersedes the old root.
+        let mut new_event = root_event("new-session", 77);
+        new_event.binding_id = new_binding;
+        new_event.phase = Phase::Idle;
+        new_event.process = Some(process);
+        let details = Details::default();
+        let signals = IngestSignals {
+            context: SessionContext::Foreground,
+            claim: ChildClaim::Root,
+            child: ChildEvent {
+                event: "SessionStart",
+                mapped: Phase::Idle,
+                running: true,
+                awaiting_user: false,
+            },
+            clears_children: false,
+            details: &details,
+            traits: EventTraits::default(),
+        };
+        let outcome = store
+            .ingest_session(&mut new_event, &signals, &liveness)
+            .unwrap();
+        assert!(outcome.forward);
+        assert_eq!(outcome.retired.events.len(), 1);
+        let retired = &outcome.retired.events[0];
+        assert_eq!(retired.binding_id, old_binding);
+        assert!(!retired.running);
+        assert_eq!(retired.phase, Phase::Idle);
+        assert_eq!(retired.activity.subagents, 0);
+        assert_eq!(retired.activity.tool, None);
+
+        // Verify persisted retired record matches as well.
+        let on_disk = read_stored(&store.binding_path(&old_binding).unwrap()).unwrap();
+        assert!(on_disk.retired);
+        assert!(!on_disk.held);
+        assert_eq!(on_disk.children.get("child-1"), Some(&Phase::Idle));
+        assert_eq!(on_disk.status.phase, Phase::Idle);
+        assert_eq!(on_disk.status.activity.subagents, 0);
+        assert_eq!(on_disk.status.activity.tool, None);
     }
 }

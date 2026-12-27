@@ -41,8 +41,10 @@ pub(crate) fn json_record_paths(dir: &Path, label: &str) -> io::Result<JsonRecor
             })
         })
         .partition(Result::is_ok);
+    let mut paths: Vec<_> = paths.into_iter().filter_map(Result::ok).collect();
+    paths.sort();
     Ok(JsonRecordPaths {
-        paths: paths.into_iter().filter_map(Result::ok).collect(),
+        paths,
         problems: problems.into_iter().filter_map(Result::err).collect(),
     })
 }
@@ -88,6 +90,17 @@ impl LockGuard {
     }
 
     pub(crate) fn acquire_until(path: &Path, deadline: Instant) -> io::Result<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing to use symlink lock path {}", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let mut options = OpenOptions::new();
         options.create(true).write(true);
         #[cfg(unix)]
@@ -96,27 +109,45 @@ impl LockGuard {
             options.mode(0o600);
         }
         let file = options.open(path)?;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("timed out waiting for {}", path.display()),
-                ));
-            }
-            match file.try_lock_exclusive() {
-                Ok(()) => return Ok(Self { file }),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10).min(remaining));
-                }
-                Err(e) => return Err(e),
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
         }
+        acquire_lock_loop(path, deadline, || file.try_lock_exclusive())?;
+        Ok(Self { file })
     }
 
     pub(crate) fn acquire_for(target: &Path) -> io::Result<Self> {
         fs::create_dir_all(parent_dir(target))?;
         Self::acquire(&sibling_path(target, ".hooklinesinker.lock"))
+    }
+}
+
+fn acquire_lock_loop(
+    path: &Path,
+    deadline: Instant,
+    mut try_lock: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    loop {
+        match try_lock() {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("timed out waiting for {}", path.display()),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(10).min(remaining));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -414,6 +445,92 @@ mod tests {
             fs::metadata(&dangling).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn json_record_paths_returns_sorted_json_files() {
+        let root = temp_root("sorted-paths");
+        fs::create_dir_all(&root).unwrap();
+        for name in ["z.json", "a.json", "m.json", "ignore.txt"] {
+            fs::write(root.join(name), b"{}").unwrap();
+        }
+        let listed = json_record_paths(&root, "test").unwrap();
+        assert_eq!(listed.problems, Vec::<String>::new());
+        let names: Vec<_> = listed
+            .paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["a.json", "m.json", "z.json"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_until_rejects_symlinks_and_tightens_loose_lock_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = temp_root("lock-hardening");
+        fs::create_dir_all(&root).unwrap();
+
+        let target = root.join("target.txt");
+        fs::write(&target, b"keep").unwrap();
+        let live_link = root.join("live.lock");
+        symlink(&target, &live_link).unwrap();
+        let err = LockGuard::acquire(&live_link).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+        let dangling_target = root.join("missing.txt");
+        let dangling_link = root.join("dangling.lock");
+        symlink(&dangling_target, &dangling_link).unwrap();
+        let err = LockGuard::acquire(&dangling_link).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dangling_target.exists());
+
+        let loose = root.join("loose.lock");
+        fs::write(&loose, b"").unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+        let guard = LockGuard::acquire(&loose).unwrap();
+        assert_eq!(
+            fs::metadata(&loose).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(guard);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn acquire_until_attempts_once_at_zero_budget_and_retries_interrupted() {
+        let root = temp_root("lock-budget");
+        fs::create_dir_all(&root).unwrap();
+        let lock_path = root.join("test.lock");
+
+        // Zero remaining time still succeeds if the lock is immediately available.
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let held = LockGuard::acquire_until(&lock_path, expired).unwrap();
+
+        // When contended, zero remaining time fails with TimedOut after the attempt.
+        let err = LockGuard::acquire_until(&lock_path, expired).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(held);
+
+        // EINTR is retried without failing.
+        let mut calls = 0usize;
+        acquire_lock_loop(&lock_path, expired, || {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(calls, 3);
 
         fs::remove_dir_all(root).unwrap();
     }

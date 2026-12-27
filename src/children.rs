@@ -73,24 +73,27 @@ fn provisional_key(key: &str) -> String {
     format!("{PROVISIONAL_PREFIX}{key}")
 }
 
-fn insert_with_eviction(mut children: Children, key: &str, phase: Phase) -> Children {
+fn insert_with_eviction(mut children: Children, key: &str, phase: Phase) -> Option<Children> {
     if children.len() >= MAX_CHILDREN {
-        let Some(finished) = children.iter().find_map(|(candidate, existing)| {
+        let finished = children.iter().find_map(|(candidate, existing)| {
             (*existing == Phase::Idle).then(|| candidate.clone())
-        }) else {
-            return children;
-        };
+        })?;
         children.remove(&finished);
     }
     children.insert(key.to_string(), phase);
-    children
+    Some(children)
 }
 
-pub(crate) fn with_child(children: &Children, key: &str, phase: Phase, create: bool) -> Children {
+pub(crate) fn with_child(
+    children: &Children,
+    key: &str,
+    phase: Phase,
+    create: bool,
+) -> Option<Children> {
     let mut updated = children.clone();
     if updated.contains_key(key) {
         updated.insert(key.to_string(), phase);
-        return updated;
+        return Some(updated);
     }
     let provisional = provisional_key(key);
     if create {
@@ -105,12 +108,12 @@ pub(crate) fn with_child(children: &Children, key: &str, phase: Phase, create: b
         } else {
             entry.remove();
         }
-        return updated;
+        return Some(updated);
     }
     if phase == Phase::Permission {
         return insert_with_eviction(updated, &provisional, phase);
     }
-    updated
+    None
 }
 
 pub(crate) fn all_idle(children: &Children) -> Children {
@@ -311,14 +314,14 @@ mod tests {
     #[test]
     fn only_start_events_create_children() {
         let existing = children(&[("a", Phase::Idle)]);
-        assert_eq!(with_child(&existing, "b", Phase::Working, false), existing);
+        assert_eq!(with_child(&existing, "b", Phase::Working, false), None);
         assert_eq!(
             with_child(&existing, "a", Phase::Working, false),
-            children(&[("a", Phase::Working)])
+            Some(children(&[("a", Phase::Working)]))
         );
         assert_eq!(
             with_child(&existing, "b", Phase::Working, true),
-            children(&[("a", Phase::Idle), ("b", Phase::Working)])
+            Some(children(&[("a", Phase::Idle), ("b", Phase::Working)]))
         );
     }
 
@@ -327,10 +330,11 @@ mod tests {
         let mut full: Children = (0..MAX_CHILDREN)
             .map(|index| (format!("{index:02}"), Phase::Working))
             .collect();
-        assert_eq!(with_child(&full, "new", Phase::Working, true), full);
+        assert_eq!(with_child(&full, "new", Phase::Working, true), None);
+        assert_eq!(with_child(&full, "new", Phase::Permission, false), None);
 
         full.insert("10".into(), Phase::Idle);
-        let updated = with_child(&full, "new", Phase::Working, true);
+        let updated = with_child(&full, "new", Phase::Working, true).unwrap();
         assert_eq!(updated.len(), MAX_CHILDREN);
         assert_eq!(updated.get("new"), Some(&Phase::Working));
         assert_eq!(updated.get("10"), None);
@@ -340,7 +344,7 @@ mod tests {
     #[test]
     fn an_untracked_childs_permission_creates_a_provisional_entry() {
         let empty = children(&[]);
-        let updated = with_child(&empty, "w", Phase::Permission, false);
+        let updated = with_child(&empty, "w", Phase::Permission, false).unwrap();
         assert_eq!(updated.len(), 1);
         assert_eq!(
             aggregate_phase(Phase::Working, &updated, false),
@@ -351,40 +355,40 @@ mod tests {
     #[test]
     fn an_untracked_childs_other_events_create_nothing() {
         let empty = children(&[]);
-        assert_eq!(with_child(&empty, "w", Phase::Working, false), empty);
-        assert_eq!(with_child(&empty, "w", Phase::Idle, false), empty);
+        assert_eq!(with_child(&empty, "w", Phase::Working, false), None);
+        assert_eq!(with_child(&empty, "w", Phase::Idle, false), None);
     }
 
     #[test]
     fn a_provisional_entrys_next_non_permission_event_clears_it() {
-        let provisional = with_child(&children(&[]), "w", Phase::Permission, false);
+        let provisional = with_child(&children(&[]), "w", Phase::Permission, false).unwrap();
         assert_eq!(
             with_child(&provisional, "w", Phase::Working, false),
-            children(&[])
+            Some(children(&[]))
         );
     }
 
     #[test]
     fn a_provisional_entry_stays_through_repeated_permission_events() {
-        let provisional = with_child(&children(&[]), "w", Phase::Permission, false);
+        let provisional = with_child(&children(&[]), "w", Phase::Permission, false).unwrap();
         assert_eq!(
             with_child(&provisional, "w", Phase::Permission, false),
-            provisional
+            Some(provisional)
         );
     }
 
     #[test]
     fn a_provisional_entry_becomes_tracked_on_the_childs_start_event() {
-        let provisional = with_child(&children(&[]), "w", Phase::Permission, false);
+        let provisional = with_child(&children(&[]), "w", Phase::Permission, false).unwrap();
         assert_eq!(
             with_child(&provisional, "w", Phase::Working, true),
-            children(&[("w", Phase::Working)])
+            Some(children(&[("w", Phase::Working)]))
         );
     }
 
     #[test]
     fn provisional_entries_never_hold_the_root_working() {
-        let provisional = with_child(&children(&[]), "w", Phase::Permission, false);
+        let provisional = with_child(&children(&[]), "w", Phase::Permission, false).unwrap();
         assert_eq!(
             aggregate_phase(Phase::Idle, &provisional, false),
             Phase::Permission

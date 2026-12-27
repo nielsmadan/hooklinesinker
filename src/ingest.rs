@@ -434,7 +434,7 @@ fn reconcile_tmux_refresh(
         Ok(reconciled) => reconciled,
         Err(e) => {
             return vec![HealthProblem::new(
-                HealthKind::Other,
+                HealthKind::SinkFanout,
                 format!("failed to reconcile tmux refresh after delivery: {e}"),
             )];
         }
@@ -632,7 +632,7 @@ fn converge_status(
         }
         Ok(_) => Vec::new(),
         Err(e) => vec![HealthProblem::new(
-            HealthKind::Ingest,
+            HealthKind::SinkFanout,
             format!("failed to reconcile the session status after delivery: {e}"),
         )],
     }
@@ -1217,5 +1217,93 @@ mod tests {
         assert_eq!(bodies[0]["event"], "SessionEnd");
         assert_eq!(bodies[0]["running"], false);
         assert!(bodies[0]["session"].get("title").is_none());
+    }
+
+    #[test]
+    fn post_delivery_reconciliation_errors_record_as_sink_fanout() {
+        let dir = TempDir::new("reconcile-error-kind");
+        let now = Timestamp::parse("2026-10-30T00:00:00Z").unwrap();
+        let (store, consumers, sent) = setup_backing_off_sink(&dir.0, now);
+        std::fs::write(
+            dir.0
+                .join("status")
+                .join(format!("{}.json", sent.binding_id)),
+            b"{not valid json",
+        )
+        .unwrap();
+        let client = RecordingClient::default();
+        let liveness = NoProcessLookup;
+        let ingest_ctx = IngestContext {
+            store: &store,
+            liveness: &liveness,
+            consumers: Some(&consumers),
+            http_client: &client,
+            now,
+        };
+        let ingest_problems = converge_status(
+            &ingest_ctx,
+            &sent,
+            Instant::now() + Duration::from_secs(1),
+            &BTreeSet::new(),
+        );
+        assert_eq!(ingest_problems.len(), 1);
+        assert_eq!(ingest_problems[0].kind, HealthKind::SinkFanout);
+        assert!(ingest_problems[0].is_sink_failure());
+
+        let refresh_ctx = RefreshContext {
+            store: &store,
+            liveness: &liveness,
+            consumers: Some(&consumers),
+            http_client: &client,
+            now,
+        };
+        let refresh_problems = reconcile_tmux_refresh(
+            &refresh_ctx,
+            &EmptyEnv,
+            "/tmp/tmux-1000/default",
+            std::slice::from_ref(&sent),
+            Instant::now() + Duration::from_secs(1),
+            &BTreeSet::new(),
+        );
+        assert_eq!(refresh_problems.len(), 1);
+        assert_eq!(refresh_problems[0].kind, HealthKind::SinkFanout);
+        assert!(refresh_problems[0].is_sink_failure());
+    }
+
+    #[test]
+    fn convergence_skips_sinks_that_already_failed_in_this_ingest() {
+        let dir = TempDir::new("converge-skip-failed");
+        let now = Timestamp::parse("2026-10-30T00:00:00Z").unwrap();
+        let (store, consumers, sent) = setup_backing_off_sink(&dir.0, now);
+        consumers
+            .register(&crate::protocol::Consumer {
+                name: "healthy".into(),
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                capabilities: vec![crate::protocol::Capability::Status],
+                sink: Some("http://127.0.0.1:7484/hook".into()),
+            })
+            .unwrap();
+        let client = RecordingClient::default();
+        let liveness = NoProcessLookup;
+        let ctx = IngestContext {
+            store: &store,
+            liveness: &liveness,
+            consumers: Some(&consumers),
+            http_client: &client,
+            now,
+        };
+        let already_failed = BTreeSet::from(["recovering".to_string()]);
+        let problems = converge_status(
+            &ctx,
+            &sent,
+            Instant::now() + Duration::from_secs(1),
+            &already_failed,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let bodies = client.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["bindingId"], sent.binding_id);
+        // The already-failed sink was skipped, so its backoff state remains failing.
+        assert!(store.sink_states().unwrap()["recovering"].is_failing());
     }
 }
