@@ -2,7 +2,9 @@ use crate::agents::{HookTarget, profile};
 #[cfg(test)]
 use crate::events::native_event_specs;
 use crate::events::{EventSpec, subscribed_event_specs};
+use crate::install::SemVer;
 use crate::persistence::{LockGuard, write_preserving_atomic_if_unchanged, write_private_atomic};
+use crate::processes::wait_with_deadline;
 use crate::protocol::{Agent, Capability};
 pub(crate) use crate::protocol::{HookEntry, HookState, HookStatus};
 use serde_json::{Map, Value};
@@ -10,6 +12,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value as toml_value};
 
 mod antigravity;
@@ -164,6 +168,7 @@ impl HookRoots {
 
 pub(crate) struct HookManager {
     roots: HookRoots,
+    claude_interrupt: Option<bool>,
 }
 
 enum HookBackend {
@@ -189,7 +194,17 @@ enum HookBackend {
 
 impl HookManager {
     pub(crate) const fn new(roots: HookRoots) -> Self {
-        Self { roots }
+        Self {
+            roots,
+            claude_interrupt: None,
+        }
+    }
+
+    pub(crate) fn with_native_hook_support(mut self, agent: Agent) -> Self {
+        if agent == Agent::Claude {
+            self.claude_interrupt = claude_interrupt_support();
+        }
+        self
     }
 
     pub(crate) fn install(&self, agent: Agent) -> io::Result<HookStatus> {
@@ -402,6 +417,7 @@ impl HookManager {
     fn json_hooks(&self) -> JsonHooks<'_> {
         JsonHooks {
             binary: self.binary_location(),
+            claude_interrupt: self.claude_interrupt,
         }
     }
 
@@ -445,11 +461,45 @@ struct BinaryLocation<'a> {
     home: &'a Path,
 }
 
+fn claude_interrupt_support() -> Option<bool> {
+    let path = std::env::var_os("PATH")?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let child = Command::new("claude")
+        .arg("--version")
+        .env_clear()
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let output = wait_with_deadline(child, deadline, 1024).ok()??;
+    if !output.status.success() {
+        return None;
+    }
+    let version = std::str::from_utf8(&output.stdout)
+        .ok()?
+        .split_whitespace()
+        .next()
+        .and_then(SemVer::parse)?;
+    Some(version >= SemVer::parse("2.1.335")?)
+}
+
 struct JsonHooks<'a> {
     binary: BinaryLocation<'a>,
+    claude_interrupt: Option<bool>,
 }
 
 impl JsonHooks<'_> {
+    fn wants_event(&self, agent: Agent, spec: &EventSpec, groups: &[Value]) -> bool {
+        if agent == Agent::Claude && spec.name == "Interrupt" {
+            return self
+                .claude_interrupt
+                .unwrap_or_else(|| owned_handler_count(groups, self.binary, agent, spec.name) > 0);
+        }
+        true
+    }
+
     fn reconcile(
         &self,
         agent: Agent,
@@ -488,7 +538,9 @@ impl JsonHooks<'_> {
         }
 
         remove_legacy_handlers(hooks);
-        reconcile_managed_events(hooks, events, mode, self.binary, agent);
+        reconcile_managed_events(hooks, events, self.binary, agent, |spec, groups| {
+            matches!(mode, ReconcileMode::Install) && self.wants_event(agent, spec, groups)
+        });
         // Reconciliation may empty a group it owns, but a foreign empty array is the user's.
         hooks.retain(|event, value| {
             !matches!(value, Value::Array(items) if items.is_empty())
@@ -544,7 +596,7 @@ impl JsonHooks<'_> {
         }
 
         let mut entries = Vec::new();
-        let mut installed_events: HashSet<&str> = HashSet::new();
+        let mut installed = true;
 
         for spec in events {
             let groups = match hooks.get(spec.name) {
@@ -560,12 +612,14 @@ impl JsonHooks<'_> {
                     });
                 }
             }
-            if event_is_installed(groups, spec, self.binary, agent) {
-                installed_events.insert(spec.name);
-            }
+            installed &= if self.wants_event(agent, spec, groups) {
+                event_is_installed(groups, spec, self.binary, agent)
+            } else {
+                owned_handler_count(groups, self.binary, agent, spec.name) == 0
+            };
         }
 
-        let state = if installed_events.len() == events.len() {
+        let state = if installed {
             HookState::Installed
         } else if !entries.is_empty() {
             HookState::Drifted
@@ -914,17 +968,17 @@ fn remove_legacy_handlers(hooks: &mut Map<String, Value>) {
 fn reconcile_managed_events(
     hooks: &mut Map<String, Value>,
     events: &[EventSpec],
-    mode: ReconcileMode,
     binary: BinaryLocation<'_>,
     agent: Agent,
+    should_install: impl Fn(&EventSpec, &[Value]) -> bool,
 ) {
     for spec in events {
-        if matches!(mode, ReconcileMode::Install)
-            && hooks
-                .get(spec.name)
-                .and_then(Value::as_array)
-                .is_some_and(|groups| event_is_installed(groups, spec, binary, agent))
-        {
+        let existing = hooks
+            .get(spec.name)
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        let install = should_install(spec, existing);
+        if install && event_is_installed(existing, spec, binary, agent) {
             continue;
         }
         let groups = match hooks.get_mut(spec.name) {
@@ -945,7 +999,7 @@ fn reconcile_managed_events(
                 })
             })
             .collect();
-        if matches!(mode, ReconcileMode::Install) {
+        if install {
             let canonical = canonical_command(binary.path, agent, spec.name);
             kept.push(build_group(spec, &canonical, agent));
         }
@@ -954,25 +1008,33 @@ fn reconcile_managed_events(
     }
 }
 
-fn event_is_installed(
+fn owned_handler_count(
     groups: &[Value],
-    spec: &EventSpec,
     binary: BinaryLocation<'_>,
     agent: Agent,
-) -> bool {
-    let owned_handlers = groups
+    event: &str,
+) -> usize {
+    groups
         .iter()
         .filter_map(|group| group.get("hooks").and_then(Value::as_array))
         .flatten()
         .filter_map(handler_command)
         .filter(|command| {
             matches!(
-                classify_command(command, binary, agent, spec.name),
+                classify_command(command, binary, agent, event),
                 GroupOwnership::Ours { .. }
             )
         })
-        .count();
-    owned_handlers == 1
+        .count()
+}
+
+fn event_is_installed(
+    groups: &[Value],
+    spec: &EventSpec,
+    binary: BinaryLocation<'_>,
+    agent: Agent,
+) -> bool {
+    owned_handler_count(groups, binary, agent, spec.name) == 1
         && groups
             .iter()
             .any(|group| group_is_installed(group, spec, binary, agent))
@@ -1385,11 +1447,12 @@ mod tests {
     }
 
     #[test]
-    fn claude_install_on_a_missing_file_creates_all_twelve_events() {
-        let (manager, base) = manager();
+    fn claude_install_on_a_missing_file_registers_thirteen_events() {
+        let (mut manager, base) = manager();
+        manager.claude_interrupt = Some(true);
         let status = manager.install(Agent::Claude).unwrap();
         assert_eq!(status.state, HookState::Installed);
-        assert_eq!(status.entries.len(), 12);
+        assert_eq!(status.entries.len(), 13);
 
         let path = base.join("claude").join("settings.json");
         let value: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
@@ -1407,6 +1470,14 @@ mod tests {
         let model_switch = &value["hooks"]["PostModelSwitch"][0];
         assert!(model_switch.get("matcher").is_none());
         assert_eq!(model_switch["hooks"][0]["timeout"], 5);
+        let interrupt = &value["hooks"]["Interrupt"][0];
+        assert_eq!(
+            interrupt["hooks"][0]["command"],
+            format!(
+                "{} ingest --agent claude --event Interrupt",
+                base.join("bin").join("hooklinesinker").display()
+            )
+        );
     }
 
     #[test]
@@ -2331,7 +2402,8 @@ mod tests {
 
     #[test]
     fn concurrent_hook_installs_serialize_without_torn_configuration() {
-        let (manager, base) = manager();
+        let (mut manager, base) = manager();
+        manager.claude_interrupt = Some(true);
         let manager = std::sync::Arc::new(manager);
         let workers = 12;
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(workers));
@@ -2627,7 +2699,8 @@ mod tests {
             Agent::Goose,
         ] {
             for prefix in ["~/", "$HOME/"] {
-                let (manager, home) = manager_with_home_binary();
+                let (mut manager, home) = manager_with_home_binary();
+                manager.claude_interrupt = Some(true);
                 let path = config_path(&manager, agent);
                 let original = home_relative_config(&manager, agent, prefix);
                 write_with_mode(&path, &original, 0o644);

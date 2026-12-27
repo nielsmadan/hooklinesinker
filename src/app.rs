@@ -531,7 +531,7 @@ fn run_hooks_install(agent: Agent) {
                 "no active hooklinesinker installation; run install --consumer NAME first",
             ));
         }
-        let hooks = hook_manager(&installer)?;
+        let hooks = hook_manager(&installer)?.with_native_hook_support(agent);
         hooks.install(agent)
     })();
     match result {
@@ -572,7 +572,7 @@ fn run_hooks_uninstall(agent: Agent) {
 }
 
 fn run_hooks_status(agent: Agent, json: bool) {
-    match with_hook_manager(|hooks| hooks.status(agent)) {
+    match with_hook_manager(|hooks| hooks.with_native_hook_support(agent).status(agent)) {
         Ok(status) if json => print_hook_status_json(&status),
         Ok(status) => print_hook_status_human(&status),
         Err(e) => {
@@ -583,11 +583,11 @@ fn run_hooks_status(agent: Agent, json: bool) {
 }
 
 fn with_hook_manager(
-    f: impl FnOnce(&HookManager) -> io::Result<HookStatus>,
+    f: impl FnOnce(HookManager) -> io::Result<HookStatus>,
 ) -> io::Result<HookStatus> {
     let installer = open_installer()?;
     let hooks = hook_manager(&installer)?;
-    f(&hooks)
+    f(hooks)
 }
 
 fn print_hook_status_json(status: &HookStatus) {
@@ -782,7 +782,7 @@ fn doctor_hook_status() -> DoctorCheck {
     match open_installer() {
         Ok(installer) => {
             let hooks = match hook_manager(&installer) {
-                Ok(hooks) => hooks,
+                Ok(hooks) => hooks.with_native_hook_support(Agent::Claude),
                 Err(e) => {
                     return DoctorCheck {
                         name: "hook_status".to_string(),

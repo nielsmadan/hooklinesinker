@@ -812,9 +812,13 @@ fn unknown_events_are_reported_as_unrecognized() {
 }
 
 #[test]
-fn claude_ask_user_question_waits_are_idle_and_other_tools_keep_their_phases() {
+fn claude_ask_user_question_reports_a_wait_before_tool_use() {
     for (tool, before, permission) in [
-        (Some("AskUserQuestion"), Phase::Idle, Phase::Idle),
+        (
+            Some("AskUserQuestion"),
+            Phase::Permission,
+            Phase::Permission,
+        ),
         (Some("Bash"), Phase::Working, Phase::Permission),
         (Some("ExitPlanMode"), Phase::Working, Phase::Permission),
         (

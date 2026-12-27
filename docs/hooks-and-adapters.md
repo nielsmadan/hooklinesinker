@@ -58,8 +58,8 @@ the complete file with the generated content or its home-relative variant.
 
 Hook failures must let the agent continue. JSON/TOML registrations set host
 timeouts; Qwen expresses them in milliseconds, while the other command-hook
-hosts use seconds. Codex `Interrupt` and `SessionEnd` use three seconds, including
-in trust computation. [`hooks.rs`](../src/hooks.rs) stores event timeouts as `Duration` and
+hosts use seconds. Claude Code and Codex interrupts and Codex session end use three
+seconds. Codex includes the timeout in its trust computation. [`hooks.rs`](../src/hooks.rs) stores event timeouts as `Duration` and
 converts them to the host's units when rendering configuration.
 
 Both TypeScript adapters spawn with argument arrays, discard child output, and
@@ -73,10 +73,11 @@ See [status lifecycle](status-lifecycle.md) for sink deadlines.
 
 Registration and normalization must move together. `events.rs` owns native command-hook
 registration and actions; `normalize.rs` adds Pi and OpenCode adapter mappings and
-metadata-dependent refinements. Claude `PreToolUse` and `PermissionRequest` for the exact
-`AskUserQuestion` tool report `idle` (waiting for input), with `running: true`.
-Other Claude permission requests remain `permission`. `PostToolUse`,
-`PostToolUseFailure`, or a new `UserPromptSubmit` returns the session to `working`.
+metadata-dependent refinements. Claude questions and tool approvals report
+`permission` with `running: true`. Tool completion, tool failure, or a new user
+prompt reports `working`. The hook installer registers `Interrupt` when it
+detects Claude Code 2.1.335 or later on `PATH`. Escape then settles the session
+to `idle`. Earlier versions settle on a later lifecycle event.
 For example, Codex `Interrupt` keeps the binding live and sets
 it idle; `request_user_input` also maps to idle for its own binding, though child tracking (see
 [child agents](status-lifecycle.md#child-agents)) treats it as that child waiting on the user.
