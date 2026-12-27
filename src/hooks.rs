@@ -216,6 +216,7 @@ impl HookManager {
 
     pub(crate) fn install(&self, agent: Agent) -> io::Result<HookStatus> {
         let backend = self.backend(agent);
+        ensure_safe_parent_dir(backend.path())?;
         let _guard = LockGuard::acquire_for(backend.path())?;
         let events = subscribed_event_specs(agent, Capability::ALL);
         match backend {
@@ -271,6 +272,15 @@ impl HookManager {
 
     pub(crate) fn uninstall(&self, agent: Agent) -> io::Result<HookStatus> {
         let backend = self.backend(agent);
+        let has_target = path_exists_lstat(backend.path())?
+            || backend
+                .legacy_path()
+                .map(path_exists_lstat)
+                .transpose()?
+                .unwrap_or(false);
+        if !has_target {
+            return self.status(agent);
+        }
         let _guard = LockGuard::acquire_for(backend.path())?;
         let events = subscribed_event_specs(agent, Capability::ALL);
         match backend {
@@ -459,6 +469,21 @@ impl HookBackend {
             | Self::TypeScript { path, .. } => path,
         }
     }
+
+    fn legacy_path(&self) -> Option<&Path> {
+        match self {
+            Self::TypeScript { legacy_path, .. } => legacy_path.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+fn path_exists_lstat(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 // A home-relative spelling of the active binary is as installed as the absolute one where
@@ -526,6 +551,11 @@ impl JsonHooks<'_> {
             .map(|bytes| parse_json_root(path, bytes))
             .transpose()?
             .unwrap_or_default();
+        if matches!(mode, ReconcileMode::Uninstall)
+            && matches!(location, HooksLocation::Nested(key) if !original_root.contains_key(key))
+        {
+            return Ok(empty_status(agent, HookState::Missing, path, None));
+        }
         let mut root = original_root.clone();
 
         let Some(hooks) = hook_map_mut(&mut root, location) else {
@@ -546,15 +576,17 @@ impl JsonHooks<'_> {
             ));
         }
 
-        remove_legacy_handlers(hooks);
-        reconcile_managed_events(hooks, events, self.binary, agent, |spec, groups| {
-            matches!(mode, ReconcileMode::Install) && self.wants_event(agent, spec, groups)
-        });
-        // Reconciliation may empty a group it owns, but a foreign empty array is the user's.
-        hooks.retain(|event, value| {
-            !matches!(value, Value::Array(items) if items.is_empty())
-                || !events.iter().any(|spec| spec.name == event)
-        });
+        let emptied_by_legacy = remove_legacy_handlers(hooks);
+        reconcile_managed_events(
+            hooks,
+            events,
+            self.binary,
+            agent,
+            &emptied_by_legacy,
+            |spec, groups| {
+                matches!(mode, ReconcileMode::Install) && self.wants_event(agent, spec, groups)
+            },
+        );
         if root == original_root {
             return self.status(agent, path, events, location);
         }
@@ -606,6 +638,7 @@ impl JsonHooks<'_> {
 
         let mut entries = Vec::new();
         let mut installed = true;
+        let mut any_owned_handler = false;
 
         for spec in events {
             let groups = match hooks.get(spec.name) {
@@ -621,16 +654,18 @@ impl JsonHooks<'_> {
                     });
                 }
             }
+            let owned = owned_handler_count(groups, self.binary, agent, spec.name);
+            any_owned_handler |= owned > 0;
             installed &= if self.wants_event(agent, spec, groups) {
                 event_is_installed(groups, spec, self.binary, agent)
             } else {
-                owned_handler_count(groups, self.binary, agent, spec.name) == 0
+                owned == 0
             };
         }
 
         let state = if installed {
             HookState::Installed
-        } else if !entries.is_empty() {
+        } else if any_owned_handler {
             HookState::Drifted
         } else {
             HookState::Missing
@@ -962,16 +997,22 @@ fn hook_map_mut(
     }
 }
 
-fn remove_legacy_handlers(hooks: &mut Map<String, Value>) {
-    for value in hooks.values_mut() {
+fn remove_legacy_handlers(hooks: &mut Map<String, Value>) -> HashSet<String> {
+    let mut emptied = HashSet::new();
+    for (event, value) in hooks.iter_mut() {
         let Value::Array(groups) = value else {
             continue;
         };
+        let original_len = groups.len();
         *groups = groups
             .drain(..)
             .filter_map(|group| retain_foreign_handlers(group, is_legacy_command))
             .collect();
+        if original_len > 0 && groups.is_empty() {
+            emptied.insert(event.clone());
+        }
     }
+    emptied
 }
 
 fn reconcile_managed_events(
@@ -979,6 +1020,7 @@ fn reconcile_managed_events(
     events: &[EventSpec],
     binary: BinaryLocation<'_>,
     agent: Agent,
+    emptied_by_legacy: &HashSet<String>,
     should_install: impl Fn(&EventSpec, &[Value]) -> bool,
 ) {
     for spec in events {
@@ -990,6 +1032,9 @@ fn reconcile_managed_events(
         if install && event_is_installed(existing, spec, binary, agent) {
             continue;
         }
+        if !install && !hooks.contains_key(spec.name) {
+            continue;
+        }
         let groups = match hooks.get_mut(spec.name) {
             None => Vec::new(),
             Some(Value::Array(groups)) => std::mem::take(groups),
@@ -997,6 +1042,7 @@ fn reconcile_managed_events(
                 unreachable!("non-array managed event values are rejected before reconciliation")
             }
         };
+        let original_len = groups.len();
         let mut kept: Vec<Value> = groups
             .into_iter()
             .filter_map(|group| {
@@ -1012,8 +1058,12 @@ fn reconcile_managed_events(
             let canonical = canonical_command(binary.path, agent, spec.name);
             kept.push(build_group(spec, &canonical, agent));
         }
-        // Inserting over the existing key keeps its position in the document.
-        hooks.insert(spec.name.to_string(), Value::Array(kept));
+        if kept.is_empty() && (original_len > 0 || emptied_by_legacy.contains(spec.name)) {
+            hooks.remove(spec.name);
+        } else {
+            // Inserting over the existing key keeps its position in the document.
+            hooks.insert(spec.name.to_string(), Value::Array(kept));
+        }
     }
 }
 
@@ -1273,7 +1323,9 @@ fn write_generated_file(path: &Path, contents: &str) -> io::Result<()> {
 }
 
 fn ensure_safe_parent_dir(path: &Path) -> io::Result<()> {
-    path.parent().map_or(Ok(()), ensure_safe_config_dir)
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or(Ok(()), ensure_safe_config_dir)
 }
 
 fn is_group_or_world_writable(path: &Path) -> io::Result<bool> {
@@ -1311,14 +1363,12 @@ fn string_literal(path: &Path) -> String {
 }
 
 fn ensure_safe_config_dir(path: &Path) -> io::Result<()> {
-    let existed = path.exists();
-    fs::create_dir_all(path)?;
-    if !existed {
-        crate::paths::ensure_private_dir(path)?;
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(path)?;
         let mode = fs::metadata(path)?.permissions().mode();
         if mode & 0o022 != 0 {
             return Err(io::Error::new(
@@ -1329,6 +1379,10 @@ fn ensure_safe_config_dir(path: &Path) -> io::Result<()> {
                 ),
             ));
         }
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)?;
     }
     Ok(())
 }
@@ -3030,21 +3084,29 @@ mod tests {
         fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn installing_into_a_writable_directory_is_refused_even_when_already_installed() {
         use std::os::unix::fs::PermissionsExt;
         let (manager, home) = manager_with_home_binary();
-        for agent in [Agent::Opencode, Agent::Kilo, Agent::Pi, Agent::Kimi] {
+        for agent in Agent::ALL {
             manager.install(agent).unwrap();
             let dir = config_path(&manager, agent).parent().unwrap().to_path_buf();
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+            for mode in [0o775, 0o777] {
+                fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
 
-            let error = manager.install(agent).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{agent:?}");
+                let error = manager.install(agent).unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "{agent:?} {mode:o}"
+                );
+            }
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fs::remove_dir_all(home).unwrap();
     }
+
     #[test]
     fn devin_grouped_hooks_preserve_foreign_config_and_modes() {
         let (manager, base) = manager();
@@ -3230,6 +3292,186 @@ mod tests {
         assert!(!kimi_after.contains(&kimi_prior));
         assert!(kimi_after.contains(&canonical_command(&active, Agent::Kimi, "Stop")));
 
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_install_creates_private_config_dir_even_under_umask_0002() {
+        if std::env::var_os("HOOKLINESINKER_TEST_UMASK_CHILD").is_some() {
+            let (manager, base) = manager();
+            for agent in Agent::ALL {
+                assert_eq!(
+                    manager.install(agent).unwrap().state,
+                    HookState::Installed,
+                    "{agent:?}"
+                );
+                let dir = config_path(&manager, agent).parent().unwrap().to_path_buf();
+                assert_eq!(file_mode(&dir), 0o700, "{agent:?}");
+            }
+            fs::remove_dir_all(base).unwrap();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "umask 0002 && exec \"$1\" --exact hooks::tests::fresh_install_creates_private_config_dir_even_under_umask_0002 --test-threads=1",
+                "_",
+            ])
+            .arg(&exe)
+            .env("HOOKLINESINKER_TEST_UMASK_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fresh install under umask 0002 failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn uninstall_on_missing_agent_configs_creates_no_directories_or_lock_files() {
+        let (manager, base) = manager();
+        for agent in Agent::ALL {
+            let status = manager.uninstall(agent).unwrap();
+            assert_eq!(status.state, HookState::Missing, "{agent:?}");
+        }
+        assert!(
+            !base.exists(),
+            "uninstall on absent agent configs must not create config directories or lock files"
+        );
+
+        let claude_dir = config_path(&manager, Agent::Claude)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(&claude_dir).unwrap();
+        assert_eq!(
+            manager.uninstall(Agent::Claude).unwrap().state,
+            HookState::Missing
+        );
+        assert_eq!(
+            fs::read_dir(&claude_dir).unwrap().count(),
+            0,
+            "uninstall on a missing config file must not leave a lock file behind"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_into_preexisting_writable_dir_refuses_without_creating_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let (manager, base) = manager();
+        let dir = config_path(&manager, Agent::Claude)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+
+        let error = manager.install(Agent::Claude).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::read_dir(&dir).unwrap().count(),
+            0,
+            "refused install must not create a lock file inside a writable directory"
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn json_uninstall_leaves_configs_without_hooks_and_foreign_empty_arrays_untouched() {
+        let (manager, base) = manager();
+        for agent in [Agent::Claude, Agent::Qwen, Agent::Devin] {
+            let path = config_path(&manager, agent);
+            let without_hooks = r#"{"permissions":{"allow":["Bash"]}}"#;
+            write_with_mode(&path, without_hooks.as_bytes(), 0o640);
+            assert_eq!(
+                manager.uninstall(agent).unwrap().state,
+                HookState::Missing,
+                "{agent:?}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), without_hooks);
+
+            let empty_event = r#"{"hooks":{"Stop":[]}}"#;
+            write_with_mode(&path, empty_event.as_bytes(), 0o640);
+            assert_eq!(
+                manager.uninstall(agent).unwrap().state,
+                HookState::Missing,
+                "{agent:?}"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), empty_event);
+        }
+
+        let droid_path = config_path(&manager, Agent::Droid);
+        let droid_empty = r#"{"Stop":[],"custom":true}"#;
+        write_with_mode(&droid_path, droid_empty.as_bytes(), 0o640);
+        assert_eq!(
+            manager.uninstall(Agent::Droid).unwrap().state,
+            HookState::Missing
+        );
+        assert_eq!(fs::read_to_string(&droid_path).unwrap(), droid_empty);
+
+        let claude_path = config_path(&manager, Agent::Claude);
+        let legacy_only = serde_json::json!({
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "~/.claude/hooks/juggler/notify.sh Stop"}]}],
+                "PreToolUse": []
+            }
+        });
+        write_with_mode(&claude_path, legacy_only.to_string().as_bytes(), 0o640);
+        assert_eq!(
+            manager.uninstall(Agent::Claude).unwrap().state,
+            HookState::Missing
+        );
+        let after: Value = serde_json::from_slice(&fs::read(&claude_path).unwrap()).unwrap();
+        assert_eq!(after, serde_json::json!({"hooks": {"PreToolUse": []}}));
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn mixed_group_only_owned_handlers_report_drifted_instead_of_missing() {
+        let (manager, base) = manager();
+        for agent in [Agent::Claude, Agent::Codex, Agent::Droid] {
+            let path = config_path(&manager, agent);
+            let canonical = canonical_command(&manager.roots.binary_path, agent, "Stop");
+            let mixed = serde_json::json!([{
+                "hooks": [
+                    {"type": "command", "command": "echo foreign"},
+                    {"type": "command", "command": canonical}
+                ]
+            }]);
+            let config = if agent == Agent::Droid {
+                serde_json::json!({"Stop": mixed})
+            } else {
+                serde_json::json!({"hooks": {"Stop": mixed}})
+            };
+            write_with_mode(&path, config.to_string().as_bytes(), 0o600);
+
+            let status = manager.status(agent).unwrap();
+            assert_eq!(status.state, HookState::Drifted, "{agent:?}");
+            assert!(
+                status.entries.is_empty(),
+                "mixed groups must not be exposed as single-handler entries"
+            );
+
+            assert_eq!(manager.install(agent).unwrap().state, HookState::Installed);
+            let after: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let stop = if agent == Agent::Droid {
+                after["Stop"].as_array().unwrap()
+            } else {
+                after["hooks"]["Stop"].as_array().unwrap()
+            };
+            assert_eq!(
+                stop[0]["hooks"],
+                serde_json::json!([{"type": "command", "command": "echo foreign"}])
+            );
+            assert_eq!(stop[1]["hooks"][0]["command"], canonical);
+        }
         fs::remove_dir_all(base).unwrap();
     }
 }

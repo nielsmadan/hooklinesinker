@@ -115,8 +115,7 @@ impl LockGuard {
     }
 
     pub(crate) fn acquire_for(target: &Path) -> io::Result<Self> {
-        let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent_dir(target))?;
         Self::acquire(&sibling_path(target, ".hooklinesinker.lock"))
     }
 }
@@ -177,15 +176,17 @@ fn write_atomic(
     private: bool,
     expected: ExpectedFile<'_>,
 ) -> io::Result<()> {
-    let target_exists = fs::symlink_metadata(path).is_ok();
-    let (tmp_path, mut file) = create_unique_sibling(path, private || !target_exists)?;
+    let (tmp_path, mut file) = create_unique_sibling(path)?;
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
         if !private {
             #[cfg(unix)]
             if let Ok(meta) = fs::metadata(path) {
-                fs::set_permissions(&tmp_path, meta.permissions())?;
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(
+                    meta.permissions().mode() & 0o777,
+                ))?;
             }
         }
         drop(file);
@@ -215,7 +216,7 @@ fn write_atomic(
     result
 }
 
-fn create_unique_sibling(path: &Path, private: bool) -> io::Result<(std::path::PathBuf, File)> {
+fn create_unique_sibling(path: &Path) -> io::Result<(std::path::PathBuf, File)> {
     for _ in 0..100 {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let suffix = format!(".hooklinesinker-{}-{id}.tmp", std::process::id());
@@ -223,7 +224,7 @@ fn create_unique_sibling(path: &Path, private: bool) -> io::Result<(std::path::P
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
-        if private {
+        {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
@@ -239,11 +240,17 @@ fn create_unique_sibling(path: &Path, private: bool) -> io::Result<(std::path::P
     ))
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 fn sibling_path(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut name = OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
     name.push(suffix);
-    path.parent().unwrap_or_else(|| Path::new(".")).join(name)
+    parent_dir(path).join(name)
 }
 
 #[cfg(test)]
@@ -331,6 +338,83 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(fs::read(&target).unwrap(), b"changed by another process");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn acquire_for_handles_bare_filenames() {
+        if std::env::var_os("HOOKLINESINKER_TEST_BARE_LOCK_CHILD").is_some() {
+            let guard = LockGuard::acquire_for(Path::new("settings.json")).unwrap();
+            assert!(Path::new(".settings.json.hooklinesinker.lock").exists());
+            drop(guard);
+            return;
+        }
+        assert_eq!(parent_dir(Path::new("settings.json")), Path::new("."));
+        let root = temp_root("bare-lock");
+        fs::create_dir_all(&root).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "persistence::tests::acquire_for_handles_bare_filenames",
+                "--test-threads=1",
+            ])
+            .current_dir(&root)
+            .env("HOOKLINESINKER_TEST_BARE_LOCK_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child bare-filename lock test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(root.join(".settings.json.hooklinesinker.lock").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_temp_files_start_0600_and_preserve_mode_only_for_live_targets() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = temp_root("modes");
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("settings.json");
+
+        let (tmp_path, tmp_file) = create_unique_sibling(&target).unwrap();
+        assert_eq!(
+            tmp_file.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(tmp_file);
+        fs::remove_file(tmp_path).unwrap();
+
+        write_preserving_atomic(&target, b"fresh").unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        write_preserving_atomic(&target, b"updated").unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        write_private_atomic(&target, b"private").unwrap();
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let dangling = root.join("dangling.json");
+        symlink(root.join("does-not-exist.json"), &dangling).unwrap();
+        write_preserving_atomic(&dangling, b"replaces dangling").unwrap();
+        assert_eq!(
+            fs::metadata(&dangling).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
         fs::remove_dir_all(root).unwrap();
     }
 }
