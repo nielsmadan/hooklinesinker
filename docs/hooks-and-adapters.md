@@ -12,8 +12,9 @@ root is the event map. Their installers preserve foreign groups and unrelated
 values. Reconciliation removes recognized command handlers, including legacy Juggler notify
 handlers, and installation adds fresh owned groups. Foreign handlers inside mixed groups
 retain their group metadata, including prompt, agent and unknown handler shapes.
-Ownership uses a command handler's canonical command, including agent and event; JSON also
-recognizes a standalone hooklinesinker invocation at an old binary path as drift.
+Ownership uses a command handler's canonical command, including agent and event; command-hook
+backends also recognize a standalone `hooklinesinker` invocation at an old binary path, or an
+exact previously declared executable path recorded in `executable-history.json`, as drift.
 A JSON command whose binary word starts with `~/` or `$HOME/` and expands to the active
 binary is installed, not drifted, so a config manager that renders home-relative commands
 and hooklinesinker agree. This holds only for hosts that run hook commands through a POSIX
@@ -36,7 +37,7 @@ renders the document again, keeping key order and the file's mode but not its or
 whitespace, and replaces it atomically.
 
 Kimi uses TOML `[[hooks]]` entries. Its installer uses `toml_edit`, writes only
-`event`, `command`, and `timeout`, and removes only exact canonical-command matches.
+`event`, `command`, and `timeout`, and removes only recognized command matches.
 It re-parses the rendered TOML before writing and the disk contents afterward.
 This protects a host where one malformed hook entry can invalidate the config;
 an unfamiliar `hooks` shape is left untouched. Foreign TOML content is retained.

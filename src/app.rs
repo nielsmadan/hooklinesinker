@@ -77,7 +77,11 @@ fn open_installer() -> io::Result<Installer> {
 }
 
 fn hook_manager(installer: &Installer) -> io::Result<HookManager> {
-    HookRoots::from_env(installer.active_executable()?.path).map(HookManager::new)
+    let executables = installer.hook_executables()?;
+    Ok(
+        HookManager::new(HookRoots::from_env(executables.active.path)?)
+            .with_prior_executables(executables.prior),
+    )
 }
 
 fn print_version(json: bool) {

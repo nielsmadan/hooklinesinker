@@ -593,7 +593,11 @@ fn install_activates_a_versioned_binary_behind_a_stable_symlink() {
 }
 
 fn deployed_copy(temp: &std::path::Path) -> PathBuf {
-    let deployed = temp.join("opt/bin/hooklinesinker");
+    deployed_copy_named(temp, "hooklinesinker")
+}
+
+fn deployed_copy_named(temp: &std::path::Path, name: &str) -> PathBuf {
+    let deployed = temp.join("opt/bin").join(name);
     std::fs::create_dir_all(deployed.parent().unwrap()).unwrap();
     std::fs::copy(assert_cmd::cargo::cargo_bin("hooklinesinker"), &deployed).unwrap();
     deployed
@@ -741,6 +745,107 @@ fn no_executable_returns_to_the_private_copy() {
         )
     );
     assert!(private.exists());
+}
+
+#[test]
+fn switching_declared_executables_with_different_basenames_replaces_claude_hooks_and_keeps_foreign_entries()
+ {
+    let temp = unique_temp_dir("install-executable-switch-basename");
+    let first = deployed_copy_named(&temp, "hls-alpha");
+    let second = deployed_copy_named(&temp, "hls-beta");
+    let settings_path = temp.join("home/.claude/settings.json");
+    std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+    let foreign_keep = serde_json::json!({
+        "hooks": [{"type": "command", "command": "echo keep", "timeout": 5}]
+    });
+    let foreign_same_basename = serde_json::json!({
+        "hooks": [{
+            "type": "command",
+            "command": "/elsewhere/hls-alpha ingest --agent claude --event Stop",
+            "timeout": 5
+        }]
+    });
+    std::fs::write(
+        &settings_path,
+        serde_json::json!({
+            "permissions": {"allow": ["Bash(ls:*)"]},
+            "hooks": {
+                "Stop": [foreign_keep, foreign_same_basename]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let claude_state = || -> String {
+        let output = hooklinesinker_isolated(&temp)
+            .args(["hooks", "status", "--agent", "claude", "--json"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        value["state"].as_str().unwrap().to_string()
+    };
+    let install_claude = || {
+        hooklinesinker_isolated(&temp)
+            .args(["hooks", "install", "--agent", "claude"])
+            .assert()
+            .success();
+    };
+
+    install_isolated(&temp);
+    install_claude();
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "test", "--executable"])
+        .arg(&first)
+        .assert()
+        .success();
+    assert_eq!(claude_state(), "drifted");
+    install_claude();
+
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "test", "--executable"])
+        .arg(&second)
+        .assert()
+        .success();
+    std::fs::remove_file(&first).unwrap();
+    assert_eq!(claude_state(), "drifted");
+    install_claude();
+
+    let settings: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(settings["permissions"]["allow"][0], "Bash(ls:*)");
+    let stop = settings["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(stop.len(), 3);
+    assert_eq!(stop[0], foreign_keep);
+    assert_eq!(stop[1], foreign_same_basename);
+    assert_eq!(
+        stop[2]["hooks"][0]["command"],
+        format!("{} ingest --agent claude --event Stop", second.display())
+    );
+
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "test", "--no-executable"])
+        .assert()
+        .success();
+    assert!(!temp.join("hooklinesinker/executable.json").exists());
+    assert_eq!(claude_state(), "drifted");
+
+    hooklinesinker_isolated(&temp)
+        .args(["uninstall", "--consumer", "test"])
+        .assert()
+        .success();
+    let settings_after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(settings_after["permissions"]["allow"][0], "Bash(ls:*)");
+    assert_eq!(
+        settings_after["hooks"]["Stop"],
+        serde_json::json!([foreign_keep, foreign_same_basename])
+    );
+    assert!(!temp.join("hooklinesinker/executable.json").exists());
+    assert!(!temp.join("hooklinesinker/executable-history.json").exists());
 }
 
 #[test]

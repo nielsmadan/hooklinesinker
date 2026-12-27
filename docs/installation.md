@@ -120,8 +120,9 @@ hooklinesinker uninstall --consumer local
 ```
 
 Removing one registration leaves the hooks and active binary in place if any other consumer
-remains. Removing the last consumer cleans up owned hooks, the active symlink, and any executable
-declaration. Old versions, stored state, and any deployed executable are kept. Unreadable remaining
+remains. Removing the last consumer cleans up owned hooks (including hooks pointing at previously
+declared executables), the active symlink, and any executable declaration or history. Old
+versions, stored state, and any deployed executable are kept. Unreadable remaining
 registrations block shared cleanup, and a cleanup I/O error keeps the final registration so you can
 retry. Unrelated or unsupported configuration stays untouched.
 
@@ -168,6 +169,7 @@ Both roots have mode `0700`. Paths relative to these roots:
 | State | `consumers/` | Registered consumers |
 | State | `health.json`, `sinks.json` | Recent problems and sink backoff |
 | State | `executable.json` | Active executable declaration, if set |
+| State | `executable-history.json` | Previously declared executable paths, if any |
 
 Consumers read state through the CLI, not these private files. Separate data and state roots
 isolate `install`, `version`, and `consumers` checks. They do **not** isolate agent configuration.
@@ -192,8 +194,13 @@ must not be group- or world-writable; a sticky directory like `/tmp` is exempt f
 directory check.
 
 Later registrations preserve the declaration unless they specify `--no-executable`, which
-returns to the private installation even if the declaration is unreadable. Hooks naming the
-other path show as drifted until refreshed. `doctor` reports the declared path
+returns to the private installation even if the declaration is unreadable (removing
+`executable.json`). Switching to another declared path or returning to the private copy records
+the superseded trusted path in `executable-history.json` first, so hooks naming an earlier
+declared executable still show as drifted and are replaced on `hooks install` or removed on
+uninstall—even if the old binary had a different basename or was removed—while unrelated handlers
+(including unregistered paths with the same basename) stay untouched. `doctor` reports the
+declared path
 (`active_executable`) and version (`active_version_target`); the version probe has a five-second
 limit. A missing, unsafe, or unresponsive declared binary fails verification rather than falling
 back to the private copy. With a declaration in place, private `bin/` and `versions/` can be removed.

@@ -168,6 +168,7 @@ impl HookRoots {
 
 pub(crate) struct HookManager {
     roots: HookRoots,
+    prior_executables: Vec<PathBuf>,
     claude_interrupt: Option<bool>,
 }
 
@@ -196,8 +197,14 @@ impl HookManager {
     pub(crate) const fn new(roots: HookRoots) -> Self {
         Self {
             roots,
+            prior_executables: Vec::new(),
             claude_interrupt: None,
         }
+    }
+
+    pub(crate) fn with_prior_executables(mut self, prior_executables: Vec<PathBuf>) -> Self {
+        self.prior_executables = prior_executables;
+        self
     }
 
     pub(crate) fn with_native_hook_support(mut self, agent: Agent) -> Self {
@@ -437,6 +444,7 @@ impl HookManager {
         BinaryLocation {
             path: &self.roots.binary_path,
             home: &self.roots.home,
+            prior: &self.prior_executables,
         }
     }
 }
@@ -459,6 +467,7 @@ impl HookBackend {
 struct BinaryLocation<'a> {
     path: &'a Path,
     home: &'a Path,
+    prior: &'a [PathBuf],
 }
 
 fn claude_interrupt_support() -> Option<bool> {
@@ -1149,7 +1158,9 @@ fn classify_command(
     };
     if path == binary.path {
         GroupOwnership::Ours { exact: true }
-    } else if path.file_name() == Some(std::ffi::OsStr::new("hooklinesinker")) {
+    } else if path.file_name() == Some(std::ffi::OsStr::new("hooklinesinker"))
+        || binary.prior.iter().any(|prior| prior == &path)
+    {
         GroupOwnership::Ours { exact: false }
     } else {
         GroupOwnership::Foreign
@@ -2260,6 +2271,7 @@ mod tests {
                 binary: BinaryLocation {
                     path: Path::new("/tmp/hooklinesinker"),
                     home: Path::new("/Users/someone"),
+                    prior: &[],
                 },
             }
             .generated_content(template);
@@ -2438,6 +2450,7 @@ mod tests {
         let binary = BinaryLocation {
             path,
             home: Path::new("/Users/someone"),
+            prior: &[],
         };
         let command = canonical_command(path, Agent::Claude, "Stop");
         assert_eq!(
@@ -2467,6 +2480,7 @@ mod tests {
             binary: BinaryLocation {
                 path,
                 home: Path::new("/Users/someone"),
+                prior: &[],
             },
         };
         let template = AdapterTemplate {
@@ -3131,6 +3145,91 @@ mod tests {
             serde_json::json!([foreign])
         );
         assert_eq!(fs::read(&settings).unwrap(), b"plugins: user-owned\n");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn prior_declared_executables_match_quoted_and_home_relative_spellings_only_for_exact_paths() {
+        let (mut manager, base) = manager();
+        let prior = manager.roots.home.join("my tools/hls-alpha");
+        let active = manager.roots.home.join("bin/hls-beta");
+        manager.roots.binary_path = active.clone();
+        let manager = manager.with_prior_executables(vec![prior.clone()]);
+
+        let claude_path = config_path(&manager, Agent::Claude);
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        let same_basename_foreign = serde_json::json!({
+            "hooks": [{
+                "type": "command",
+                "command": format!(
+                    "{} ingest --agent claude --event Stop",
+                    shell_quote(&manager.roots.home.join("other/hls-alpha").display().to_string())
+                ),
+                "timeout": 5
+            }]
+        });
+        for prior_command in [
+            canonical_command(&prior, Agent::Claude, "Stop"),
+            "~/'my tools/hls-alpha' ingest --agent claude --event Stop".to_string(),
+            "$HOME/my\\ tools/hls-alpha ingest --agent claude --event Stop".to_string(),
+        ] {
+            fs::write(
+                &claude_path,
+                serde_json::json!({
+                    "hooks": {
+                        "Stop": [
+                            same_basename_foreign,
+                            {"hooks": [{"type": "command", "command": prior_command, "timeout": 5}]}
+                        ]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                manager.status(Agent::Claude).unwrap().state,
+                HookState::Drifted,
+                "expected drift for {prior_command}"
+            );
+            assert_eq!(
+                manager.install(Agent::Claude).unwrap().state,
+                HookState::Installed
+            );
+            let value: Value =
+                serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+            let stop = value["hooks"]["Stop"].as_array().unwrap();
+            assert_eq!(stop.len(), 2);
+            assert_eq!(stop[0], same_basename_foreign);
+            assert_eq!(
+                stop[1]["hooks"][0]["command"],
+                canonical_command(&active, Agent::Claude, "Stop")
+            );
+        }
+
+        let kimi_path = config_path(&manager, Agent::Kimi);
+        fs::create_dir_all(kimi_path.parent().unwrap()).unwrap();
+        let kimi_prior = canonical_command(&prior, Agent::Kimi, "Stop");
+        let kimi_home_rel = "~/'my tools/hls-alpha' ingest --agent kimi --event Stop";
+        fs::write(
+            &kimi_path,
+            format!(
+                "[[hooks]]\nevent = \"Stop\"\ncommand = \"{kimi_prior}\"\ntimeout = 5\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"{kimi_home_rel}\"\ntimeout = 5\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            manager.status(Agent::Kimi).unwrap().state,
+            HookState::Drifted
+        );
+        assert_eq!(
+            manager.install(Agent::Kimi).unwrap().state,
+            HookState::Installed
+        );
+        let kimi_after = fs::read_to_string(&kimi_path).unwrap();
+        assert!(kimi_after.contains(kimi_home_rel));
+        assert!(!kimi_after.contains(&kimi_prior));
+        assert!(kimi_after.contains(&canonical_command(&active, Agent::Kimi, "Stop")));
+
         fs::remove_dir_all(base).unwrap();
     }
 }
