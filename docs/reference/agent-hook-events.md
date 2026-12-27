@@ -43,8 +43,10 @@ waiting.
 | Qwen Code | `PermissionRequest`, or `Notification` with `notification_type: permission_prompt` | `PermissionDenied`, the corresponding `PostToolUse`, or a later turn event |
 | Kimi Code CLI | `PermissionRequest` | `PermissionResult` |
 | Devin CLI | `PermissionRequest` (permission decision, possibly resolved by policy) | No documented resolution; hooklinesinker conservatively waits for root prompt/start/stop |
+| Goose CLI | No subscribed user-wait signal | Tool completion (`PostToolUse` / `PostToolUseFailure`) or `Stop` supplies the next state |
 | Copilot CLI | lowercase `notification`: `permission_prompt` or `elicitation_dialog` | Root prompt/start/stop; tool completion alone does not resolve a wait |
-| Cursor CLI | No dedicated user-wait signal used by HLS; `preToolUse` alone stays working | Tool completion or a later root event supplies the next state |
+| Cursor CLI *(unverified)* | No dedicated user-wait signal used by HLS; `preToolUse` alone stays working | Tool completion or a later root event supplies the next state |
+| Antigravity CLI *(provisional)* | No subscribed user-wait signal | `PostToolUse` refreshes details; root `Stop` with `fullyIdle: true` settles the turn |
 | OpenCode 1.x / Kilo | `permission.asked` | `permission.replied` clears the named request; later session status reports activity |
 | OpenCode 2.x | `permission.asked` | `permission.replied` clears the named request; other pending requests keep the wait active |
 | Pi | `permission_prompt`, synthesized from the optional permission extension | `permission_resolved`, synthesized after its pending prompts resolve |
@@ -120,7 +122,10 @@ means the agent has no dedicated resolution event for that interaction.
 | Qwen Code | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` or `PostToolUseFailure` | `PermissionRequest` or `Notification` | `PermissionDenied`, corresponding `PostToolUse`, or later status | `Stop` or `StopFailure` |
 | Kimi Code CLI | `TurnStarted` or `UserPromptSubmit` | `PreToolUse` | `PostToolUse` or `PostToolUseFailure` | `PermissionRequest` | `PermissionResult` | `Stop` or `StopFailure` |
 | Devin CLI | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` | `PermissionRequest` | root prompt/start/stop | `Stop` |
+| Goose CLI | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` or `PostToolUseFailure` | None subscribed | None subscribed | `Stop` |
 | Copilot CLI | `UserPromptSubmit` | `PreToolUse` | `PostToolUse` / `PostToolUseFailure` | `notification` permission / elicitation | root prompt/start/stop | `Stop` |
+| Cursor CLI *(unverified)* | `beforeSubmitPrompt` | `preToolUse` | `postToolUse` or `postToolUseFailure` | None used | None used | `stop` |
+| Antigravity CLI *(provisional)* | `PreInvocation` reports work (not a turn) | Not subscribed | `PostToolUse` (refresh) | None subscribed | None subscribed | `Stop` (`fullyIdle: true`) |
 | OpenCode 1.x / Kilo | `session.status.busy` reports work | No equivalent used | No equivalent used | `permission.asked` | `permission.replied` | `session.status.idle`, `session.idle`, or `session.error` |
 | OpenCode 2.x | `session.execution.started` reports work | No equivalent used | No equivalent used | `permission.asked` | `permission.replied` | `session.execution.succeeded`, `session.execution.failed`, or `session.execution.interrupted` |
 | Pi | `agent_start` | No equivalent used | No equivalent used | `permission_prompt` | `permission_resolved` | `agent_settled` |
@@ -162,11 +167,15 @@ it. These findings are not end-to-end verification of installed agent versions.
 | Qwen Code | The inspected native subagent path shares the parent hook system; base hook input gets `session_id` from its configuration. It also exposes optional `source_type` and `source_id` attribution. | **Source-inspected:** [subagent manager](https://github.com/QwenLM/qwen-code/blob/be9d5e8d3f1470d80ec36546788c801225d66e3e/packages/core/src/subagents/subagent-manager.ts) and [hook input construction](https://github.com/QwenLM/qwen-code/blob/be9d5e8d3f1470d80ec36546788c801225d66e3e/packages/core/src/hooks/hookEventHandler.ts). This path does not establish that every ACP or custom integration uses the same identity model. |
 | Kimi Code CLI | In the inspected Python implementation, a child runtime reuses the parent session and does not inherit its hook engine. | **Source-inspected:** [runtime copy for subagents](https://github.com/MoonshotAI/kimi-cli/blob/main/src/kimi_cli/soul/agent.py). Scope this finding to that implementation; it is not a guarantee for other Kimi clients or shared server modes. |
 | Factory Droid | A Task child's `SessionStart` (startup or resume) carries `calling_session_id`, naming the parent's `session_id` — or, for a grandchild, another tracked child's. A `SessionStart` without it is always a root. | **Verified** against a local capture (2026-10-06, droid 0.218.2): see [Sources](#sources) and [child agents](../status-lifecycle.md#child-agents). A reliable discriminator for same-process Droid sessions *without* that marker is still unestablished; do not infer process separation from the existence of a task ID alone. |
+| Devin CLI | Native `session_id` identifies a conversation (`prompt_id` identifies a turn). No complete child-hook contract is documented; same-process sessions stay independent. | **Documented** (2026-11-01; CLI 3000.11.234): see [Sources](#sources) and [Devin CLI](../hooks-and-adapters.md#devin-cli). Inherited Claude hooks are suppressed when Devin is the nearest recognized ancestor; child aggregation and live hook delivery remain unverified. |
+| Goose CLI | Native `session_id` identifies a conversation in foreground CLI (`goose session` / `goose run`); `acp`, `serve`, and `gateway`/`gw` share a process while standalone `goose serve` / `goosed` callbacks are ignored. | **Source-inspected** (v1.57.0, 2026-11-01): see [Sources](#sources) and [Goose CLI](../hooks-and-adapters.md#goose-cli). Desktop/serve support, complete subagent aggregation, and live turn/tool/session-end delivery remain unavailable or unverified. |
+| Copilot CLI | Root `session_id` (`sessionId` on `notification`) identifies each independent conversation, including `--acp` and `--host-environment`. Callbacks carrying `parent_agent_id` / `agent_type` (or camelCase equivalents) are suppressed as children; `agent_id` alone does not suppress a root. | **Documented** (2026-11-01; CLI 1.0.105): see [Sources](#sources) and [GitHub Copilot CLI](../hooks-and-adapters.md#github-copilot-cli). Inherited Claude hooks are suppressed when Copilot is the nearest recognized producer; child counts, full child lifecycle, and live hook delivery remain unavailable or unverified. |
+| Kilo CLI | Child sessions carry their own `sessionID` and `parentID`, aggregated under the root inside the standalone plugin (same tree model as OpenCode 1.x, with background-child hold enabled by default). | **Source-inspected** (v7.8.25, 2026-11-01): see [Kilo CLI source contract](#kilo-cli-source-contract) and [Kilo CLI](../hooks-and-adapters.md#kilo-cli). Isolated turn and disposal were observed live; live background-child settlement and shared-backend teardown remain unverified. |
 
 Preserving a marked child prevents it from replacing another conversation. For Codex and Droid
 it now does more than that: child activity is aggregated onto the parent's phase rather than
-only being kept from replacing it — see [child agents](../status-lifecycle.md#child-agents). Pi
-and OpenCode aggregate child and async-run activity inside their own adapters instead of the
+only being kept from replacing it — see [child agents](../status-lifecycle.md#child-agents). Pi,
+OpenCode, and Kilo aggregate child and async-run activity inside their own adapters instead of the
 shared ledger. Claude, Qwen and Kimi still get only the isolation half: a recognized child cannot
 replace the parent, but when parent and child hooks share one session ID a child's hook still
 overwrites the parent's phase. Claude alone also keeps its own `Stop` at `working` while

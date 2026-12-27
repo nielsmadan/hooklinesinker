@@ -25,7 +25,9 @@ This is the [shell example](../examples/README.md#cli-poll) and
 
 1. Start an HTTP listener bound to loopback. Hooklinesinker sends one `StatusEvent` as the JSON
    body of each `POST`. Respond with 2xx promptly and do slower work after acknowledging. For
-   non-loopback hosts, the sink URL must use HTTPS.
+   non-loopback hosts, the sink URL must use HTTPS. URLs containing `userinfo@` credentials are
+   rejected; avoid embedding secret tokens in query strings as well (sink URLs are stored in the
+   consumer registry and `sinks.json`, though URL errors are redacted).
 2. Register the URL (swap in your actual port and path):
 
    ```sh
@@ -115,8 +117,10 @@ A `sessions --json` response looks like this. Each webhook has the shape of one 
   have no terminal. Use the [tmux rules](status-lifecycle.md#ingest-and-identity) if you need to
   resolve a session to a particular tab or pane.
 
-Snapshots list live records oldest `observedAt` first. They filter out dead processes without
-removing their records; a later hook can still sweep and announce the removal to push consumers.
+Snapshots list live records oldest `observedAt` first, breaking same-second ties
+deterministically by `revision` (`ledgerId`, then `sequence`) and then `bindingId`. They filter
+out dead processes without removing their records; a later hook can still sweep and announce the
+removal to push consumers.
 
 ### Ordering updates
 
@@ -161,7 +165,33 @@ New optional fields don’t require a new protocol major. Rust’s `Agent` enum 
 protocol 1 adding agent values over time: upgrade your decoder or skip unknown agents before
 performing typed decoding. Use the CLI below the app boundary instead of reading private state
 files. Prompts, tool inputs and outputs, and transcript contents aren’t sent, but status can
-include paths, titles, and machine and terminal details. Register only endpoints you trust.
+include paths, titles, and machine and terminal details. Register only endpoints you trust, and
+avoid putting credentials or secret tokens in sink URLs.
+
+### Nested identity, problem, and CLI envelope schemas
+
+Nested optional identity objects inside `StatusEvent` (each field is `string | null`):
+
+- **`TerminalIdentity`** (`terminal`): `{ "sessionId", "terminalType", "kittyListenOn", "kittyPid" }`.
+- **`TmuxIdentity`** (`tmux`): `{ "pane", "sessionName", "socket" }` (`socket` defaults to `null` on older records).
+
+`problems` uses structured `HealthProblem` objects in `sessions --json`, and plain `string[]`
+in every other JSON envelope:
+
+- **`HealthProblem`** (`sessions --json` `problems[]`): `{ "observedAt": "<RFC3339 UTC>", "message": "<string>", "kind": { "type": "ingest" | "sweep" | "other" | "sinkFanout" } | { "type": "sink", "consumer": "<name>" } }`. Sink kinds are filtered out of `sessions --json` and reported by `doctor` instead.
+
+CLI `--json` envelopes and exit contracts (every envelope starts with `"protocol": 1`):
+
+| Command | Payload fields (besides `protocol`) | Exit code & stderr |
+|---|---|---|
+| `version --json` | `version: string` | Always `0`. |
+| `sessions --json` | `sessions: StatusEvent[]`, `problems: HealthProblem[]` | Always prints JSON and exits `0` (even on store open/read failure, reported in `problems`). Plain text prints `problem:` on stderr and exits `1` on open/read failure. |
+| `consumers --json` | `consumers: [{ name, protocol, capabilities, sink }]`, `problems: string[]` | Always prints JSON and exits `0` (store open/read failure reported in `problems`). Plain text exits `1` on open/read failure. |
+| `sessions reset --json` | `removed: number`, `problems: string[]` | Prints `problems` to stderr too; exits `1` if `problems` is non-empty, `0` otherwise. |
+| `sessions retain <id> --json` | `bindingId: string`, `retained: boolean`, `problems: string[]` | Prints `problems` to stderr; exits `0` when `retained` is `true`, `1` when refused or failed. |
+| `sessions refresh-tmux --socket PATH --json` | `socket: string`, `refreshed: number`, `problems: string[]` | Prints `problems` to stderr; exits `1` on empty socket, store open/read failure, or tmux lookup failure; exits `0` otherwise (including sink failures). |
+| `hooks status --agent AGENT --json` | `agent`, `state` (`missing \| installed \| drifted \| unsupported`), `path`, `entries: [{ event, groupIndex, command }]`, optional `reason` | Exits `0` with JSON on success; exits `1` with a stderr message (no JSON) on error reading status. |
+| `doctor --json` | `version: string`, `checks: [{ name, ok, detail }]`, `exitCode: 0 \| 1` | Exits with `exitCode` (`0` if every check is `ok`, `1` otherwise). Checks (11): `version`, `permissions`, `active_executable`, `active_version_target`, `consumer_parse_problems`, `hook_status`, `status_parse_problems`, `dead_records`, `last_sink_error`, `sink_state`, `ingest_problems`. |
 
 ## Reset for a consumer
 

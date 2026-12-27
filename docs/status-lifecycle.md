@@ -5,7 +5,7 @@ registered sinks. It has no daemon, event history, delivery queue, or retry work
 
 ## Ingest and identity
 
-The flow starts in [`run_ingest`](../src/main.rs), which delegates to
+The flow starts in [`run_ingest`](../src/app.rs), which delegates to
 [`handle_ingest`](../src/ingest.rs). That application layer normalizes the event and updates
 [`StatusStore`](../src/state.rs):
 
@@ -82,8 +82,11 @@ ledger transaction in `state.rs`:
 | Codex | Ordinary activity, including a root `source: fork`; `source: resume` reactivates | Any event carrying `agent_id` attaches to the root's tracked children instead of starting its own binding (only `SubagentStart` creates a new entry there); an `agent_id` with no known root starts a parallel binding that tracks that one child; app-server and legacy mcp-server modes stay independent |
 | Droid | Ordinary activity; `SessionStart source: resume` reactivates | A child `SessionStart` naming its parent's (or grandparent's) `calling_session_id` attaches to that root instead of starting its own session; distinct owner processes stay independent; ambiguous same-process sessions are retained conservatively |
 | Qwen | Ordinary activity, including `source: branch`; `source: resume` reactivates | ACP/serve modes and attributed `source_type`/`source_id` sessions stay independent |
-| Devin | Root prompt/start/stop boundaries update its own phase | Same-process conversations remain independent; `SessionEnd` removes only the named session |
+| Devin | `SessionStart source: resume` reactivates a retired binding; root prompt/start/stop boundaries update its own phase | Same-process conversations remain independent; `SessionEnd` removes only the named session |
+| Goose | Ordinary activity; `SessionStart` selects/reactivates a binding | `acp`, `serve`, and `gateway`/`gw` shared-process modes stay independent (standalone `goose serve`/`goosed` callbacks are ignored) |
+| Copilot | `SessionStart source: resume` reactivates an independent binding; activity updates its own phase | Same-process conversations (including `--acp` and `--host-environment`) remain independent; `SessionEnd` removes only the named session; marked child callbacks are ignored |
 | Cursor | Asynchronous `sessionStart` preserves a live phase; it cannot reactivate an ended binding | Conversations remain independent; `conversation_id` is stable across generations; resume in a new process gets a new binding; `sessionEnd` removes only the named binding |
+| Antigravity | Provisional: `SessionStart source: resume` reactivates an independent root; activity updates its own phase | Separate roots on one CLI process remain independent; child callbacks (`rootConversationId != conversationId`) are ignored |
 | Kimi | Ordinary activity; `SessionStart source: resume` reactivates | ACP, web and wire launch modes stay independent |
 | Pi | UI session activity, including new/fork; `session_start reason: resume` reactivates | Adapter suppresses contexts with `hasUI: false` |
 | OpenCode / Kilo | `tui.session.select` selects/reactivates an independent binding | Selection and activity never retire another conversation |
@@ -127,20 +130,25 @@ for them, including delayed startup, status, and end hooks, are discarded withou
 delivery. Explicit resume/selection reactivates them. Ingest sweeps discard markers after
 process exit without sending duplicate removals; reads never delete them.
 Parallel records sharing a long-lived host process expire after 24 hours without an update;
-the sweep emits one removal and prevents abandoned server sessions from accumulating forever.
+the sweep emits one removal for live records (and silently expires retired parallel records
+after 24 hours without emitting a duplicate removal), preventing abandoned server sessions
+from accumulating forever.
 A launcher can exempt one Codex or Antigravity root from that expiry; see [Retention](#retention).
 
 Lifecycle decisions follow ingest order. Native hooks provide no sequence number to
 distinguish a delayed resume from an intentional return, or an unseen delayed session
 from a new one. Parallel protection depends on observed native metadata and recognized
 launch mode. Pre-upgrade records without role metadata are treated as foreground except
-for OpenCode, whose legacy records remain independent. Existing `claudeParallel` and
+for OpenCode and Kilo, whose legacy records remain independent. Existing `claudeParallel` and
 `claudeRetired` markers are accepted on upgrade. Lifecycle markers remain private and do
 not change the consumer wire protocol.
 
 [`gather_environment`](../src/environment.rs) supplies optional navigation metadata.
-Native `cwd` overrides the event's session directory; environment probes use the
-hook process's directory. Missing metadata does not prevent a status update.
+Environment and Git probes use the effective hook directory (`effective_hook_cwd`, resolving
+native `cwd`, Goose `working_dir`, or Cursor/Devin project/workspace directories before falling
+back to the hook process's directory), or for OpenCode 2.x server events, the server session
+directory (`opencode_server_cwd`) without probing local terminal or tmux state. Missing metadata
+does not prevent a status update.
 
 ## Liveness and phase
 
@@ -156,7 +164,11 @@ Only ingest removes ledger records, apart from an explicit
 filter or count dead bindings without deleting them. The next ingest sweep
 removes each dead binding and emits an event named `swept`, with `running: false`
 and a fresh `observedAt`. Sweeping preserves the last phase, so consumers must
-honor `running: false` independently of phase.
+honor `running: false` independently of phase. When a superseded foreground
+binding is retired instead, its emitted `swept` event recomputes `phase` from
+`ownPhase` with all tracked children set `idle` and clears `activity.subagents`
+(for tracked-child agents) and `activity.tool` (when the resulting phase is no
+longer `working` or `permission`).
 
 Keeping deletion inside ingest preserves the removal event for push consumers.
 A poll between process exit and the next hook cannot consume that event. If no
@@ -259,7 +271,8 @@ Each agent sources child tracking differently:
   aggregate stays `working`, and what is forwarded is only the lower `activity.subagents`. A child that goes idle any other way (its
   `SessionEnd` when a task is killed, an `idle_prompt` `Notification`) releases the parent as
   before, since no wake follows it. Any event of the parent's own (the wake,
-  its `Stop`, `SessionStart`, `SessionEnd`) or its retirement clears `held`; other children's
+  its `Stop`, `SessionStart`, `SessionEnd`) or its retirement clears `held`; root
+  `PostToolUse` refreshes (`DetailKind::Refresh`) and other children's
   events do not, and a child's `permission` still outranks it. If the wake never comes, the
   parent reads `working` until its next own event. Codex completions do not wake the parent,
   so Codex never holds (`completion_wakes_root` in [`agents.rs`](../src/agents.rs)).
@@ -324,10 +337,11 @@ takes their details and keeps its phase, hold, children and retirement state, an
 reach consumers with the session's next forwarded event. An annotation for a binding with no
 live record changes nothing and creates no record, and one without a session ID is ignored.
 
-Droid's `PostToolUse` is a refresh: it changes details the same way, clearing the tool, but is
-forwarded when that changes the stored record. It keeps the session's phase, and a linked
-child's refresh keeps that child's phase and is forwarded as `child:PostToolUse`. A refresh
-with nothing to change, or for a binding with no live record, sends nothing.
+Droid's, Devin's, and Antigravity's `PostToolUse`, and Goose's and Copilot's `PostToolUse` and
+`PostToolUseFailure`, are refreshes: they change details the same way, clearing the tool, and
+are forwarded when that changes the stored record. Each keeps the session's phase (for Droid, a
+linked child's refresh keeps that child's phase and is forwarded as `child:PostToolUse`). A
+refresh with nothing to change, or for a binding with no live record, sends nothing.
 
 ## Reset
 
@@ -508,7 +522,9 @@ waits, consumer lookup, delivery, convergence and health recording all use its r
 time, and delivery stops 100 ms before it so the sink state and health writes still fit.
 Error reporting cannot restart a wait after the budget expires. Deliveries skipped for
 lack of budget are reported as health problems when the remaining time permits persistence.
-Stalled stdin or filesystem operations still rely on the host's outer timeout.
+Initial environment gathering (`gather_environment`) and process-table discovery
+(`SystemProcessLookup::new()`) run before the ledger/delivery stages outside that cooperative
+deadline; stalled stdin, probes, or filesystem operations rely on the host's outer timeout.
 The OpenCode 1.x, Kilo and Pi adapters retain at most 32 pending ingest calls. OpenCode 2.x
 waits for the hooks from one event to finish before consuming the next event, so a busy
 queue does not drop a turn increment or a deletion.
@@ -525,7 +541,8 @@ child, its opaque key digest and phase, alongside private status. Raw payloads a
 persisted or forwarded; tool inputs, outputs, prompts, task names/results, and
 `background_tasks[]` descriptions or commands do not enter status records, and a child's raw
 session or agent ID is never stored, only its digest. JSON errors report position without the
-offending value. A transcript path is metadata; ingest does not open the transcript.
+offending value, and sink URL and TOML parse errors are redacted so credentials or config values
+never enter `health.json` or stderr. A transcript path is metadata; ingest does not open the transcript.
 [Session details](#session-details) are read from named fields in a separate lenient pass and
 pass a sanitizer before they are stored; prompt text, tool input and output, message bodies and
 tool error text are never read.
@@ -534,11 +551,13 @@ Handled ingest failures exit zero and record health when the store is available;
 also prints the joined problem to stderr, which agent hosts ignore. An event name outside
 an agent's vocabulary is itself recorded, so a vocabulary change is visible rather than
 silent. Store-open and stdin-read failures return before normalization and sweeping.
-The health log retains at most 50 problems, and a repeat of an identical problem refreshes
-its entry instead of evicting the other 49. Each problem carries a `kind`. A `sink` failure
-identifies an individual consumer. `sinkFanout` covers consumer store open and lookup, retry state, and
-the delivery budget. The remaining kinds are `ingest`, `sweep`, and `other`. Records written
-before the field read back as `other`.
+The health log enforces independent 50-entry caps for sink failures (`sink`/`sinkFanout`) and
+non-sink problems (`ingest`/`sweep`/`other`), so a burst of sink failures cannot evict recent
+ingest or sweep diagnostics; a repeat of an identical `(kind, message)` problem refreshes its
+entry instead of consuming another slot. Each problem carries a `kind`. A `sink` failure
+identifies an individual consumer. `sinkFanout` covers consumer store open and lookup, retry state,
+the delivery budget, and post-delivery convergence failures. The remaining kinds are `ingest`,
+`sweep`, and `other`. Records written before the field read back as `other`.
 `observedAt` is parsed once, at deserialization, so an unparseable timestamp fails the
 health read and is reported rather than replaying forever as a current fault.
 `sessions --json` includes problems from the last ten minutes except `sink` and `sinkFanout`
@@ -549,6 +568,11 @@ Session envelopes retain valid records and report unreadable or malformed record
 `problems`; malformed health JSON is also reported, rather than treated as an empty log.
 Consumer lookup follows the same partial-read policy for sink delivery: valid sinks still
 receive events while damaged registrations produce health diagnostics.
+
+Unlike `revisions.json`, `health.json` and `sinks.json` hold only diagnostics and retry
+windows. If `doctor` reports either file as corrupt or unreadable, delete the damaged file
+under `$XDG_STATE_HOME/hooklinesinker/` (clearing the health log or sink backoff state; the
+next write recreates it cleanly) and re-run `doctor` to confirm recovery.
 
 [`tests/integration.rs`](../tests/integration.rs) covers identity, PID reuse,
 unverifiable records, empty-ID fanout, late hooks, resume, and fork isolation,
@@ -590,9 +614,10 @@ an actual inner Claude process and callbacks with unknown provenance retain Clau
 ## Antigravity provisional lifecycle
 
 The provisional hooks require a positive CLI ancestor, a path in the CLI transcript subtree,
-and an explicit self-root ID (`rootConversationId == conversationId`). Child or unclassified
-callbacks cannot create their own rows or update the root. Separate roots on one CLI process
-remain independent. A shared backend cannot keep a closed CLI session alive.
+and an explicit self-root ID (`rootConversationId == conversationId`). Child, unclassified,
+or malformed-JSON callbacks are dropped silently by the CLI-root prefilter (`antigravity_cli_root`)
+without recording health and cannot create their own rows or update the root. Separate roots on
+one CLI process remain independent. A shared backend cannot keep a closed CLI session alive.
 
 For a root, `SessionStart` reports idle, `PreInvocation` reports working without adding a user
 turn, and `PostToolUse` refreshes details. `Stop` reports idle only for boolean `fullyIdle: true`.

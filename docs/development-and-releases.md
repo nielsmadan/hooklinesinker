@@ -2,11 +2,19 @@
 
 ## Prepare and check the checkout
 
-Install Rust with rustfmt and Clippy, Just, Lefthook, Python 3.9+, and Node 22.12+ with npm.
+Install Rust with rustfmt and Clippy, Just, Lefthook, Python 3.9+, and Node 22.12+ with npm;
+also install [`curtains`](https://github.com/nielsmadan/curtaincall) if you cut releases (or
+want `pre-push` to record a passed check so `just release` can skip rerunning it; without
+`curtains`, `pre-push` runs `just check` directly).
 CI uses Node 24. [`just setup`](../Justfile) runs `cargo fetch --locked`, `npm ci`,
 `lefthook install`, then `just doctor`. Setup verifies prerequisites; it does not run tests.
-[`just doctor`](../scripts/doctor.sh) checks tools and installed Git hooks without installing
-anything. This is distinct from `hooklinesinker doctor`, which diagnoses an installation.
+[`just doctor`](../scripts/doctor.sh) checks those local tools (except `curtains`) and installed
+Git hooks without installing anything. This is distinct from `hooklinesinker doctor`, which
+diagnoses an installation.
+
+Repository agent instructions live in [`loadout/instructions/main.md`](../loadout/instructions/main.md)
+(configured by [`loadout/config.toml`](../loadout/config.toml)); in a fresh clone or worktree,
+run `loadout sync` if you want local `AGENTS.md` / `CLAUDE.md` files rendered.
 
 | Command | Coverage |
 |---|---|
@@ -17,16 +25,19 @@ anything. This is distinct from `hooklinesinker doctor`, which diagnoses an inst
 | `just lint` | Clippy for all targets/features with warnings denied, plus adapter lint. |
 | `just format` | Rust formatting. |
 
-The [Lefthook configuration](../lefthook.yml) checks formatting and Clippy for staged Rust changes;
-pre-push runs `just check` through `curtains run`, so pushing needs `curtains` on `PATH` and
-lets `just release` skip the check when the push already passed it. The
-[CI workflow](../.github/workflows/ci.yml) runs `just check` on pushes to `main` and pull
-requests and builds the four release targets; on pushes to `main` and manual dispatch it
-also uploads those binaries and runs `just check-dist`.
+The [Lefthook configuration](../lefthook.yml) runs `pre-commit` only when `.rs` files are
+staged: `rustfmt --edition 2024 --check` on the staged files and `cargo clippy --locked
+--all-targets --all-features -- -D warnings` across the crate (TypeScript and Python checks do
+not run at commit time). `pre-push` runs `just check` through `curtains run -- just check` when
+`curtains` is on `PATH`, and falls back to `just check` directly when it is not. The
+[CI workflow](../.github/workflows/ci.yml) runs `just check` on Linux, runs `cargo test --locked`
+and the Python script tests on macOS (`aarch64-apple-darwin`), and builds the four release
+targets on pushes to `main` and pull requests; on pushes to `main` and manual dispatch it also
+uploads those binaries and runs `just check-dist`.
 
 [`Cargo.toml`](../Cargo.toml) enables Clippy's nursery and pedantic groups with lower
-priority than individual overrides. `missing_errors_doc` and `must_use_candidate` are
-allowed for the internal library. Rust also forbids unsafe code and warns on unreachable
+priority than individual overrides. `missing_errors_doc`, `must_use_candidate`, and
+`redundant_pub_crate` are allowed for the internal library. Rust also forbids unsafe code and warns on unreachable
 public items. Scoped exceptions carry reasons at their use sites;
 new nursery suggestions should be checked for false positives before applying them.
 
@@ -41,6 +52,45 @@ adapters, whose host interfaces cover the methods they use and validate dynamic 
 [Node harness](../tests/adapters_harness.mjs) against stub hosts and a recording executable.
 Those tests emit `SKIP` and pass if Node is missing or older than 22.6. A green Cargo run on
 such a machine does not verify adapter behavior; the development-tool requirement is higher.
+
+## Codebase layout and adding an agent
+
+`src/` contains 25 Rust files (23 flat modules plus `src/hooks/{antigravity,direct}.rs`).
+[`Cargo.toml`](../Cargo.toml) sets `autotests = false`: `tests/cli.rs`, `tests/examples.rs`,
+and `tests/ts_adapters.rs` are declared integration targets, while `tests/integration.rs` and
+`tests/lifecycle.rs` are loaded via `#[path]` from `src/lib.rs` so they can test `pub(crate)`
+internals directly.
+
+| Module(s) | Responsibility |
+|---|---|
+| `main.rs`, `lib.rs`, `cli.rs`, `app.rs` | Binary entry point, module wiring, Clap CLI definition, subcommand dispatch, `doctor` |
+| `protocol.rs` | Public Protocol 1 wire types, `Agent`/`Phase`/`Capability` enums, CLI JSON envelopes |
+| `agents.rs`, `events.rs` | Per-agent cross-cutting profiles (`AgentProfile`), command-hook event tables, host timeouts |
+| `hooks.rs`, `hooks/{direct,antigravity}.rs` | Config discovery, ownership classification, JSON/TOML/TypeScript hook reconciliation |
+| `ingest.rs`, `normalize.rs`, `codex.rs` | Capped stdin read, ingest/refresh/reset orchestration, payload canonicalization & normalization, Codex title lookup |
+| `lifecycle.rs`, `details.rs`, `children.rs` | Session-role hints, tri-state detail merging/sanitization, tracked child aggregation |
+| `state.rs`, `revisions.rs`, `persistence.rs` | Status ledger, sweeps, retention, health log, monotonic revision clock, private atomic I/O & locks |
+| `processes.rs`, `environment.rs` | Ancestor/process-table discovery, liveness, tmux/terminal/Git/SSH environment probes |
+| `install.rs`, `consumers.rs`, `sinks.rs`, `paths.rs` | Shared versioned activation, declared executables, consumer registry, HTTP sink fan-out/backoff, XDG roots |
+
+When adding a new agent:
+
+1. **Wire & profile:** Add the variant to `Agent` (`Agent::ALL`, `as_str`) in `src/protocol.rs`,
+   define its command-hook events (if native) in `src/events.rs`, and add its `AgentProfile` in
+   `src/agents.rs`.
+2. **Hooks or adapter:** Add path resolution and backend wiring in `src/hooks.rs` (or a new
+   `src/hooks/` helper / `adapters/*.ts` template), preserving foreign handlers and unsupported
+   shapes.
+3. **Ingest & lifecycle:** Wire payload canonicalization, session details, and effective `cwd`
+   in `src/normalize.rs`, lifecycle/child rules in `src/lifecycle.rs`, and ancestor/shared-host
+   recognition in `src/processes.rs` and `src/ingest.rs`.
+4. **Tests:** Add unit tests alongside the new code plus end-to-end coverage in
+   `tests/integration.rs`, `tests/lifecycle.rs`, `tests/cli.rs`, and (for TypeScript adapters)
+   `tests/ts_adapters.rs`.
+5. **Docs:** Update `README.md`, [installation](installation.md),
+   [hooks and adapters](hooks-and-adapters.md), [status lifecycle](status-lifecycle.md),
+   [agent hook events](reference/agent-hook-events.md), and
+   [native validation](reference/agent-validation.md).
 
 ## Iterate on the active helper
 
@@ -72,8 +122,9 @@ attestation before executing or bundling them; see [release downloads](installat
 ## Prepare and publish a release
 
 Releases use [`curtains`](https://github.com/nielsmadan/curtaincall) 2.4 or later; install it
-first, as its README describes. Run from clean `main` with complete Git history, Git 2.45+, and Git
-credentials able to push. The fetched `origin/main` must be an ancestor of `HEAD`; local
+first, as its README describes. Run from clean `main` with complete Git history, Git 2.45+,
+configured Git commit/tag signing (`"sign": true` in [`scripts/release.json`](../scripts/release.json)),
+and Git credentials able to push. The fetched `origin/main` must be an ancestor of `HEAD`; local
 commits ahead of origin are allowed and included in the push, but curtains never fetches.
 Every `vMAJOR.MINOR.PATCH` tag must exist both locally and on origin and point to the same
 commit. Origin must use one matching fetch/push destination. Policy lives in
@@ -103,8 +154,8 @@ After confirmation, it rechecks the checkout and remote state. Then
 Cargo metadata to update `Cargo.lock` with the existing resolution, and curtains adds the
 release's entry to the top of `CHANGELOG.md`: the `feat`, `fix` and `perf` commits since the
 previous release, and breaking changes. `--dry-run` prints that entry; earlier entries are never
-rewritten. Curtains commits changed release files, creates an annotated tag and atomically pushes
-`main` and that tag.
+rewritten. Curtains creates a signed release commit and signed annotated tag, then atomically
+pushes `main` and that tag.
 It prints a tag-filtered Actions URL and returns after the push.
 The [tag workflow](../.github/workflows/release.yml) installs `curtains` with the
 `nielsmadan/curtaincall` action and runs `curtains ci validate-tag`, which requires an annotated

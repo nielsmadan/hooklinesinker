@@ -102,10 +102,14 @@ hooklinesinker sessions --json
    For example, Droid loads hooks at startup; Kimi needs CLI 0.32.0 or later for its events;
    Kilo skips external plugins under `--pure` or `KILO_PURE=true`; Goose can disable the plugin
    in its settings. See [hooks and adapters](hooks-and-adapters.md) for host-specific behavior.
-3. Check `doctor` for a broken active executable, invalid records, and sink failures. It exits
-   nonzero on a failing check. `dead_records` is a count, not a cleanup action. If a webhook
-   consumer is missing rows but `sessions --json` shows them, inspect `sink_state` in `doctor`
-   and have the consumer [re-register and poll](consumer-integration.md#subscribe-to-status-updates).
+3. Check `doctor` for a broken active executable, invalid records, recent non-sink health
+   problems, and sink status. It exits nonzero on a failing check. `sink_state` and
+   `last_sink_error` remain informational (`ok: true`) when a sink is failing, while unreadable
+   or corrupt `sinks.json` or `health.json` fails its check. `ingest_problems` surfaces recent
+   non-sink health problems (`ingest`, `sweep`, and `other`) from the last ten minutes.
+   `dead_records` is a count, not a cleanup action. If a webhook consumer is missing rows but
+   `sessions --json` shows them, inspect `sink_state` in `doctor` and have the consumer
+   [re-register and poll](consumer-integration.md#subscribe-to-status-updates).
 
 An exited agent doesn’t appear in the live snapshot. If the ledger instead has **incorrect**
 records, `hooklinesinker sessions reset` clears the ledger for **all** consumers, including
@@ -123,8 +127,13 @@ Removing one registration leaves the hooks and active binary in place if any oth
 remains. Removing the last consumer cleans up owned hooks (including hooks pointing at previously
 declared executables), the active symlink, and any executable declaration or history. Old
 versions, stored state, and any deployed executable are kept. Unreadable remaining
-registrations block shared cleanup, and a cleanup I/O error keeps the final registration so you can
-retry. Unrelated or unsupported configuration stays untouched.
+registrations block shared cleanup.
+
+During last-consumer cleanup, uninstall reports per-agent hook removal failures and remaining
+unsupported hooks as `problem:` warnings on stderr and finishes. An I/O error removing the
+active symlink, executable declaration, executable history, or final registration stops
+uninstall and keeps the final registration so you can retry. Unrelated or unsupported
+configuration stays untouched.
 
 `hooks uninstall --agent AGENT` removes only that agent’s owned hooks, but affects every
 consumer. `just uninstall` removes only Cargo’s installed copy and does not unregister a consumer.
@@ -159,15 +168,22 @@ For home-relative command spellings and foreign handlers, see
 
 The data root is `$XDG_DATA_HOME/hooklinesinker` (default `~/.local/share/hooklinesinker`), and
 state is in `$XDG_STATE_HOME/hooklinesinker` (default `~/.local/state/hooklinesinker`).
-Both roots have mode `0700`. Paths relative to these roots:
+Relative `XDG_DATA_HOME` or `XDG_STATE_HOME` values are rejected (`InvalidInput`). Both roots
+have mode `0700`, and `doctor`’s `permissions` check verifies `0700` on both. Paths relative to
+these roots:
 
 | Root | Path | Contents |
 |---|---|---|
 | Data | `bin/hooklinesinker` | Symlink to the active private binary |
 | Data | `versions/<version>/hooklinesinker` | Each retained version |
+| Data | `versions/<version>/protocol` | Protocol major marker for each retained version |
+| Data | `install.lock` | Lock serializing activation, declaration, and last-consumer cleanup |
 | State | `status/` | Latest record per binding |
+| State | `status.lock` | Lock serializing ledger, revision clock, health, and sink-state updates |
 | State | `consumers/` | Registered consumers |
+| State | `consumers.lock` | Lock serializing consumer registry reads and writes |
 | State | `health.json`, `sinks.json` | Recent problems and sink backoff |
+| State | `revisions.json`, `revisions.initialized` | Status revision clock and initialization marker |
 | State | `executable.json` | Active executable declaration, if set |
 | State | `executable-history.json` | Previously declared executable paths, if any |
 
@@ -189,9 +205,10 @@ If a package manager or deployment tool owns the binary, point the hooks at that
 `--executable PATH` checks that `PATH version --json` reports a compatible protocol major and
 matches any existing shared installation before registration. Relative paths are made absolute
 without resolving symlinks, so a deployer can repoint a stable path to an updated binary. Nothing
-is copied, and the private `bin/` symlink is left as it is. The binary, its symlink target, their
-parent directories, and the declaration must not be group- or world-writable; a sticky directory
-like `/tmp` is exempt from that directory check.
+is copied, and the private `bin/` symlink is left as it is. The binary, every symlink hop and
+target, all of their ancestor directories, and `executable.json` (plus its ancestors, verified
+before writing) must not be group- or world-writable; inside a sticky directory such as `/tmp`,
+the directory itself is exempt while entries must be owned by the current user or root.
 
 Later registrations preserve the declaration unless they specify `--no-executable`, which
 returns to the private installation (even if the declaration is unreadable, removing
@@ -199,8 +216,10 @@ returns to the private installation (even if the declaration is unreadable, remo
 another declared path or returning to the private copy records the superseded trusted path in
 `executable-history.json` first, so hooks naming an earlier declared executable still show as
 drifted and are replaced on `hooks install` or removed on uninstall—even if the old binary had a
-different basename or was removed—while unrelated handlers (including unregistered paths with the
-same basename) stay untouched. `doctor` reports the declared path (`active_executable`) and
+different basename or was removed. Standalone `hooklinesinker ingest --agent <AGENT> --event <EVENT>`
+commands at any other path whose basename is `hooklinesinker` also count as drift, while
+unrelated handlers and unregistered paths with other basenames stay untouched. `doctor` reports
+the declared path (`active_executable`) and
 version (`active_version_target`); the version probe has a five-second limit. A missing, unsafe,
 unresponsive, or protocol-incompatible declared binary fails `doctor` and `hooks install`
 (leaving existing hook files unchanged) rather than falling back to the private copy. When the

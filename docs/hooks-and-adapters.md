@@ -7,27 +7,27 @@ for activation, paths, and consumer lifetime.
 
 ## Configuration ownership
 
-Claude, Codex, Qwen, and Devin store event groups under a JSON `hooks` key. Droid's JSON
+Claude, Codex, Qwen, Devin, and Goose store event groups under a JSON `hooks` key. Droid's JSON
 root is the event map. Their installers preserve foreign groups and unrelated
 values. Reconciliation removes recognized command handlers, including legacy Juggler notify
 handlers, and installation adds fresh owned groups. Foreign handlers inside mixed groups
 retain their group metadata, including prompt, agent and unknown handler shapes.
-Ownership uses a command handler's canonical command, including agent and event; command-hook
+Ownership uses a command handler's canonical command, including agent and event. JSON and TOML
 backends also recognize a standalone `hooklinesinker` invocation at an old binary path, or an
 exact previously declared executable path recorded in `executable-history.json`, as drift.
 A JSON command whose binary word starts with `~/` or `$HOME/` and expands to the active
 binary is installed, not drifted, so a config manager that renders home-relative commands
 and hooklinesinker agree. This holds only for hosts that run hook commands through a POSIX
-shell (`HookTarget::accepts_home_relative_commands`): Claude and Codex, observed recording
-status from `~/` commands; Qwen, whose Unix hook runner spawns `bash -c`; and Droid, whose
-hooks documentation describes hooks as shell commands and shows a user hook with a `~/`
-redirect. Installation writes the absolute path for groups it adds, and leaves an event's
+shell (`HookTarget::accepts_home_relative_commands`) — all nine JSON command-hook hosts:
+Claude, Codex, Droid, Qwen, Devin, Goose, Copilot, Cursor, and Antigravity (not Kimi TOML or
+the TypeScript adapters). Installation writes the absolute path for groups it adds, and leaves an event's
 groups untouched when that event is already installed: its only owned handler is one group
 of the exact installed shape. [Decision 0005](decisions/0005-home-relative-ownership.md)
 records why.
 Drift and legacy matching require plain command words; shell wrappers, substitutions,
 redirections and compound commands are preserved as foreign. Status exposes only groups
-containing a single recognized command handler as owned.
+containing a single recognized command handler as owned (except Antigravity, whose status
+exposes owned handlers even inside mixed groups while still marking the event drifted).
 
 An unsupported hooks shape, including a non-array value under a managed event,
 produces `unsupported` without rewriting the file. Invalid JSON/TOML produces an
@@ -36,8 +36,10 @@ Juggler handlers, which status does not count. A reconciliation that changes som
 renders the document again, keeping key order and the file's mode but not its original
 whitespace, and replaces it atomically.
 
-Kimi uses TOML `[[hooks]]` entries. Its installer uses `toml_edit`, writes only
-`event`, `command`, and `timeout`, and removes only recognized command matches.
+Kimi uses TOML `[[hooks]]` entries. Its installer uses `toml_edit` and writes only
+`event`, `command`, and `timeout`. Installation replaces recognized commands for managed
+events, including commands at old binary paths. Uninstallation removes those same commands.
+Kimi requires the exact canonical command with an absolute path for `installed` status.
 It re-parses the rendered TOML before writing and the disk contents afterward.
 This protects a host where one malformed hook entry can invalidate the config;
 an unfamiliar `hooks` shape is left untouched. Foreign TOML content is retained.
@@ -59,9 +61,11 @@ the complete file with the generated content or its home-relative variant.
 
 Hook failures must let the agent continue. JSON/TOML registrations set host
 timeouts; Qwen expresses them in milliseconds, while the other command-hook
-hosts use seconds. Claude Code and Codex interrupts and Codex session end use three
-seconds. Codex includes the timeout in its trust computation. [`hooks.rs`](../src/hooks.rs) stores event timeouts as `Duration` and
-converts them to the host's units when rendering configuration.
+hosts use seconds. Claude Code and Codex `Interrupt` hooks and Codex `SessionEnd` use three
+seconds. Codex includes the timeout in its trust computation.
+[`events.rs`](../src/events.rs) stores event timeouts as `Duration`, and
+[`agents.rs`](../src/agents.rs) (`HookTarget::timeout_value`) converts them to the host's units
+when rendering configuration.
 
 Both TypeScript adapters spawn with argument arrays, discard child output, and
 resolve failures. Each invocation runs in its own process group and escalates from
@@ -86,9 +90,10 @@ Codex's `SubagentStart`/`SubagentStop` map to working/idle like any other event,
 have a visible effect through a root's tracked children — a subagent event with no known root
 starts a parallel binding that tracks that one child, so it still reports working, then idle. Claude's `Stop` stays `working` instead of
 settling `idle` when `background_tasks[]` still names a live subagent, workflow, teammate, MCP
-task, or cloud session; Claude's `SubagentStop` is ignored so a child finishing still cannot
-mark its still-working parent idle on its own. Qwen's `SessionDelete` is ignored because it
-names a different conversation.
+task, or cloud session; Claude's `SubagentStop` is left unsubscribed so a child finishing still
+cannot mark its still-working parent idle on its own. Qwen's `SessionDelete` is also left
+unsubscribed because it names a different conversation (invoking `ingest` directly with either
+unsubscribed event records an unrecognized-event diagnostic rather than silently ignoring it).
 
 ### Session details
 
@@ -106,8 +111,13 @@ only on `StopFailure`.
 | Droid | `permission_mode`, `tool_name` |
 | Qwen | `model`, `permission_mode`, `tool_name`, `StopFailure.error`, `Stop.context_usage` (a fraction, scaled to a percentage) |
 | Kimi | `model`, `session_title`, `tool_name`, `StopFailure.error_type`, `Interrupt` as problem `interrupted` |
+| Devin | `tool_name` |
+| Goose | `tool_name` |
+| Copilot | `tool_name` (or `toolName`) |
+| Antigravity | `modelName` (as `model`) |
 | Pi | the adapter's `model`, `effort`, `session_title`, `context_percent` and `problem` keys; a JSON `null` clears every one but `problem` |
 | OpenCode | On 2.x, a delivered user prompt in a root session increments `activity.turns` without changing the phase. On 1.x the count stays 0: a busy event can also be a retry or the end of a permission wait. |
+| Kilo | None; `activity.turns` stays 0 (same as OpenCode 1.x) |
 
 Codex's hook payload omits the session name. On each root hook, ingestion looks up the
 session ID in `$CODEX_HOME/session_index.jsonl` (default `~/.codex/session_index.jsonl`)
@@ -119,12 +129,14 @@ No transcript or prompt is read. See the upstream [index format](https://github.
 
 The tool is set by `PreToolUse` and `PermissionRequest` and cleared by `PostToolUse` and
 `PostToolUseFailure`. Each agent's [event table](../src/events.rs) declares these roles beside
-the phase. Droid's `PostToolUse` has no phase of its own: it refreshes the tool without changing
-the phase. [Turn counts](status-lifecycle.md#session-details) follow each agent's own turn or
-prompt-delivery event rather than changes to `working`.
+the phase. Droid's, Devin's, and Antigravity's `PostToolUse`, and Goose's and Copilot's
+`PostToolUse` and `PostToolUseFailure`, have no phase of their own: they refresh details
+(clearing the tool) without changing the phase. [Turn counts](status-lifecycle.md#session-details)
+follow each agent's own turn or prompt-delivery event rather than changes to `working`.
 Problems are snake_case tokens, so `RateLimitError` becomes `rate_limit_error`.
 
-Claude's `PostModelSwitch` (no matcher, five seconds) and Pi's `session_info_changed`,
+Claude's `PostModelSwitch` (no matcher, five seconds), Devin's `PostCompaction`, Kilo's
+`session.compacted` and `session.compaction.completed`, and Pi's `session_info_changed`,
 `model_select` and `thinking_level_select` annotate the ledger without changing phase and are not
 forwarded; the new value rides the next forwarded event. Claude Code ignores unknown hook names
 since 2.1.101, so older installs keep working, but `PostModelSwitch` only fires on 2.1.251 and
@@ -139,7 +151,9 @@ named above, but a new agent cannot silently omit one of these cross-cutting cho
 
 `hooks install --agent cursor` manages `~/.cursor/hooks.json`, using version 1
 direct command handlers. Each owned handler has `type: "command"`, a five-second
-`timeout`, and `failClosed: false`. The installer preserves foreign handlers and
+`timeout`, and `failClosed: false`. Home-relative (`~/` and `$HOME/`) binary spellings that
+expand to the active binary are recognized as installed alongside the generated absolute path.
+The installer preserves foreign handlers and
 other settings; duplicate handlers, changed matchers, timeouts and binary paths
 are drift. An owned handler may also carry `loop_limit: null`, which config managers that
 translate Claude hooks for Cursor write on every handler; any other `loop_limit` is drift. Unsupported versions, grouped handler shapes and ambiguous execution
@@ -246,7 +260,8 @@ rebuilding the binary and reinstalling the hook.
 
 An unmarked file at the generated path is foreign and remains untouched.
 Marked content that differs from the current template is drifted and can be
-reconciled; uninstall deletes it only when its marker matches this protocol.
+reconciled; both install and uninstall refuse a file marked for a different protocol version
+and any non-UTF-8 file (`unsupported`), leaving it untouched.
 The named legacy Juggler adapter files are also removed during reconciliation.
 
 ### OpenCode
@@ -262,7 +277,8 @@ suffix before invoking ingest. It forwards only ID and directory metadata, and s
 invocations to preserve arrival order. `tui.session.select` forwards explicit selection
 requests without retiring other conversations; ordinary TUI navigation is not visible to
 this backend plugin. Instance disposal emits deletion for every known session ID that was
-not already deleted.
+not already deleted (in OpenCode 1.x, `server.instance.disposed` runs through the ordinary
+32-item serial queue rather than Kilo's dedicated disposal callback).
 
 A child session — one whose `info.parentID` is set — is tracked under its root rather than
 reported under its own ID. The adapter follows `parentID` to the end of the chain to resolve a
@@ -277,8 +293,9 @@ the root reclaims a terminal row the stray had taken over before the stray's rem
 named by its `requestID` and, like `session.updated`, re-evaluates and (if changed) re-emits the
 root's tree phase; an idle-meaning event for the root while the tree is still working or waiting
 on permission re-emits the tree phase instead of forwarding idle. When background subagents are
-enabled in OpenCode's process (`OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS` set to `true`, `yes`,
-`on`, `1` or `y`, read once at plugin load), a child event that would take the root's queued
+enabled in OpenCode's process (`OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS`, or
+`OPENCODE_EXPERIMENTAL` when unset, set to `true`, `yes`, `on`, `1` or `y`, read once at plugin
+load), a child event that would take the root's queued
 phase from `working` to `idle` sends nothing and holds the root: OpenCode injects the finished
 child's result into the root as a new prompt right after, so idle would only flash. The default
 foreground mode never holds, because an aborted root's cancelled child can report idle after the
@@ -451,7 +468,8 @@ and detached backends produce no rows or terminal attribution. No transcript con
 
 A callback is recorded only when `rootConversationId` equals `conversationId`. Antigravity CLI
 started sending this field in [1.5.22](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.22).
-Child callbacks and payloads without a usable root ID are ignored, even when hook status says
+Child callbacks, malformed JSON, and payloads without a usable root ID are dropped silently
+before normalization without recording health, even when hook status says
 `installed`. Independent roots stay separate, even when they share a CLI process.
 
 The hook's current directory wins when it is inside a listed absolute workspace; otherwise the
@@ -470,7 +488,7 @@ still fails. No permission, compaction, session-end, or complete child state is 
 Kilo uses the same standalone TypeScript source as OpenCode. The installer renders a closed
 host configuration into `HOST_CONFIG`: agent name, native status mapping, background flag and
 default, compaction policy, and disposal callback policy. Neither installed plugin imports its
-sibling or an SDK at runtime. There is one exported plugin function.
+sibling or an SDK at runtime. The module exports `{ id: "hooklinesinker", server, setup }`.
 
 The installed path is `$KILO_CONFIG_DIR/plugins/hooklinesinker-kilo.ts`, otherwise
 `$XDG_CONFIG_HOME/kilo/plugins/hooklinesinker-kilo.ts`, otherwise

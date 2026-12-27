@@ -41,6 +41,7 @@ in `hooklinesinker sessions`.
 - [0006: Antigravity’s unreliable settlement hooks](decisions/0006-antigravity-hooks-cannot-establish-reliable-status.md)
 - [0007: Declared executables](decisions/0007-declared-active-executable.md)
 - [0008: Sink backoff](decisions/0008-sink-backoff.md)
+- [0009: Status revisions, retention, and tmux refresh](decisions/0009-status-revisions.md)
 
 Guides track current behavior. Decision records and dated test observations describe the
 conditions under which they were recorded.
