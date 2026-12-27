@@ -925,6 +925,254 @@ fn doctor_fails_when_the_declared_executable_is_gone() {
     assert!(check_detail(&checks, "active_version_target").contains("not usable"));
 }
 
+#[cfg(unix)]
+fn write_fake_cli_binary(path: &std::path::Path, version: &str, protocol: u16) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        format!("#!/bin/sh\necho '{{\"protocol\":{protocol},\"version\":\"{version}\"}}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_and_hooks_install_fail_after_declared_executable_drifts_to_protocol_2() {
+    let temp = unique_temp_dir("declared-drift-proto2");
+    let deployed = temp.join("opt/bin/hooklinesinker");
+    write_fake_cli_binary(&deployed, "1.8.0", 1);
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "rollout", "--executable"])
+        .arg(&deployed)
+        .assert()
+        .success();
+    hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "claude"])
+        .assert()
+        .success();
+
+    let claude_settings = temp.join("home/.claude/settings.json");
+    let original_hooks = std::fs::read_to_string(&claude_settings).unwrap();
+
+    write_fake_cli_binary(&deployed, "2.0.0", 2);
+
+    let (exit_code, checks) = doctor_checks(&temp);
+    assert_eq!(exit_code, 1, "{checks:?}");
+    let version_check = checks
+        .iter()
+        .find(|c| c["name"] == "active_version_target")
+        .unwrap();
+    assert_eq!(version_check["ok"], false, "{version_check:?}");
+    let detail = version_check["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("protocol 2") && detail.contains("incompatible with protocol 1"),
+        "{detail}"
+    );
+
+    let hooks_install = hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "claude"])
+        .output()
+        .unwrap();
+    assert_eq!(hooks_install.status.code(), Some(1), "{hooks_install:?}");
+    let stderr = String::from_utf8(hooks_install.stderr).unwrap();
+    assert!(
+        stderr.contains("protocol 2") && stderr.contains("incompatible with protocol 1"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&claude_settings).unwrap(),
+        original_hooks,
+        "refused hooks install must leave existing hook configuration unchanged"
+    );
+
+    let replacement = temp.join("opt/bin/hooklinesinker-v1");
+    write_fake_cli_binary(&replacement, "1.8.0", 1);
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "rollout", "--executable"])
+        .arg(&replacement)
+        .assert()
+        .success();
+    hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "claude"])
+        .assert()
+        .success();
+    let (repaired_exit, repaired_checks) = doctor_checks(&temp);
+    assert_eq!(repaired_exit, 0, "{repaired_checks:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn install_executable_refuses_existing_protocol_2_private_installation() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = unique_temp_dir("proto2-private-refuses-declare");
+    let data_root = temp.join("data/hooklinesinker");
+    let state_root = temp.join("hooklinesinker");
+    let version_dir = data_root.join("versions/2.0.0");
+    let bin_dir = data_root.join("bin");
+    let consumers_dir = state_root.join("consumers");
+    std::fs::create_dir_all(&version_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(&consumers_dir).unwrap();
+    std::fs::set_permissions(&data_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&consumers_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let private_target = version_dir.join("hooklinesinker");
+    write_fake_cli_binary(&private_target, "2.0.0", 2);
+    std::fs::write(version_dir.join("protocol"), "2").unwrap();
+    let private_link = bin_dir.join("hooklinesinker");
+    let link_target = PathBuf::from("../versions/2.0.0/hooklinesinker");
+    std::os::unix::fs::symlink(&link_target, &private_link).unwrap();
+
+    let proto2_consumer = consumers_dir.join("proto2.json");
+    let proto2_json = r#"{"name":"proto2","protocol":2,"capabilities":["status"]}"#;
+    std::fs::write(&proto2_consumer, proto2_json).unwrap();
+    std::fs::set_permissions(&proto2_consumer, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let proto1_candidate = temp.join("opt/bin/hooklinesinker-p1");
+    write_fake_cli_binary(&proto1_candidate, "1.8.0", 1);
+
+    let declare = hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "proto1", "--executable"])
+        .arg(&proto1_candidate)
+        .output()
+        .unwrap();
+    assert_eq!(declare.status.code(), Some(1), "{declare:?}");
+    let stderr = String::from_utf8(declare.stderr).unwrap();
+    assert!(
+        stderr.contains("candidate protocol 1 is incompatible with active protocol 2"),
+        "{stderr}"
+    );
+
+    assert_eq!(
+        std::fs::read_to_string(&proto2_consumer).unwrap(),
+        proto2_json
+    );
+    assert!(!consumers_dir.join("proto1.json").exists());
+    assert!(!state_root.join("executable.json").exists());
+    assert_eq!(std::fs::read_link(&private_link).unwrap(), link_target);
+    let active_probe = std::process::Command::new(&private_link)
+        .args(["version", "--json"])
+        .output()
+        .unwrap();
+    assert!(active_probe.status.success(), "{active_probe:?}");
+    let probed: Value = serde_json::from_slice(&active_probe.stdout).unwrap();
+    assert_eq!(probed["protocol"], 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn install_executable_and_no_executable_refuse_existing_protocol_2_declaration() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = unique_temp_dir("proto2-declaration-refuses-p1");
+    let state_root = temp.join("hooklinesinker");
+    let consumers_dir = state_root.join("consumers");
+    std::fs::create_dir_all(&consumers_dir).unwrap();
+    std::fs::set_permissions(&state_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&consumers_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let proto2_bin = temp.join("opt/bin/hooklinesinker-p2");
+    write_fake_cli_binary(&proto2_bin, "2.0.0", 2);
+    let declaration_path = state_root.join("executable.json");
+    let declaration_json = serde_json::json!({ "executable": proto2_bin }).to_string();
+    std::fs::write(&declaration_path, &declaration_json).unwrap();
+    std::fs::set_permissions(&declaration_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let proto2_consumer = consumers_dir.join("proto2.json");
+    let proto2_json = r#"{"name":"proto2","protocol":2,"capabilities":["status"]}"#;
+    std::fs::write(&proto2_consumer, proto2_json).unwrap();
+    std::fs::set_permissions(&proto2_consumer, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let proto1_bin = temp.join("opt/bin/hooklinesinker-p1");
+    write_fake_cli_binary(&proto1_bin, "1.8.0", 1);
+
+    for args in [
+        vec![
+            "install",
+            "--consumer",
+            "proto1",
+            "--executable",
+            proto1_bin.to_str().unwrap(),
+        ],
+        vec!["install", "--consumer", "proto1", "--no-executable"],
+    ] {
+        let output = hooklinesinker_isolated(&temp).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("candidate protocol 1 is incompatible with active protocol 2"),
+            "{args:?}: {stderr}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&declaration_path).unwrap(),
+        declaration_json
+    );
+    assert_eq!(
+        std::fs::read_to_string(&proto2_consumer).unwrap(),
+        proto2_json
+    );
+    assert!(!consumers_dir.join("proto1.json").exists());
+    assert!(!state_root.join("executable-history.json").exists());
+    assert!(
+        std::fs::symlink_metadata(temp.join("data/hooklinesinker/bin/hooklinesinker")).is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn install_executable_refuses_surviving_protocol_2_consumer_even_with_protocol_1_private_install() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = unique_temp_dir("proto1-private-surviving-proto2-consumer");
+    install_isolated(&temp);
+
+    let state_root = temp.join("hooklinesinker");
+    let consumers_dir = state_root.join("consumers");
+    let proto2_consumer = consumers_dir.join("proto2.json");
+    let proto2_json = r#"{"name":"proto2","protocol":2,"capabilities":["status"]}"#;
+    std::fs::write(&proto2_consumer, proto2_json).unwrap();
+    std::fs::set_permissions(&proto2_consumer, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let private_link = temp.join("data/hooklinesinker/bin/hooklinesinker");
+    let original_link_target = std::fs::read_link(&private_link).unwrap();
+    let proto1_bin = temp.join("opt/bin/hooklinesinker-p1");
+    write_fake_cli_binary(&proto1_bin, "1.8.0", 1);
+
+    for args in [
+        vec![
+            "install",
+            "--consumer",
+            "another",
+            "--executable",
+            proto1_bin.to_str().unwrap(),
+        ],
+        vec!["install", "--consumer", "another", "--no-executable"],
+    ] {
+        let output = hooklinesinker_isolated(&temp).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("candidate protocol 1 is incompatible with active protocol 2"),
+            "{args:?}: {stderr}"
+        );
+    }
+
+    assert!(!state_root.join("executable.json").exists());
+    assert!(!consumers_dir.join("another.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(&proto2_consumer).unwrap(),
+        proto2_json
+    );
+    assert!(consumers_dir.join("test.json").exists());
+    assert_eq!(
+        std::fs::read_link(&private_link).unwrap(),
+        original_link_target
+    );
+}
+
 #[test]
 fn install_without_a_sink_registers_a_pull_only_consumer() {
     let temp = unique_temp_dir("install-no-sink");

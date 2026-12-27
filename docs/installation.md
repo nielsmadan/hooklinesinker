@@ -186,25 +186,28 @@ If a package manager or deployment tool owns the binary, point the hooks at that
 /opt/bin/hooklinesinker hooks install --agent claude
 ```
 
-`--executable PATH` checks that `PATH version --json` reports a compatible protocol major before
-registration. Relative paths are made absolute without resolving symlinks, so a deployer can
-repoint a stable path to an updated binary. Nothing is copied, and the private `bin/` symlink is
-left as it is. The binary, its symlink target, their parent directories, and the declaration
-must not be group- or world-writable; a sticky directory like `/tmp` is exempt from that
-directory check.
+`--executable PATH` checks that `PATH version --json` reports a compatible protocol major and
+matches any existing shared installation before registration. Relative paths are made absolute
+without resolving symlinks, so a deployer can repoint a stable path to an updated binary. Nothing
+is copied, and the private `bin/` symlink is left as it is. The binary, its symlink target, their
+parent directories, and the declaration must not be group- or world-writable; a sticky directory
+like `/tmp` is exempt from that directory check.
 
 Later registrations preserve the declaration unless they specify `--no-executable`, which
-returns to the private installation even if the declaration is unreadable (removing
-`executable.json`). Switching to another declared path or returning to the private copy records
-the superseded trusted path in `executable-history.json` first, so hooks naming an earlier
-declared executable still show as drifted and are replaced on `hooks install` or removed on
-uninstall—even if the old binary had a different basename or was removed—while unrelated handlers
-(including unregistered paths with the same basename) stay untouched. `doctor` reports the
-declared path
-(`active_executable`) and version (`active_version_target`); the version probe has a five-second
-limit. A missing, unsafe, or unresponsive declared binary fails verification rather than falling
-back to the private copy. With a declaration in place, private `bin/` and `versions/` can be removed.
-See [decision 0007](decisions/0007-declared-active-executable.md).
+returns to the private installation (even if the declaration is unreadable, removing
+`executable.json`) when the shared installation is on the CLI’s protocol major. Switching to
+another declared path or returning to the private copy records the superseded trusted path in
+`executable-history.json` first, so hooks naming an earlier declared executable still show as
+drifted and are replaced on `hooks install` or removed on uninstall—even if the old binary had a
+different basename or was removed—while unrelated handlers (including unregistered paths with the
+same basename) stay untouched. `doctor` reports the declared path (`active_executable`) and
+version (`active_version_target`); the version probe has a five-second limit. A missing, unsafe,
+unresponsive, or protocol-incompatible declared binary fails `doctor` and `hooks install`
+(leaving existing hook files unchanged) rather than falling back to the private copy. When the
+shared installation is still on the CLI’s protocol major, re-running `install` with a compatible
+`--executable PATH` or `--no-executable` repairs a missing, broken, or repointed declaration. With
+a declaration in place, private `bin/` and `versions/` can be removed. See
+[decision 0007](decisions/0007-declared-active-executable.md).
 
 ## Change protocol major
 

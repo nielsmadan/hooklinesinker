@@ -215,6 +215,14 @@ impl Installer {
         Ok(HookExecutables { active, prior })
     }
 
+    fn has_declaration(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(&self.declaration_path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn declared_executable(&self) -> io::Result<Option<PathBuf>> {
         let Some(declaration) = read_json_file::<Declaration>(&self.declaration_path)? else {
             return Ok(None);
@@ -388,9 +396,6 @@ impl Installer {
         match self.active_version()? {
             None => self.activate(candidate),
             Some(active) => {
-                if !self.active_binary_is_usable(&active) {
-                    return self.activate(candidate);
-                }
                 if candidate.protocol_major != active.protocol_major {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -399,6 +404,9 @@ impl Installer {
                             candidate.protocol_major, active.protocol_major
                         ),
                     ));
+                }
+                if !self.active_binary_is_usable(&active) {
+                    return self.activate(candidate);
                 }
                 if candidate.version > active.version {
                     self.activate(candidate)
@@ -453,20 +461,73 @@ impl Installer {
         let current_exe = std::env::current_exe()?;
         let candidate = Candidate::current(current_exe)?;
         let _guard = self.lock()?;
-        let installed = self.select_executable_locked(&candidate, executable)?;
+        let installed = self.select_executable_locked(&candidate, executable, Some(consumers))?;
         consumers.register(consumer)?;
         Ok(installed)
+    }
+
+    fn ensure_compatible_shared_installation(
+        &self,
+        candidate: &Candidate,
+        executable: &ExecutableChoice,
+        consumers: Option<&ConsumerStore>,
+    ) -> io::Result<()> {
+        if !self.has_declaration()? {
+            if let Some(active) = self.active_version()? {
+                if active.protocol_major != candidate.protocol_major {
+                    return Err(incompatible_protocol_error(
+                        candidate.protocol_major,
+                        active.protocol_major,
+                    ));
+                }
+                if matches!(executable, ExecutableChoice::Keep) {
+                    // Ordinary private installs establish the shared major without locking consumers.lock.
+                    return Ok(());
+                }
+            }
+            return check_registered_consumer_protocols(candidate.protocol_major, consumers)
+                .map(|_| ());
+        }
+
+        let has_consumers =
+            check_registered_consumer_protocols(candidate.protocol_major, consumers)?;
+        if !has_consumers
+            && let Ok(Some(path)) = self.declared_executable()
+            && let Ok(installed) = probe_declared(&path)
+            && installed.protocol_major != candidate.protocol_major
+        {
+            return Err(incompatible_protocol_error(
+                candidate.protocol_major,
+                installed.protocol_major,
+            ));
+        }
+        Ok(())
     }
 
     fn select_executable_locked(
         &self,
         candidate: &Candidate,
         executable: &ExecutableChoice,
+        consumers: Option<&ConsumerStore>,
     ) -> io::Result<InstalledVersion> {
+        self.ensure_compatible_shared_installation(candidate, executable, consumers)?;
         match executable {
             ExecutableChoice::Declare(path) => self.declare_locked(path, candidate.protocol_major),
             ExecutableChoice::Private => {
-                let installed = self.install_candidate_locked(candidate)?;
+                let installed = if self.has_declaration()? {
+                    match self.active_version()? {
+                        Some(active)
+                            if active.protocol_major == candidate.protocol_major
+                                && self.active_binary_is_usable(&active)
+                                && candidate.version <= active.version =>
+                        {
+                            self.private_installed(active.version_str, active.protocol_major)
+                        }
+                        _ => self.activate(candidate)?,
+                    }
+                } else {
+                    self.install_candidate_locked(candidate)?
+                };
                 if let Ok(Some(previous)) = self.declared_executable() {
                     self.record_prior_executable(&previous)?;
                 }
@@ -569,6 +630,32 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
         }
     }
     true
+}
+
+fn incompatible_protocol_error(candidate_protocol: u16, active_protocol: u16) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "candidate protocol {candidate_protocol} is incompatible with active protocol {active_protocol}"
+        ),
+    )
+}
+
+fn check_registered_consumer_protocols(
+    candidate_protocol: u16,
+    consumers: Option<&ConsumerStore>,
+) -> io::Result<bool> {
+    let Some(consumers) = consumers else {
+        return Ok(false);
+    };
+    let protocols = consumers.registered_protocols()?;
+    if let Some(&protocol) = protocols
+        .iter()
+        .find(|&&protocol| protocol != candidate_protocol)
+    {
+        return Err(incompatible_protocol_error(candidate_protocol, protocol));
+    }
+    Ok(!protocols.is_empty())
 }
 
 fn compatible_declared(path: &Path, protocol_major: u16) -> io::Result<InstalledVersion> {
@@ -814,6 +901,7 @@ mod tests {
         install.select_executable_locked(
             &candidate("0.1.0", 1),
             &ExecutableChoice::Declare(path.to_path_buf()),
+            None,
         )
     }
 
@@ -863,7 +951,7 @@ mod tests {
         declare(&install, &deployed).unwrap();
 
         let installed = install
-            .select_executable_locked(&candidate("9.0.0", 1), &ExecutableChoice::Keep)
+            .select_executable_locked(&candidate("9.0.0", 1), &ExecutableChoice::Keep, None)
             .unwrap();
 
         assert_eq!(installed.executable, deployed);
@@ -877,7 +965,7 @@ mod tests {
         declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
 
         let installed = install
-            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private)
+            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private, None)
             .unwrap();
 
         assert_eq!(installed.active_version, "0.3.0");
@@ -922,7 +1010,7 @@ mod tests {
 
         assert!(error.to_string().contains("not usable"), "{error}");
         let refused = install
-            .select_executable_locked(&candidate("9.0.0", 1), &ExecutableChoice::Keep)
+            .select_executable_locked(&candidate("9.0.0", 1), &ExecutableChoice::Keep, None)
             .unwrap_err();
         assert!(refused.to_string().contains("not usable"), "{refused}");
     }
@@ -966,7 +1054,7 @@ mod tests {
             .install(Agent::Kimi)
             .unwrap();
         install
-            .select_executable_locked(&candidate("0.2.0", 1), &ExecutableChoice::Private)
+            .select_executable_locked(&candidate("0.2.0", 1), &ExecutableChoice::Private, None)
             .unwrap();
         let hooks = hook_manager_in(&base, &install);
 
@@ -1079,6 +1167,230 @@ mod tests {
         declare(&install, &deployed_binary("2.0.0", 2)).unwrap_err();
 
         assert_eq!(install.active_executable().unwrap().path, first);
+    }
+
+    #[test]
+    fn declaring_an_executable_refuses_an_existing_incompatible_private_installation() {
+        let install = installation_with_active("2.0.0", 2);
+        let compatible = deployed_binary("1.6.0", 1);
+
+        let error = declare(&install, &compatible).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("candidate protocol 1 is incompatible with active protocol 2"),
+            "{error}"
+        );
+        assert!(!install.has_declaration().unwrap());
+        assert_eq!(
+            install.active_executable().unwrap(),
+            ActiveExecutable {
+                path: install.private_binary_path(),
+                source: ExecutableSource::Private,
+            }
+        );
+        assert_eq!(
+            install
+                .active_version_summary()
+                .unwrap()
+                .unwrap()
+                .protocol_major,
+            2
+        );
+    }
+
+    #[test]
+    fn declaring_or_switching_to_private_refuses_an_existing_incompatible_declaration() {
+        let install = installation();
+        let proto2 = deployed_binary("2.0.0", 2);
+        install
+            .select_executable_locked(
+                &candidate("2.0.0", 2),
+                &ExecutableChoice::Declare(proto2.clone()),
+                None,
+            )
+            .unwrap();
+
+        let declare_err = declare(&install, &deployed_binary("1.6.0", 1)).unwrap_err();
+        let private_err = install
+            .select_executable_locked(&candidate("1.6.0", 1), &ExecutableChoice::Private, None)
+            .unwrap_err();
+
+        assert!(
+            declare_err
+                .to_string()
+                .contains("candidate protocol 1 is incompatible with active protocol 2"),
+            "{declare_err}"
+        );
+        assert!(
+            private_err
+                .to_string()
+                .contains("candidate protocol 1 is incompatible with active protocol 2"),
+            "{private_err}"
+        );
+        assert_eq!(
+            install.active_executable().unwrap(),
+            ActiveExecutable {
+                path: proto2,
+                source: ExecutableSource::Declared,
+            }
+        );
+        assert!(fs::symlink_metadata(install.private_binary_path()).is_err());
+    }
+
+    #[test]
+    fn inactive_private_copy_is_not_mistaken_for_the_declared_executable() {
+        let install = installation_with_active("2.0.0", 2);
+        let first = deployed_binary("1.6.0", 1);
+        let second = deployed_binary("1.7.0", 1);
+        install.write_declaration(&first).unwrap();
+        let consumers = ConsumerStore::open(temp_root("consumers-inactive-private")).unwrap();
+        consumers
+            .register(&Consumer {
+                name: "rollout".into(),
+                protocol: 1,
+                capabilities: vec![Capability::Status],
+                sink: None,
+            })
+            .unwrap();
+
+        let installed = install
+            .select_executable_locked(
+                &candidate("1.7.0", 1),
+                &ExecutableChoice::Declare(second.clone()),
+                Some(&consumers),
+            )
+            .unwrap();
+
+        assert_eq!(installed.executable, second);
+        assert_eq!(install.active_executable().unwrap().path, second);
+
+        let private = install
+            .select_executable_locked(
+                &candidate("1.7.0", 1),
+                &ExecutableChoice::Private,
+                Some(&consumers),
+            )
+            .unwrap();
+
+        assert_eq!(private.active_version, "1.7.0");
+        assert_eq!(private.protocol_major, 1);
+        assert_eq!(
+            install.active_executable().unwrap(),
+            ActiveExecutable {
+                path: install.private_binary_path(),
+                source: ExecutableSource::Private,
+            }
+        );
+        assert_eq!(
+            install.hook_executables().unwrap().prior,
+            vec![first, second]
+        );
+    }
+
+    #[test]
+    fn compatible_declaration_repairs_missing_broken_and_repointed_declarations() {
+        for mode in ["missing", "broken", "repointed"] {
+            let install = installation();
+            let state_root = temp_root(&format!("repair-{mode}"));
+            let consumers = ConsumerStore::open(&state_root).unwrap();
+            let consumer = Consumer {
+                name: "rollout".into(),
+                protocol: 1,
+                capabilities: vec![Capability::Status],
+                sink: None,
+            };
+            let initial = deployed_binary("1.6.0", 1);
+            install
+                .install_current(
+                    &consumers,
+                    &consumer,
+                    &ExecutableChoice::Declare(initial.clone()),
+                )
+                .unwrap();
+
+            match mode {
+                "missing" => fs::remove_file(&initial).unwrap(),
+                "broken" => {
+                    fs::write(&initial, "#!/bin/sh\nexit 3\n").unwrap();
+                    set_mode(&initial, 0o755);
+                }
+                "repointed" => {
+                    fs::write(
+                        &initial,
+                        "#!/bin/sh\necho '{\"protocol\":2,\"version\":\"2.0.0\"}'\n",
+                    )
+                    .unwrap();
+                    set_mode(&initial, 0o755);
+                }
+                _ => unreachable!(),
+            }
+
+            let replacement = deployed_binary("1.8.0", 1);
+            let repaired = install
+                .install_current(
+                    &consumers,
+                    &consumer,
+                    &ExecutableChoice::Declare(replacement.clone()),
+                )
+                .unwrap();
+
+            assert_eq!(repaired.executable, replacement, "{mode}");
+            assert_eq!(
+                install.active_executable().unwrap().path,
+                replacement,
+                "{mode}"
+            );
+        }
+    }
+
+    #[test]
+    fn registered_incompatible_consumer_blocks_declaration_and_private_switch() {
+        let install = installation();
+        let state_root = temp_root("consumers-proto2-block");
+        let consumers = ConsumerStore::open(&state_root).unwrap();
+        let proto2_consumer = state_root.join("consumers/proto2.json");
+        fs::write(
+            &proto2_consumer,
+            r#"{"name":"proto2","protocol":2,"capabilities":["status"]}"#,
+        )
+        .unwrap();
+        let proto1_consumer = Consumer {
+            name: "proto1".into(),
+            protocol: 1,
+            capabilities: vec![Capability::Status],
+            sink: None,
+        };
+        let compatible = deployed_binary("1.8.0", 1);
+
+        let declare_err = install
+            .install_current(
+                &consumers,
+                &proto1_consumer,
+                &ExecutableChoice::Declare(compatible),
+            )
+            .unwrap_err();
+        let private_err = install
+            .install_current(&consumers, &proto1_consumer, &ExecutableChoice::Private)
+            .unwrap_err();
+
+        assert!(
+            declare_err
+                .to_string()
+                .contains("candidate protocol 1 is incompatible with active protocol 2"),
+            "{declare_err}"
+        );
+        assert!(
+            private_err
+                .to_string()
+                .contains("candidate protocol 1 is incompatible with active protocol 2"),
+            "{private_err}"
+        );
+        assert!(proto2_consumer.exists());
+        assert!(!state_root.join("consumers/proto1.json").exists());
+        assert!(!install.has_declaration().unwrap());
+        assert!(fs::symlink_metadata(install.private_binary_path()).is_err());
     }
 
     #[test]
@@ -1203,7 +1515,7 @@ mod tests {
             .unwrap();
 
         install
-            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private)
+            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private, None)
             .unwrap();
 
         assert!(
@@ -1329,7 +1641,7 @@ mod tests {
 
         fs::write(&install.declaration_path, "{").unwrap();
         let installed = install
-            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private)
+            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private, None)
             .unwrap();
 
         assert_eq!(installed.active_version, "0.3.0");

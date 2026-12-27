@@ -529,10 +529,20 @@ fn run_hooks(command: HooksCommand) {
 fn run_hooks_install(agent: Agent) {
     let result = (|| -> io::Result<HookStatus> {
         let installer = open_installer()?;
-        if installer.active_version_summary()?.is_none() {
+        let Some(active) = installer.active_version_summary()? else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no active hooklinesinker installation; run install --consumer NAME first",
+            ));
+        };
+        if active.protocol_major != PROTOCOL_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "active executable {} speaks protocol {}, incompatible with protocol {PROTOCOL_VERSION}",
+                    active.executable.display(),
+                    active.protocol_major
+                ),
             ));
         }
         let hooks = hook_manager(&installer)?.with_native_hook_support(agent);
@@ -890,6 +900,14 @@ fn doctor_active_executable() -> DoctorCheck {
 
 fn doctor_active_version() -> DoctorCheck {
     match open_installer().and_then(|i| i.active_version_summary()) {
+        Ok(Some(installed)) if installed.protocol_major != PROTOCOL_VERSION => DoctorCheck {
+            name: "active_version_target".to_string(),
+            ok: false,
+            detail: format!(
+                "v{} (protocol {}, incompatible with protocol {PROTOCOL_VERSION})",
+                installed.active_version, installed.protocol_major
+            ),
+        },
         Ok(Some(installed)) => DoctorCheck {
             name: "active_version_target".to_string(),
             ok: true,
