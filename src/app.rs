@@ -108,21 +108,27 @@ fn run_ingest(agent: Agent, event: &str) {
 }
 
 fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
-    let Ok(state_root) = paths::state_root() else {
-        return;
+    let state_root = match paths::state_root() {
+        Ok(state_root) => state_root,
+        Err(e) => {
+            eprintln!("ingest problem: invalid state root: {e}");
+            return;
+        }
     };
-    let Ok(store) = StatusStore::open(&state_root) else {
-        return;
+    let store = match StatusStore::open(&state_root) {
+        Ok(store) => store.with_deadline(deadline),
+        Err(e) => {
+            eprintln!("ingest problem: failed to open state store: {e}");
+            return;
+        }
     };
-    let store = store.with_deadline(deadline);
 
     let input = match ingest::read_capped(&mut io::stdin(), 1_048_576) {
         Ok(input) => input,
         Err(e) => {
-            let _ = store.record_health(HealthProblem::new(
-                HealthKind::Ingest,
-                format!("stdin read failed: {e}"),
-            ));
+            let message = format!("stdin read failed: {e}");
+            let _ = store.record_health(HealthProblem::new(HealthKind::Ingest, message.clone()));
+            eprintln!("ingest problem: {message}");
             return;
         }
     };
@@ -188,11 +194,24 @@ pub(crate) fn sessions_response(
 }
 
 fn run_sessions(json: bool) {
-    // A read that answered exits 0 even when the health log carries problems; only an
-    // unreadable store means the query itself failed.
+    // JSON always prints the envelope and exits 0, even on store open/read failure; plain text
+    // exits 0 when the store was read (even with health problems) and exits 1 if opening or
+    // reading failed.
     let mut answered = true;
     let envelope = match paths::state_root().and_then(StatusStore::open) {
-        Ok(store) => store.sessions_envelope(&SystemProcessLiveness),
+        Ok(store) => match store.read_sessions_envelope(&SystemProcessLiveness) {
+            Ok(envelope) => envelope,
+            Err(e) => {
+                answered = false;
+                SessionsEnvelope {
+                    sessions: Vec::new(),
+                    problems: vec![HealthProblem::new(
+                        HealthKind::Other,
+                        format!("failed to read running sessions: {e}"),
+                    )],
+                }
+            }
+        },
         Err(e) => {
             answered = false;
             SessionsEnvelope {
@@ -208,17 +227,19 @@ fn run_sessions(json: bool) {
         print_json(&sessions_response(envelope, &SystemEnv));
         return;
     }
-    if envelope.sessions.is_empty() {
-        stdoutln!("no running sessions");
-    } else {
-        for session in envelope.sessions {
-            stdoutln!(
-                "{}\t{}\t{}\t{}",
-                session.agent.as_str(),
-                session.session.id,
-                session.phase.as_str(),
-                session.session.cwd
-            );
+    if answered {
+        if envelope.sessions.is_empty() {
+            stdoutln!("no running sessions");
+        } else {
+            for session in envelope.sessions {
+                stdoutln!(
+                    "{}\t{}\t{}\t{}",
+                    session.agent.as_str(),
+                    session.session.id,
+                    session.phase.as_str(),
+                    session.session.cwd
+                );
+            }
         }
     }
     for problem in &envelope.problems {
@@ -420,22 +441,24 @@ fn run_consumers(json: bool) {
         });
         return;
     }
-    if consumers.is_empty() {
-        stdoutln!("no registered consumers");
-    } else {
-        for consumer in consumers {
-            let sink = consumer.sink.as_deref().unwrap_or("poll");
-            stdoutln!(
-                "{}\tprotocol {}\t{}\t{sink}",
-                consumer.name,
-                consumer.protocol,
-                consumer
-                    .capabilities
-                    .iter()
-                    .map(|capability| capability.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
+    if answered {
+        if consumers.is_empty() {
+            stdoutln!("no registered consumers");
+        } else {
+            for consumer in consumers {
+                let sink = consumer.sink.as_deref().unwrap_or("poll");
+                stdoutln!(
+                    "{}\tprotocol {}\t{}\t{sink}",
+                    consumer.name,
+                    consumer.protocol,
+                    consumer
+                        .capabilities
+                        .iter()
+                        .map(|capability| capability.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+            }
         }
     }
     for problem in &problems {
@@ -662,7 +685,12 @@ fn parse_problems_check<T>(
 }
 
 fn run_doctor(json: bool) {
-    let (permissions, status_store, consumer_store) = open_doctor_stores();
+    let DoctorStores {
+        permissions,
+        status_store,
+        consumer_store,
+        installer,
+    } = open_doctor_stores();
     let checks = vec![
         DoctorCheck {
             name: "version".to_string(),
@@ -674,15 +702,15 @@ fn run_doctor(json: bool) {
             ),
         },
         permissions,
-        doctor_active_executable(),
-        doctor_active_version(),
+        doctor_active_executable(&installer),
+        doctor_active_version(&installer),
         parse_problems_check(
             "consumer_parse_problems",
             "consumer store",
             consumer_store.as_ref().map_err(ToString::to_string),
             ConsumerStore::parse_problems,
         ),
-        doctor_hook_status(),
+        doctor_hook_status(&installer),
         parse_problems_check(
             "status_parse_problems",
             "status store",
@@ -733,65 +761,135 @@ fn write_stdout(args: std::fmt::Arguments<'_>) {
     }
 }
 
-fn open_doctor_stores() -> (
-    DoctorCheck,
-    io::Result<StatusStore>,
-    io::Result<ConsumerStore>,
-) {
-    match paths::state_root() {
+struct DoctorStores {
+    permissions: DoctorCheck,
+    status_store: io::Result<StatusStore>,
+    consumer_store: io::Result<ConsumerStore>,
+    installer: io::Result<Installer>,
+}
+
+fn open_doctor_stores() -> DoctorStores {
+    let state_root = paths::state_root();
+    let data_root = paths::data_root();
+    let permissions = permissions_check(&state_root, &data_root);
+
+    let (status_store, consumer_store) = match &state_root {
         Ok(state_root) => (
-            permissions_check(&state_root),
-            StatusStore::open(&state_root),
-            ConsumerStore::open(&state_root),
+            StatusStore::open(state_root),
+            ConsumerStore::open(state_root),
         ),
         Err(e) => {
             let detail = format!("invalid state root: {e}");
             (
-                DoctorCheck {
-                    name: "permissions".to_string(),
-                    ok: false,
-                    detail: detail.clone(),
-                },
                 Err(io::Error::new(io::ErrorKind::InvalidInput, detail.clone())),
                 Err(io::Error::new(io::ErrorKind::InvalidInput, detail)),
             )
         }
+    };
+
+    let installer = match (data_root, state_root) {
+        (Ok(data), Ok(state)) => Installer::open(InstallRoots { data, state }),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    };
+
+    DoctorStores {
+        permissions,
+        status_store,
+        consumer_store,
+        installer,
     }
 }
 
 #[cfg(unix)]
-fn permissions_check(root: &std::path::Path) -> DoctorCheck {
+fn check_private_root_permissions(root: &std::path::Path) -> (bool, String) {
     use std::os::unix::fs::PermissionsExt;
-    match std::fs::metadata(root) {
-        Ok(metadata) if metadata.permissions().mode() & 0o777 == 0o700 => DoctorCheck {
-            name: "permissions".to_string(),
-            ok: true,
-            detail: format!("{} is 0700", root.display()),
-        },
-        Ok(metadata) => DoctorCheck {
-            name: "permissions".to_string(),
-            ok: false,
-            detail: format!(
+    match std::fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.file_type().is_symlink() => (
+            false,
+            format!("{} is a symlink, expected a 0700 directory", root.display()),
+        ),
+        Ok(metadata) if !metadata.file_type().is_dir() => (
+            false,
+            format!(
+                "{} is not a directory, expected a 0700 directory",
+                root.display()
+            ),
+        ),
+        Ok(metadata) if metadata.permissions().mode() & 0o777 == 0o700 => {
+            (true, format!("{} is 0700", root.display()))
+        }
+        Ok(metadata) => (
+            false,
+            format!(
                 "{} is {:o}, expected 0700",
                 root.display(),
                 metadata.permissions().mode() & 0o777
             ),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => DoctorCheck {
-            name: "permissions".to_string(),
-            ok: true,
-            detail: format!("{} does not exist yet", root.display()),
-        },
-        Err(e) => DoctorCheck {
-            name: "permissions".to_string(),
-            ok: false,
-            detail: format!("failed to inspect {}: {e}", root.display()),
-        },
+        ),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            (true, format!("{} does not exist yet", root.display()))
+        }
+        Err(e) => (false, format!("failed to inspect {}: {e}", root.display())),
+    }
+}
+
+#[cfg(unix)]
+fn permissions_check(
+    state_root: &io::Result<std::path::PathBuf>,
+    data_root: &io::Result<std::path::PathBuf>,
+) -> DoctorCheck {
+    let mut results = Vec::new();
+    match state_root {
+        Ok(root) => results.push(check_private_root_permissions(root)),
+        Err(e) => results.push((false, format!("invalid state root: {e}"))),
+    }
+    match data_root {
+        Ok(root) if state_root.as_ref().ok() != Some(root) => {
+            results.push(check_private_root_permissions(root));
+        }
+        Ok(_) => {}
+        Err(e) => results.push((false, format!("invalid data root: {e}"))),
+    }
+    let ok = results.iter().all(|(root_ok, _)| *root_ok);
+    let detail = if ok {
+        results
+            .into_iter()
+            .map(|(_, detail)| detail)
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        results
+            .into_iter()
+            .filter_map(|(root_ok, detail)| (!root_ok).then_some(detail))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    DoctorCheck {
+        name: "permissions".to_string(),
+        ok,
+        detail,
     }
 }
 
 #[cfg(not(unix))]
-fn permissions_check(_root: &std::path::Path) -> DoctorCheck {
+fn permissions_check(
+    state_root: &io::Result<std::path::PathBuf>,
+    data_root: &io::Result<std::path::PathBuf>,
+) -> DoctorCheck {
+    let mut errors = Vec::new();
+    if let Err(e) = state_root {
+        errors.push(format!("invalid state root: {e}"));
+    }
+    if let Err(e) = data_root {
+        errors.push(format!("invalid data root: {e}"));
+    }
+    if !errors.is_empty() {
+        return DoctorCheck {
+            name: "permissions".to_string(),
+            ok: false,
+            detail: errors.join("; "),
+        };
+    }
     DoctorCheck {
         name: "permissions".to_string(),
         ok: true,
@@ -799,10 +897,10 @@ fn permissions_check(_root: &std::path::Path) -> DoctorCheck {
     }
 }
 
-fn doctor_hook_status() -> DoctorCheck {
-    match open_installer() {
+fn doctor_hook_status(installer: &io::Result<Installer>) -> DoctorCheck {
+    match installer {
         Ok(installer) => {
-            let hooks = match hook_manager(&installer) {
+            let hooks = match hook_manager(installer) {
                 Ok(hooks) => hooks.with_native_hook_support(Agent::Claude),
                 Err(e) => {
                     return DoctorCheck {
@@ -868,35 +966,88 @@ fn doctor_dead_records(status_store: &io::Result<StatusStore>) -> DoctorCheck {
                 detail: format!("failed to count dead records: {e}"),
             },
         },
-        Err(_) => DoctorCheck {
+        Err(e) => DoctorCheck {
             name,
-            ok: true,
-            detail: "unavailable".to_string(),
+            ok: false,
+            detail: format!("state store unavailable: {e}"),
         },
     }
 }
 
-fn doctor_active_executable() -> DoctorCheck {
+fn doctor_active_executable(installer: &io::Result<Installer>) -> DoctorCheck {
     let name = "active_executable".to_string();
-    match open_installer().and_then(|i| i.active_executable()) {
-        Ok(active) => {
-            let usable = active.source == ExecutableSource::Private
-                || crate::install::is_executable_file(&active.path);
-            DoctorCheck {
-                name,
-                ok: usable,
-                detail: format!(
-                    "{} ({})",
-                    active.path.display(),
-                    match (active.source, usable) {
-                        (ExecutableSource::Declared, true) => "declared with install --executable",
-                        (ExecutableSource::Declared, false) =>
-                            "declared with install --executable, but missing or not executable",
-                        (ExecutableSource::Private, _) => "private copy; no executable declared",
+    match installer
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|i| i.active_executable().map_err(|e| e.to_string()))
+    {
+        Ok(active) => match active.source {
+            ExecutableSource::Declared => {
+                if !crate::install::is_executable_file(&active.path) {
+                    DoctorCheck {
+                        name,
+                        ok: false,
+                        detail: format!(
+                            "{} (declared with install --executable, but missing or not executable)",
+                            active.path.display()
+                        ),
                     }
-                ),
+                } else if let Some(writable) = crate::install::writable_by_others(&active.path) {
+                    DoctorCheck {
+                        name,
+                        ok: false,
+                        detail: format!(
+                            "{} (declared with install --executable, but {} is writable by other users)",
+                            active.path.display(),
+                            writable.display()
+                        ),
+                    }
+                } else {
+                    DoctorCheck {
+                        name,
+                        ok: true,
+                        detail: format!(
+                            "{} (declared with install --executable)",
+                            active.path.display()
+                        ),
+                    }
+                }
             }
-        }
+            ExecutableSource::Private => match std::fs::symlink_metadata(&active.path) {
+                Ok(_) if crate::install::is_executable_file(&active.path) => DoctorCheck {
+                    name,
+                    ok: true,
+                    detail: format!(
+                        "{} (private copy; no executable declared)",
+                        active.path.display()
+                    ),
+                },
+                Ok(_) => DoctorCheck {
+                    name,
+                    ok: false,
+                    detail: format!(
+                        "{} (private copy is missing or not executable)",
+                        active.path.display()
+                    ),
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => DoctorCheck {
+                    name,
+                    ok: true,
+                    detail: format!(
+                        "{} (private copy; no executable declared)",
+                        active.path.display()
+                    ),
+                },
+                Err(e) => DoctorCheck {
+                    name,
+                    ok: false,
+                    detail: format!(
+                        "{} (failed to inspect private executable: {e})",
+                        active.path.display()
+                    ),
+                },
+            },
+        },
         Err(e) => DoctorCheck {
             name,
             ok: false,
@@ -905,22 +1056,26 @@ fn doctor_active_executable() -> DoctorCheck {
     }
 }
 
-fn doctor_active_version() -> DoctorCheck {
-    match open_installer().and_then(|i| i.active_version_summary()) {
-        Ok(Some(installed)) if installed.protocol_major != PROTOCOL_VERSION => DoctorCheck {
+fn doctor_active_version(installer: &io::Result<Installer>) -> DoctorCheck {
+    match installer
+        .as_ref()
+        .map_err(ToString::to_string)
+        .and_then(|i| i.active_version_summary().map_err(|e| e.to_string()))
+    {
+        Ok(Some(version)) if version.protocol_major != PROTOCOL_VERSION => DoctorCheck {
             name: "active_version_target".to_string(),
             ok: false,
             detail: format!(
                 "v{} (protocol {}, incompatible with protocol {PROTOCOL_VERSION})",
-                installed.active_version, installed.protocol_major
+                version.active_version, version.protocol_major
             ),
         },
-        Ok(Some(installed)) => DoctorCheck {
+        Ok(Some(version)) => DoctorCheck {
             name: "active_version_target".to_string(),
             ok: true,
             detail: format!(
                 "v{} (protocol {})",
-                installed.active_version, installed.protocol_major
+                version.active_version, version.protocol_major
             ),
         },
         Ok(None) => DoctorCheck {
@@ -946,7 +1101,11 @@ fn doctor_recent_ingest_problems(status_store: &io::Result<StatusStore>) -> Doct
                 let now = crate::processes::Timestamp::now();
                 let recent: Vec<&str> = problems
                     .iter()
-                    .filter(|p| p.is_ingest_failure() && p.is_recent_problem(now))
+                    .filter(|p| {
+                        (p.is_ingest_failure()
+                            || matches!(p.kind, HealthKind::Sweep | HealthKind::Other))
+                            && p.is_recent_problem(now)
+                    })
                     .map(|p| p.message.as_str())
                     .collect();
                 if recent.is_empty() {

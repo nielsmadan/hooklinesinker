@@ -73,9 +73,40 @@ fn absolute_root(name: &str, value: &str) -> io::Result<PathBuf> {
     }
 }
 
-pub(crate) fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(path)?;
+pub(crate) fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    match create_private_leaf(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} must be a private directory, not a symlink or file",
+                path.display()
+            ),
+        ));
+    }
     set_private_dir_mode(path)
+}
+
+#[cfg(unix)]
+fn create_private_leaf(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_leaf(path: &Path) -> io::Result<()> {
+    std::fs::DirBuilder::new().create(path)
 }
 
 #[cfg(unix)]
@@ -164,5 +195,59 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidInput
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_creates_0700_leaf_and_rejects_symlinks_and_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "hooklinesinker-paths-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let leaf = base.join("nested").join("private");
+        ensure_private_dir(&leaf).unwrap();
+        let meta = std::fs::symlink_metadata(&leaf).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert!(!meta.file_type().is_symlink());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_dir(&leaf).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&leaf)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let target = base.join("target-dir");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("symlink-dir");
+        symlink(&target, &link).unwrap();
+        let err = ensure_private_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "refused symlink must not chmod its target"
+        );
+
+        let file = base.join("regular-file");
+        std::fs::write(&file, b"hi").unwrap();
+        let err = ensure_private_dir(&file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

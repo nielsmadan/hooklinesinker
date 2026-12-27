@@ -1183,6 +1183,7 @@ impl StatusStore {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn sessions_envelope<L: ProcessLiveness + ?Sized>(
         &self,
         liveness: &L,
@@ -1200,7 +1201,7 @@ impl StatusStore {
     }
 
     // Do not delete dead records here; ingest must emit their sink removal events.
-    fn read_sessions_envelope<L: ProcessLiveness + ?Sized>(
+    pub(crate) fn read_sessions_envelope<L: ProcessLiveness + ?Sized>(
         &self,
         liveness: &L,
     ) -> io::Result<SessionsEnvelope> {

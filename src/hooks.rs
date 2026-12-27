@@ -892,7 +892,14 @@ impl TypeScriptHooks<'_> {
             }
             Err(e) => return Err(e),
         };
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Ok(empty_status(
+                agent,
+                HookState::Unsupported,
+                path,
+                Some("the file is not valid UTF-8"),
+            ));
+        };
         if !text.starts_with(MARKER_PREFIX) {
             return Ok(empty_status(
                 agent,
@@ -924,20 +931,42 @@ impl TypeScriptHooks<'_> {
         template: &AdapterTemplate,
         legacy_path: Option<&Path>,
     ) -> io::Result<HookStatus> {
-        if let Some(legacy_path) = legacy_path {
-            remove_legacy_generated_file(legacy_path)?;
-        }
         let current = self.status(agent, path, template)?;
         match current.state {
             HookState::Unsupported => return Ok(current),
             HookState::Installed if !is_group_or_world_writable(path)? => {
                 ensure_safe_parent_dir(path)?;
+                if let Some(legacy_path) = legacy_path {
+                    remove_legacy_generated_file(legacy_path)?;
+                }
                 return Ok(current);
+            }
+            HookState::Drifted => {
+                let bytes = fs::read(path)?;
+                let Ok(text) = String::from_utf8(bytes) else {
+                    return Ok(empty_status(
+                        agent,
+                        HookState::Unsupported,
+                        path,
+                        Some("the file is not valid UTF-8"),
+                    ));
+                };
+                if file_protocol(&text) != Some(crate::protocol::PROTOCOL_VERSION) {
+                    return Ok(empty_status(
+                        agent,
+                        HookState::Unsupported,
+                        path,
+                        Some("the file was generated for a different protocol version"),
+                    ));
+                }
             }
             _ => {}
         }
         let contents = self.generated_content(template);
         write_generated_file(path, &contents)?;
+        if let Some(legacy_path) = legacy_path {
+            remove_legacy_generated_file(legacy_path)?;
+        }
         self.status(agent, path, template)
     }
 
@@ -948,16 +977,30 @@ impl TypeScriptHooks<'_> {
         template: &AdapterTemplate,
         legacy_path: Option<&Path>,
     ) -> io::Result<HookStatus> {
-        if let Some(legacy_path) = legacy_path {
-            remove_legacy_generated_file(legacy_path)?;
-        }
         let current = self.status(agent, path, template)?;
         match current.state {
-            HookState::Missing | HookState::Unsupported => Ok(current),
+            HookState::Unsupported => Ok(current),
+            HookState::Missing => {
+                if let Some(legacy_path) = legacy_path {
+                    remove_legacy_generated_file(legacy_path)?;
+                }
+                Ok(current)
+            }
             HookState::Installed | HookState::Drifted => {
-                let text = fs::read_to_string(path)?;
+                let bytes = fs::read(path)?;
+                let Ok(text) = String::from_utf8(bytes) else {
+                    return Ok(empty_status(
+                        agent,
+                        HookState::Unsupported,
+                        path,
+                        Some("the file is not valid UTF-8"),
+                    ));
+                };
                 if file_protocol(&text) == Some(crate::protocol::PROTOCOL_VERSION) {
                     fs::remove_file(path)?;
+                    if let Some(legacy_path) = legacy_path {
+                        remove_legacy_generated_file(legacy_path)?;
+                    }
                     self.status(agent, path, template)
                 } else {
                     Ok(current)
@@ -1269,14 +1312,32 @@ fn kimi_table_is_exact(table: &Table, spec: &EventSpec, canonical: &str) -> bool
             == i64::try_from(spec.timeout.as_secs()).ok()
 }
 
+fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
+    let clamped = offset.min(text.len());
+    let prefix = &text[..text.floor_char_boundary(clamped)];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let column = prefix[line_start..].chars().count() + 1;
+    (line, column)
+}
+
 fn parse_toml_document(path: &Path, text: &str) -> io::Result<DocumentMut> {
     if text.is_empty() {
         return Ok(DocumentMut::new());
     }
-    text.parse().map_err(|e| {
+    text.parse().map_err(|e: toml_edit::TomlError| {
+        let location = e.span().map(|span| {
+            let (line, column) = line_and_column(text, span.start);
+            format!(" at line {line} column {column}")
+        });
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("{} is not valid TOML: {e}", path.display()),
+            format!(
+                "{} is not valid TOML{}: {}",
+                path.display(),
+                location.as_deref().unwrap_or(""),
+                e.message()
+            ),
         )
     })
 }
@@ -1388,10 +1449,13 @@ fn ensure_safe_config_dir(path: &Path) -> io::Result<()> {
 }
 
 fn remove_legacy_generated_file(path: &Path) -> io::Result<()> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(());
     };
     let recognized = text.starts_with("// Juggler plugin for OpenCode\n")
         || text.starts_with("// Juggler extension for Pi ");
@@ -2265,6 +2329,30 @@ mod tests {
     }
 
     #[test]
+    fn kimi_toml_parse_error_omits_raw_source_lines() {
+        let (manager, base) = manager();
+        let path = base.join("kimi-code").join("config.toml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for malformed in [
+            "[providers.openai]\napi_key = \"sk-kimi-super-secret-value\" invalid\n",
+            "[providers.openai]\napi_key = \"sk-kimi-super-secret-value\n",
+        ] {
+            fs::write(&path, malformed).unwrap();
+            let err = manager.status(Agent::Kimi).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let message = err.to_string();
+            assert!(
+                message.contains("is not valid TOML at line 2 column "),
+                "{message}"
+            );
+            assert!(
+                !message.contains("sk-kimi-super-secret-value") && !message.contains("api_key"),
+                "TOML parse error leaked source line: {message}"
+            );
+        }
+    }
+
+    #[test]
     fn kimi_status_reports_unsupported_when_hooks_is_not_an_array_of_tables() {
         let (manager, base) = manager();
         let path = base.join("kimi-code").join("config.toml");
@@ -2425,6 +2513,116 @@ mod tests {
         let uninstall_result = manager.uninstall(Agent::Opencode).unwrap();
         assert_eq!(uninstall_result.state, HookState::Unsupported);
         assert!(path.exists());
+    }
+
+    #[test]
+    fn opencode_install_refuses_unknown_protocol_and_keeps_legacy_file() {
+        let (manager, base) = manager();
+        let plugins_dir = base.join("opencode").join("plugins");
+        let path = plugins_dir.join("hooklinesinker-opencode.ts");
+        let legacy_path = plugins_dir.join("juggler-opencode.ts");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        let future = "// hooklinesinker-generated protocol=99\nexport default () => {};\n";
+        fs::write(&path, future).unwrap();
+        fs::write(&legacy_path, "// Juggler plugin for OpenCode\n").unwrap();
+
+        let status = manager.install(Agent::Opencode).unwrap();
+        assert_eq!(status.state, HookState::Unsupported);
+        assert!(status.reason.is_some());
+        assert_eq!(fs::read_to_string(&path).unwrap(), future);
+        assert!(
+            legacy_path.exists(),
+            "refused install must not delete legacy file"
+        );
+
+        let uninstall = manager.uninstall(Agent::Opencode).unwrap();
+        assert_eq!(uninstall.state, HookState::Drifted);
+        assert_eq!(fs::read_to_string(&path).unwrap(), future);
+        assert!(
+            legacy_path.exists(),
+            "refused uninstall must not delete legacy file"
+        );
+    }
+
+    #[test]
+    fn opencode_refusals_preserve_legacy_juggler_file() {
+        let (manager, base) = manager();
+        let plugins_dir = base.join("opencode").join("plugins");
+        let path = plugins_dir.join("hooklinesinker-opencode.ts");
+        let legacy_path = plugins_dir.join("juggler-opencode.ts");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::write(&path, "// user plugin\nexport default () => {};\n").unwrap();
+        fs::write(&legacy_path, "// Juggler plugin for OpenCode\n").unwrap();
+
+        assert_eq!(
+            manager.install(Agent::Opencode).unwrap().state,
+            HookState::Unsupported
+        );
+        assert!(legacy_path.exists());
+        assert_eq!(
+            manager.uninstall(Agent::Opencode).unwrap().state,
+            HookState::Unsupported
+        );
+        assert!(legacy_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::remove_file(&path).unwrap();
+            fs::set_permissions(&plugins_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            let err = manager.install(Agent::Opencode).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(
+                legacy_path.exists(),
+                "writable-dir refusal must not delete legacy file"
+            );
+            fs::set_permissions(&plugins_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn opencode_handles_non_utf8_adapter_and_legacy_files_cleanly() {
+        let (manager, base) = manager();
+        let plugins_dir = base.join("opencode").join("plugins");
+        let path = plugins_dir.join("hooklinesinker-opencode.ts");
+        let legacy_path = plugins_dir.join("juggler-opencode.ts");
+        fs::create_dir_all(&plugins_dir).unwrap();
+        fs::write(&legacy_path, "// Juggler plugin for OpenCode\n").unwrap();
+
+        for invalid in [
+            b"\xff\xfeinvalid".as_slice(),
+            b"// hooklinesinker-generated protocol=1\n\xff\xfe".as_slice(),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert_eq!(
+                manager.status(Agent::Opencode).unwrap().state,
+                HookState::Unsupported
+            );
+            assert_eq!(
+                manager.install(Agent::Opencode).unwrap().state,
+                HookState::Unsupported
+            );
+            assert_eq!(
+                manager.uninstall(Agent::Opencode).unwrap().state,
+                HookState::Unsupported
+            );
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+            assert!(legacy_path.exists());
+        }
+
+        fs::remove_file(&path).unwrap();
+        let binary_legacy = b"// Juggler plugin for OpenCode\n\xff\xfe";
+        fs::write(&legacy_path, binary_legacy).unwrap();
+        assert_eq!(
+            manager.install(Agent::Opencode).unwrap().state,
+            HookState::Installed
+        );
+        assert_eq!(fs::read(&legacy_path).unwrap(), binary_legacy);
+        assert_eq!(
+            manager.uninstall(Agent::Opencode).unwrap().state,
+            HookState::Missing
+        );
+        assert_eq!(fs::read(&legacy_path).unwrap(), binary_legacy);
     }
 
     #[test]

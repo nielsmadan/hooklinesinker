@@ -1819,6 +1819,312 @@ fn doctor_reports_insecure_state_permissions_before_repairing_them() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn doctor_fails_when_state_root_is_a_symlink_or_regular_file() {
+    let temp = unique_temp_dir("doctor-permissions-symlink");
+    let target = temp.join("real-target");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink(&target, temp.join("hooklinesinker")).unwrap();
+
+    let output = hooklinesinker_isolated(&temp)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = value["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "permissions")
+        .unwrap();
+    assert_eq!(check["ok"], false);
+    assert!(check["detail"].as_str().unwrap().contains("symlink"));
+
+    let temp_file = unique_temp_dir("doctor-permissions-file");
+    std::fs::create_dir_all(&temp_file).unwrap();
+    let state_file = temp_file.join("hooklinesinker");
+    std::fs::write(&state_file, b"not a dir").unwrap();
+    std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = hooklinesinker_isolated(&temp_file)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = value["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "permissions")
+        .unwrap();
+    assert_eq!(check["ok"], false);
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("not a directory")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_insecure_data_root_permissions_before_repairing_them() {
+    let temp = unique_temp_dir("doctor-data-permissions");
+    let data_dir = temp.join("data/hooklinesinker");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (exit_code, checks) = doctor_checks(&temp);
+    assert_eq!(exit_code, 1);
+    let check = checks
+        .iter()
+        .find(|check| check["name"] == "permissions")
+        .unwrap();
+    assert_eq!(check["ok"], false);
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("755"), "{detail}");
+    assert!(detail.contains(&data_dir.display().to_string()), "{detail}");
+    assert_eq!(
+        std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+fn current_utc_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let days = secs / 86_400;
+    let time = secs % 86_400;
+    let hour = time / 3600;
+    let minute = (time % 3600) / 60;
+    let second = time % 60;
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+#[test]
+fn doctor_reports_recent_sweep_and_other_problems_while_isolating_sink_failures() {
+    let now = current_utc_rfc3339();
+
+    let sink_temp = unique_temp_dir("doctor-sink-isolated");
+    let sink_state = private_state_dir(&sink_temp);
+    std::fs::write(
+        sink_state.join("health.json"),
+        serde_json::json!([
+            {
+                "observedAt": now,
+                "message": "sink juggler failed: connection refused",
+                "kind": {"type": "sink", "consumer": "juggler"}
+            },
+            {
+                "observedAt": now,
+                "message": "sink fanout exceeded budget",
+                "kind": {"type": "sinkFanout"}
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let (exit_code, checks) = doctor_checks(&sink_temp);
+    assert_eq!(exit_code, 0, "{checks:?}");
+    let ingest_check = checks
+        .iter()
+        .find(|c| c["name"] == "ingest_problems")
+        .unwrap();
+    assert_eq!(ingest_check["ok"], true);
+    assert_eq!(ingest_check["detail"], "none");
+
+    for (label, kind, msg) in [
+        (
+            "sweep",
+            serde_json::json!({"type": "sweep"}),
+            "failed to remove dead record",
+        ),
+        (
+            "other",
+            serde_json::json!({"type": "other"}),
+            "unexpected state store error",
+        ),
+    ] {
+        let temp = unique_temp_dir(&format!("doctor-recent-{label}"));
+        let state_dir = private_state_dir(&temp);
+        std::fs::write(
+            state_dir.join("health.json"),
+            serde_json::json!([
+                {
+                    "observedAt": now,
+                    "message": msg,
+                    "kind": kind,
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let (exit_code, checks) = doctor_checks(&temp);
+        assert_eq!(exit_code, 1, "{checks:?}");
+        let ingest_check = checks
+            .iter()
+            .find(|c| c["name"] == "ingest_problems")
+            .unwrap();
+        assert_eq!(ingest_check["ok"], false);
+        assert!(
+            ingest_check["detail"].as_str().unwrap().contains(msg),
+            "{ingest_check:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_fails_active_executable_on_broken_private_symlink_and_unsafe_declared_path() {
+    let broken_temp = unique_temp_dir("doctor-broken-private-symlink");
+    install_isolated(&broken_temp);
+    let version_bin = broken_temp
+        .join("data/hooklinesinker/versions")
+        .join(env!("CARGO_PKG_VERSION"))
+        .join("hooklinesinker");
+    std::fs::remove_file(&version_bin).unwrap();
+
+    let (exit_code, checks) = doctor_checks(&broken_temp);
+    assert_eq!(exit_code, 1);
+    let exec_check = checks
+        .iter()
+        .find(|c| c["name"] == "active_executable")
+        .unwrap();
+    assert_eq!(exec_check["ok"], false, "{exec_check:?}");
+    assert!(
+        exec_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("missing or not executable"),
+        "{exec_check:?}"
+    );
+
+    let unsafe_temp = unique_temp_dir("doctor-unsafe-declared");
+    let deployed = deployed_copy(&unsafe_temp);
+    hooklinesinker_isolated(&unsafe_temp)
+        .args(["install", "--consumer", "test", "--executable"])
+        .arg(&deployed)
+        .assert()
+        .success();
+    std::fs::set_permissions(&deployed, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let (exit_code, checks) = doctor_checks(&unsafe_temp);
+    assert_eq!(exit_code, 1);
+    let exec_check = checks
+        .iter()
+        .find(|c| c["name"] == "active_executable")
+        .unwrap();
+    assert_eq!(exec_check["ok"], false, "{exec_check:?}");
+    assert!(
+        exec_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("writable by other users"),
+        "{exec_check:?}"
+    );
+}
+
+#[test]
+fn ingest_reports_early_return_problems_on_stderr_while_exiting_zero() {
+    let temp = unique_temp_dir("ingest-early-stderr");
+    let invalid_root = hooklinesinker_isolated(&temp)
+        .env("XDG_STATE_HOME", "relative/state")
+        .args(["ingest", "--agent", "claude", "--event", "Stop"])
+        .write_stdin("{}")
+        .output()
+        .unwrap();
+    assert_eq!(invalid_root.status.code(), Some(0));
+    let stderr = String::from_utf8(invalid_root.stderr).unwrap();
+    assert!(
+        stderr.contains("ingest problem:") && stderr.contains("invalid state root"),
+        "{stderr}"
+    );
+
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("hooklinesinker"), b"not a dir").unwrap();
+    let bad_store = hooklinesinker_isolated(&temp)
+        .args(["ingest", "--agent", "claude", "--event", "Stop"])
+        .write_stdin("{}")
+        .output()
+        .unwrap();
+    assert_eq!(bad_store.status.code(), Some(0));
+    let stderr = String::from_utf8(bad_store.stderr).unwrap();
+    assert!(
+        stderr.contains("ingest problem:") && stderr.contains("failed to open state store"),
+        "{stderr}"
+    );
+
+    let big_temp = unique_temp_dir("ingest-oversized-stderr");
+    let oversized = vec![b'x'; 1_048_577];
+    let too_big = hooklinesinker_isolated(&big_temp)
+        .args(["ingest", "--agent", "claude", "--event", "Stop"])
+        .write_stdin(oversized)
+        .output()
+        .unwrap();
+    assert_eq!(too_big.status.code(), Some(0));
+    let stderr = String::from_utf8(too_big.stderr).unwrap();
+    assert!(
+        stderr.contains("ingest problem:") && stderr.contains("stdin read failed"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn install_help_shows_url_value_name_for_sink() {
+    let output = Command::cargo_bin("hooklinesinker")
+        .unwrap()
+        .args(["install", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("--sink <URL>"), "{stdout}");
+}
+
+#[test]
+fn doctor_dead_records_fails_when_state_store_is_unavailable() {
+    let temp = unique_temp_dir("doctor-dead-records-err");
+    let output = hooklinesinker_isolated(&temp)
+        .env("XDG_STATE_HOME", "relative/state")
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let dead_check = value["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "dead_records")
+        .unwrap();
+    assert_eq!(dead_check["ok"], false, "{dead_check:?}");
+    assert!(
+        dead_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("state store unavailable"),
+        "{dead_check:?}"
+    );
+}
+
 fn dead_ledger_record(session_id: &str) -> String {
     serde_json::json!({
         "protocol": 1,
@@ -2019,6 +2325,87 @@ fn sessions_json_reports_a_problem_when_the_state_store_cannot_be_opened() {
     assert_eq!(problems.len(), 1);
     let message = problems[0]["message"].as_str().unwrap();
     assert!(message.contains("failed to open state store"), "{message}");
+}
+
+#[test]
+fn plain_sessions_and_consumers_exit_nonzero_without_empty_banners_on_open_failure() {
+    let temp = unique_temp_dir("plain-open-failure");
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("hooklinesinker"), b"not a directory").unwrap();
+
+    let sessions = hooklinesinker_isolated(&temp)
+        .args(["sessions"])
+        .output()
+        .unwrap();
+    assert_eq!(sessions.status.code(), Some(1));
+    assert_eq!(String::from_utf8(sessions.stdout).unwrap(), "");
+    let stderr = String::from_utf8(sessions.stderr).unwrap();
+    assert!(stderr.contains("failed to open state store"), "{stderr}");
+
+    let consumers = hooklinesinker_isolated(&temp)
+        .args(["consumers"])
+        .output()
+        .unwrap();
+    assert_eq!(consumers.status.code(), Some(1));
+    assert_eq!(String::from_utf8(consumers.stdout).unwrap(), "");
+    let stderr = String::from_utf8(consumers.stderr).unwrap();
+    assert!(stderr.contains("failed to open consumer store"), "{stderr}");
+}
+
+#[test]
+fn plain_sessions_and_consumers_exit_nonzero_without_empty_banners_on_read_failure() {
+    let temp = unique_temp_dir("plain-read-failure");
+    let state_dir = temp.join("hooklinesinker");
+    std::fs::create_dir_all(state_dir.join("status.lock")).unwrap();
+    std::fs::create_dir_all(state_dir.join("consumers.lock")).unwrap();
+
+    let sessions = hooklinesinker_isolated(&temp)
+        .args(["sessions"])
+        .output()
+        .unwrap();
+    assert_eq!(sessions.status.code(), Some(1));
+    assert_eq!(String::from_utf8(sessions.stdout).unwrap(), "");
+    let stderr = String::from_utf8(sessions.stderr).unwrap();
+    assert!(
+        stderr.contains("failed to read running sessions"),
+        "{stderr}"
+    );
+
+    let sessions_json = hooklinesinker_isolated(&temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(sessions_json.status.success());
+    let value: Value = serde_json::from_slice(&sessions_json.stdout).unwrap();
+    assert_eq!(value["sessions"], serde_json::json!([]));
+    let problems = value["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1);
+    let message = problems[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("failed to read running sessions"),
+        "{message}"
+    );
+
+    let consumers = hooklinesinker_isolated(&temp)
+        .args(["consumers"])
+        .output()
+        .unwrap();
+    assert_eq!(consumers.status.code(), Some(1));
+    assert_eq!(String::from_utf8(consumers.stdout).unwrap(), "");
+    let stderr = String::from_utf8(consumers.stderr).unwrap();
+    assert!(stderr.contains("failed to list consumers"), "{stderr}");
+
+    let consumers_json = hooklinesinker_isolated(&temp)
+        .args(["consumers", "--json"])
+        .output()
+        .unwrap();
+    assert!(consumers_json.status.success());
+    let value: Value = serde_json::from_slice(&consumers_json.stdout).unwrap();
+    assert_eq!(value["consumers"], serde_json::json!([]));
+    let problems = value["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1);
+    let message = problems[0].as_str().unwrap();
+    assert!(message.contains("failed to list consumers"), "{message}");
 }
 
 #[test]

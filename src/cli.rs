@@ -51,6 +51,7 @@ pub(super) enum Command {
         consumer: String,
         #[arg(
             long,
+            value_name = "URL",
             conflicts_with = "no_sink",
             help = "HTTP(S) event sink; omit to keep the registered one"
         )]

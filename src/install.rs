@@ -587,7 +587,7 @@ impl Installer {
         let binary_path = self
             .active_executable()
             .map_or_else(|_| self.private_binary_path(), |active| active.path);
-        let hooks = make_hooks(binary_path)?;
+        let hooks = make_hooks(binary_path)?.with_prior_executables(self.read_history()?);
         self.teardown_last_consumer_locked(consumers, &hooks, name)
     }
 
@@ -761,7 +761,7 @@ fn push_components(stack: &mut Vec<PendingComponent>, path: &Path) {
 
 // Hooks run the declared path on every agent event, so anyone who can replace it must already be
 // trusted; a sticky directory such as /tmp only lets its owners replace entries.
-fn writable_by_others(path: &Path) -> Option<PathBuf> {
+pub(crate) fn writable_by_others(path: &Path) -> Option<PathBuf> {
     writable_by_others_with_uid(path, current_effective_uid())
 }
 

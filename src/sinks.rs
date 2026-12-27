@@ -50,7 +50,8 @@ impl SinkState {
         };
         format!(
             "{consumer} unreachable{since} ({} failed {attempts}{retry}): {}",
-            self.failures, self.last_error
+            self.failures,
+            sanitize_sink_error(&self.sink, &self.last_error)
         )
     }
 }
@@ -94,7 +95,7 @@ pub(crate) fn next_sink_state(
                         .unwrap_or(now),
                 ),
                 retry_after: Some(now.after_seconds(backoff_seconds(failures))),
-                last_error: error.to_string(),
+                last_error: sanitize_sink_error(sink, error),
                 last_failure_at: now,
             })
         }
@@ -214,7 +215,7 @@ impl<C: HttpClient> SinkFanout<C> {
                 }),
                 Err(message) => outcome.problems.push(SinkProblem {
                     consumer: consumer.name.clone(),
-                    message,
+                    message: sanitize_sink_error(sink, &message),
                 }),
             }
         }
@@ -271,9 +272,92 @@ impl HttpClient for UreqHttpClient {
         {
             Ok(response) => Ok(response.status().as_u16()),
             Err(ureq::Error::StatusCode(code)) => Ok(code),
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(sanitize_sink_error(url, &e.to_string())),
         }
     }
+}
+
+fn sanitize_sink_error(sink: &str, message: &str) -> String {
+    let redacted = crate::consumers::redact_sink_url(sink);
+    let mut sanitized = if !sink.is_empty() && redacted != sink {
+        let mut text = message.replace(sink, &redacted);
+        if let Some((before_fragment, _)) = sink.split_once('#')
+            && !before_fragment.is_empty()
+            && before_fragment != redacted
+        {
+            text = text.replace(before_fragment, &redacted);
+        }
+        text
+    } else {
+        message.to_string()
+    };
+
+    sanitized = redact_embedded_urls(&sanitized);
+
+    if let Some((before_fragment, fragment)) = sink.split_once('#') {
+        if !fragment.is_empty() {
+            sanitized = sanitized.replace(&format!("#{fragment}"), "");
+        }
+        if let Some((_, query)) = before_fragment.split_once('?')
+            && !query.is_empty()
+        {
+            sanitized = sanitized.replace(&format!("?{query}"), "");
+        }
+    } else if let Some((_, query)) = sink.split_once('?')
+        && !query.is_empty()
+    {
+        sanitized = sanitized.replace(&format!("?{query}"), "");
+    }
+
+    if let Some((_, rest)) = sink.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && !userinfo.is_empty()
+        {
+            sanitized = sanitized.replace(&format!("{userinfo}@"), "");
+        }
+    }
+
+    sanitized
+}
+
+fn redact_embedded_urls(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut remaining = text;
+    while let Some(pos) = find_url_start(remaining) {
+        result.push_str(&remaining[..pos]);
+        let candidate = &remaining[pos..];
+        let end = candidate
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+            })
+            .unwrap_or(candidate.len());
+        let raw_url = &candidate[..end];
+        let trimmed = raw_url.trim_end_matches([':', '.']);
+        let trailing = &raw_url[trimmed.len()..];
+        result.push_str(&crate::consumers::redact_sink_url(trimmed));
+        result.push_str(trailing);
+        remaining = &candidate[end..];
+    }
+    result.push_str(remaining);
+    result
+}
+
+fn find_url_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        let rest = &bytes[i..];
+        if rest
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+            || rest
+                .get(..8)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+        {
+            return Some(i);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -539,6 +623,44 @@ mod tests {
         let problems = SinkFanout::new(&client).send(&event(), &consumers);
         assert_eq!(problems.len(), 1);
         assert!(problems[0].message.contains("connection refused"));
+    }
+
+    #[test]
+    fn sink_error_messages_redact_userinfo_query_and_fragment() {
+        let sink = "http://alice:supersecret@127.0.0.1:7483/hook?token=querysecret#fragsecret";
+        let client = StubClient::failing(&format!("failed to post to {sink}: connection refused"));
+        let consumers = vec![consumer("juggler", &["status"], Some(sink))];
+        let problems = SinkFanout::new(&client).send(&event(), &consumers);
+        assert_eq!(problems.len(), 1);
+        assert_eq!(
+            problems[0].message,
+            "failed to post to http://127.0.0.1:7483/hook: connection refused"
+        );
+
+        let err = UreqHttpClient::new()
+            .post_json(
+                "http://alice:supersecret@bad host/hook?token=querysecret#fragsecret",
+                b"{}",
+                Duration::from_millis(100),
+            )
+            .unwrap_err();
+        for secret in ["alice", "supersecret", "querysecret", "fragsecret"] {
+            assert!(!err.contains(secret), "ureq error leaked {secret}: {err}");
+        }
+
+        let state = next_sink_state(
+            None,
+            &registration("juggler", sink),
+            Err("request failed for https://bob:pw@example.com/x?api_key=leak#top: timeout"),
+            at(0),
+        )
+        .unwrap();
+        assert_eq!(
+            state.last_error,
+            "request failed for https://example.com/x: timeout"
+        );
+        assert!(state.describe("juggler").contains("https://example.com/x"));
+        assert!(!state.describe("juggler").contains("leak"));
     }
 
     #[test]

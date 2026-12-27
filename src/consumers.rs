@@ -242,7 +242,9 @@ fn validate_name(name: &str) -> io::Result<()> {
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid consumer name: {name}"),
+            format!(
+                "invalid consumer name {name:?}: must start with a lowercase ASCII letter or digit and contain only lowercase ASCII letters, digits, '_', or '-'"
+            ),
         ))
     }
 }
@@ -269,6 +271,39 @@ fn validate_capabilities(capabilities: &[Capability]) -> io::Result<()> {
     }
 }
 
+pub(crate) fn redact_sink_url(sink: &str) -> String {
+    if let Ok(uri) = sink.parse::<ureq::http::Uri>()
+        && let (Some(scheme), Some(host)) = (uri.scheme_str(), uri.host())
+    {
+        let path = uri.path();
+        return uri.port_u16().map_or_else(
+            || format!("{scheme}://{host}{path}"),
+            |port| format!("{scheme}://{host}:{port}{path}"),
+        );
+    }
+    let without_fragment = sink.split('#').next().unwrap_or(sink);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let (authority, path) = rest
+            .find('/')
+            .map_or((rest, ""), |slash| (&rest[..slash], &rest[slash..]));
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        return format!("{scheme}://{host}{path}");
+    }
+    let (prefix, path) = without_query
+        .find('/')
+        .map_or((without_query, ""), |slash| {
+            (&without_query[..slash], &without_query[slash..])
+        });
+    let clean_prefix = prefix.rsplit_once('@').map_or(prefix, |(_, host)| host);
+    format!("{clean_prefix}{path}")
+}
+
 fn validate_sink(sink: Option<&str>) -> io::Result<()> {
     let Some(sink) = sink else {
         return Ok(());
@@ -276,9 +311,21 @@ fn validate_sink(sink: Option<&str>) -> io::Result<()> {
     let uri = sink.parse::<ureq::http::Uri>().map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid sink URL {sink}: {e}"),
+            format!("invalid sink URL {}: {e}", redact_sink_url(sink)),
         )
     })?;
+    if uri
+        .authority()
+        .is_some_and(|authority| authority.as_str().contains('@'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "sink URL must not include userinfo credentials: {}",
+                redact_sink_url(sink)
+            ),
+        ));
+    }
     match (uri.scheme_str(), uri.authority(), uri.host()) {
         (Some(scheme), Some(_), Some(_)) if scheme.eq_ignore_ascii_case("https") => Ok(()),
         (Some(scheme), Some(_), Some(host))
@@ -289,12 +336,18 @@ fn validate_sink(sink: Option<&str>) -> io::Result<()> {
         (Some(scheme), Some(_), Some(_)) if scheme.eq_ignore_ascii_case("http") => {
             Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("remote sink must use HTTPS; HTTP is allowed only for loopback: {sink}"),
+                format!(
+                    "remote sink must use HTTPS; HTTP is allowed only for loopback: {}",
+                    redact_sink_url(sink)
+                ),
             ))
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("sink must be an absolute HTTP(S) URL: {sink}"),
+            format!(
+                "sink must be an absolute HTTP(S) URL: {}",
+                redact_sink_url(sink)
+            ),
         )),
     }
 }
@@ -350,17 +403,17 @@ mod tests {
     #[test]
     fn invalid_names_are_rejected() {
         let store = store();
-        assert!(
-            store
-                .register(&consumer("Juggler", &["status"], None))
-                .is_err()
-        );
-        assert!(store.register(&consumer("", &["status"], None)).is_err());
-        assert!(
-            store
-                .register(&consumer("-juggler", &["status"], None))
-                .is_err()
-        );
+        for bad in ["Juggler", "", "-juggler", "bad.name"] {
+            let err = store
+                .register(&consumer(bad, &["status"], None))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                message.contains("lowercase ASCII") && message.contains("'-'"),
+                "missing allowed-syntax hint: {message}"
+            );
+        }
         assert_eq!(store.list().unwrap(), [] as [crate::protocol::Consumer; 0]);
     }
 
@@ -380,6 +433,68 @@ mod tests {
                     .is_err(),
                 "accepted {sink}"
             );
+        }
+    }
+
+    #[test]
+    fn sink_urls_with_userinfo_credentials_are_rejected_without_leaking_secrets() {
+        let store = store();
+        for sink in [
+            "http://alice:supersecret@127.0.0.1:7483/hook",
+            "https://alice:supersecret@example.com/hook?token=querysecret",
+            "https://onlytoken@example.com/hook",
+            "https://@example.com/hook",
+        ] {
+            let err = store
+                .register(&consumer("juggler", &["status"], Some(sink)))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let message = err.to_string();
+            assert!(
+                !message.contains("alice")
+                    && !message.contains("supersecret")
+                    && !message.contains("onlytoken")
+                    && !message.contains("querysecret"),
+                "error leaked secret for {sink}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn sink_validation_errors_redact_userinfo_query_and_fragment() {
+        let store = store();
+        for (sink, expected_host) in [
+            (
+                "http://example.com/hook?token=querysecret",
+                "http://example.com/hook",
+            ),
+            (
+                "ftp://alice:supersecret@example.com/hook?token=querysecret",
+                "ftp://example.com/hook",
+            ),
+            (
+                "https://alice:supersecret@example.com:8443/hook?token=querysecret#fragsecret",
+                "https://example.com:8443/hook",
+            ),
+            (
+                "http://alice:p@ss@bad host/hook?token=querysecret#fragsecret",
+                "http://bad host/hook",
+            ),
+        ] {
+            let err = store
+                .register(&consumer("juggler", &["status"], Some(sink)))
+                .unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(expected_host),
+                "expected {expected_host} in {message}"
+            );
+            for secret in ["alice", "supersecret", "p@ss", "querysecret", "fragsecret"] {
+                assert!(
+                    !message.contains(secret),
+                    "error leaked {secret} for {sink}: {message}"
+                );
+            }
         }
     }
 

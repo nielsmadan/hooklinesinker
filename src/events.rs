@@ -97,7 +97,7 @@ pub(crate) fn native_hook_response(agent: Agent, event: &str) -> Option<&'static
     match (agent, event) {
         (Agent::Cursor, _) if CURSOR.iter().any(|spec| spec.name == event) => Some("{}"),
         (Agent::Antigravity, "Stop") => Some(r#"{"decision":"allow"}"#),
-        (Agent::Antigravity, "SessionStart" | "PreInvocation" | "PostToolUse") => Some("{}"),
+        (Agent::Antigravity, _) if ANTIGRAVITY.iter().any(|spec| spec.name == event) => Some("{}"),
         _ => None,
     }
 }
@@ -280,4 +280,33 @@ pub(crate) fn native_event_lookup(
         .iter()
         .find(|spec| spec.name == event)
         .map_or(Unrecognized, |spec| spec.action.map_or(Unmapped, Mapped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_hook_response_matches_cursor_and_antigravity_specs() {
+        for spec in ANTIGRAVITY {
+            let expected = if spec.name == "Stop" {
+                r#"{"decision":"allow"}"#
+            } else {
+                "{}"
+            };
+            assert_eq!(
+                native_hook_response(Agent::Antigravity, spec.name),
+                Some(expected),
+                "unexpected response for Antigravity {}",
+                spec.name
+            );
+        }
+        assert_eq!(native_hook_response(Agent::Antigravity, "Unknown"), None);
+
+        for spec in CURSOR {
+            assert_eq!(native_hook_response(Agent::Cursor, spec.name), Some("{}"));
+        }
+        assert_eq!(native_hook_response(Agent::Cursor, "Unknown"), None);
+        assert_eq!(native_hook_response(Agent::Claude, "Stop"), None);
+    }
 }
