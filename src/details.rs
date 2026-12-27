@@ -273,8 +273,10 @@ pub(crate) fn merged_activity(
         (earlier.tool, earlier.problem)
     };
     Activity {
-        tool: if own.leaves_activity() || aggregate.leaves_activity() {
+        tool: if !is_active(aggregate.after) || own.leaves_activity() {
             None
+        } else if !is_active(own.after) {
+            tool
         } else {
             details.tool.apply(tool)
         },
@@ -292,10 +294,10 @@ pub(crate) fn child_activity(
     subagents: u32,
 ) -> Activity {
     Activity {
-        tool: if aggregate.leaves_activity() {
-            None
-        } else {
+        tool: if is_active(aggregate.after) {
             details.tool.apply(root.tool.clone())
+        } else {
+            None
         },
         subagents,
         ..root.clone()
@@ -752,5 +754,64 @@ mod tests {
         );
         let settled = child_activity(&fed, &Details::default(), working_to(Phase::Idle), 0);
         assert_eq!(settled.tool, None);
+    }
+
+    #[test]
+    fn idle_tool_events_never_stick_a_tool_name_onto_inactive_phases() {
+        let ask = Details {
+            tool: set("AskUserQuestion"),
+            ..Details::default()
+        };
+        let input_req = Details {
+            tool: set("request_user_input"),
+            ..Details::default()
+        };
+        for transition in [
+            working_to(Phase::Idle),
+            Transition::steady(Phase::Idle),
+            Transition {
+                before: None,
+                after: Phase::Idle,
+            },
+            Transition::steady(Phase::Compacting),
+        ] {
+            let root_result = merged_activity(
+                Some(&activity(Some("Bash"), None)),
+                &ask,
+                &root(),
+                transition,
+                transition,
+                0,
+            );
+            assert_eq!(root_result.tool, None, "{transition:?}");
+
+            let child_result =
+                child_activity(&activity(Some("Bash"), None), &input_req, transition, 0);
+            assert_eq!(child_result.tool, None, "{transition:?}");
+        }
+
+        // Root idle with an active child preserves the child's existing tool instead of
+        // overwriting it with an idle root tool event.
+        let child_tool = activity(Some("Grep"), None);
+        let preserved = merged_activity(
+            Some(&child_tool),
+            &ask,
+            &root(),
+            Transition::steady(Phase::Idle),
+            Transition::steady(Phase::Working),
+            1,
+        );
+        assert_eq!(preserved.tool.as_deref(), Some("Grep"));
+
+        // When the root leaves activity while a child remains active, the root's tool clears.
+        let root_stopped = merged_activity(
+            Some(&activity(Some("Bash"), None)),
+            &Details::default(),
+            &root(),
+            working_to(Phase::Idle),
+            Transition::steady(Phase::Working),
+            1,
+        );
+        assert_eq!(root_stopped.tool, None);
     }
 }

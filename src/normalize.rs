@@ -19,6 +19,7 @@ use std::io;
 pub(crate) struct HookEnvironment {
     pub codex_home: Option<std::path::PathBuf>,
     pub cwd: String,
+    pub project_dir: Option<String>,
     pub host: String,
     pub terminal: Option<TerminalIdentity>,
     pub tmux: Option<TmuxIdentity>,
@@ -174,7 +175,11 @@ fn agent_details(agent: Agent, event: &str, native: &serde_json::Value) -> Detai
             ..Details::default()
         },
         Agent::Cursor => Details {
-            model: text_field(native.get("model_id").or_else(|| native.get("model"))),
+            model: match (text("model_id"), text("model")) {
+                (Field::Set(value), _) | (_, Field::Set(value)) => Field::Set(value),
+                (Field::Clear, _) | (_, Field::Clear) => Field::Clear,
+                (Field::Keep, Field::Keep) => Field::Keep,
+            },
             problem: if event == "stop" {
                 match native.get("status").and_then(serde_json::Value::as_str) {
                     Some("aborted") => Some("interrupted".into()),
@@ -429,11 +434,12 @@ pub(crate) fn canonical_native_input(agent: Agent, event: &str, input: &str) -> 
         ));
     }
     if agent == Agent::Goose {
-        if let Some(cwd) = native.get("working_dir").cloned() {
-            if !cwd.is_string() {
-                return Err(invalid_native_event(": working_dir must be a string"));
-            }
-            native["cwd"] = cwd;
+        native.as_object_mut().unwrap().remove("cwd");
+        match native.get("working_dir").cloned() {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(cwd)) if cwd.is_empty() => {}
+            Some(cwd @ serde_json::Value::String(_)) => native["cwd"] = cwd,
+            Some(_) => return Err(invalid_native_event(": working_dir must be a string")),
         }
         return serde_json::to_string(&native).map_err(io::Error::other);
     }
@@ -567,17 +573,31 @@ fn session_cwd(
     env: &HookEnvironment,
 ) -> String {
     capped(server_cwd.map_or_else(
-        || match agent {
-            Agent::Cursor => {
-                effective_hook_cwd(agent, &input.to_string(), env.cwd.clone(), Some(&env.cwd))
+        || {
+            match agent {
+                Agent::Cursor => effective_hook_cwd(
+                    agent,
+                    &input.to_string(),
+                    env.cwd.clone(),
+                    env.project_dir.as_deref(),
+                ),
+                Agent::Antigravity => {
+                    effective_hook_cwd(agent, &input.to_string(), env.cwd.clone(), None)
+                }
+                _ => native_cwd
+                    .filter(|cwd| !cwd.is_empty())
+                    .unwrap_or_else(|| env.cwd.clone()),
             }
-            Agent::Antigravity => {
-                effective_hook_cwd(agent, &input.to_string(), env.cwd.clone(), None)
-            }
-            _ => native_cwd.unwrap_or_else(|| env.cwd.clone()),
         },
         str::to_string,
     ))
+}
+
+fn session_id(value: Option<String>) -> String {
+    value
+        .map(capped)
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_default()
 }
 
 pub(crate) fn normalize(
@@ -644,7 +664,7 @@ pub(crate) fn normalize(
     let details = read_details(agent, event, &input, phase, role);
     let traits = read_traits(agent, &input, kind, role);
 
-    let session_id = capped(native.session_id.unwrap_or_default());
+    let session_id = session_id(native.session_id);
     let cwd = session_cwd(agent, &input, native.cwd, server_cwd, env);
     let host = process
         .as_ref()
@@ -690,7 +710,7 @@ pub(crate) fn normalize(
 }
 
 fn classified(status: StatusEvent, details: Details, traits: EventTraits) -> Normalized {
-    if !status.session.id.is_empty() {
+    if !status.session.id.trim().is_empty() {
         Normalized::Recordable(status, details, traits)
     } else if traits.kind != DetailKind::Status {
         Normalized::Ignored
@@ -812,13 +832,28 @@ mod tests {
             input["conversation_id"] = "chat".into();
             let input =
                 canonical_native_input(Agent::Cursor, "sessionStart", &input.to_string()).unwrap();
-            let env = HookEnvironment { cwd, ..env() };
+            let env = HookEnvironment {
+                cwd,
+                project_dir: project.map(str::to_string),
+                ..env()
+            };
             let Normalized::Recordable(event, _, _) =
                 normalize(Agent::Cursor, "sessionStart", &input, &env, None).unwrap()
             else {
                 panic!("recordable");
             };
             assert_eq!(event.session.cwd, expected);
+            let direct_env = HookEnvironment {
+                cwd: "/launch".into(),
+                project_dir: project.map(str::to_string),
+                ..env
+            };
+            let Normalized::Recordable(direct_event, _, _) =
+                normalize(Agent::Cursor, "sessionStart", &input, &direct_env, None).unwrap()
+            else {
+                panic!("recordable");
+            };
+            assert_eq!(direct_event.session.cwd, expected);
         }
     }
 
@@ -1427,5 +1462,204 @@ mod tests {
             ),
             "/project"
         );
+    }
+
+    #[test]
+    fn whitespace_only_session_ids_are_never_recordable() {
+        let padded_past_cap = format!("{}x", " ".repeat(MAX_FIELD_BYTES + 16));
+        for (agent, event) in [
+            (Agent::Claude, "SessionStart"),
+            (Agent::Codex, "SessionStart"),
+            (Agent::Droid, "SessionStart"),
+            (Agent::Qwen, "SessionStart"),
+            (Agent::Kimi, "SessionStart"),
+            (Agent::Opencode, "session.created"),
+            (Agent::Kilo, "session.created"),
+            (Agent::Pi, "session_start"),
+        ] {
+            let Normalized::ForwardOnly(empty_event) =
+                normalize(agent, event, "{}", &env(), Some(process(1))).unwrap()
+            else {
+                panic!("{agent:?} empty session_id should be forward-only");
+            };
+            for blank in ["   ", "\t\n", padded_past_cap.as_str()] {
+                let input = serde_json::json!({"session_id": blank}).to_string();
+                let Normalized::ForwardOnly(status) =
+                    normalize(agent, event, &input, &env(), Some(process(1))).unwrap()
+                else {
+                    panic!("{agent:?} whitespace-only session_id must not be recordable");
+                };
+                assert!(status.session.id.is_empty(), "{agent:?}");
+                assert_eq!(status.binding_id, empty_event.binding_id, "{agent:?}");
+            }
+        }
+        for (agent, event) in [(Agent::Pi, "model_select"), (Agent::Droid, "PostToolUse")] {
+            let result = normalize(
+                agent,
+                event,
+                r#"{"session_id":" \t\n "}"#,
+                &env(),
+                Some(process(1)),
+            )
+            .unwrap();
+            assert!(matches!(result, Normalized::Ignored), "{agent:?} {event}");
+        }
+        let Normalized::ForwardOnly(mut blank_status) = normalize(
+            Agent::Claude,
+            "SessionStart",
+            "{}",
+            &env(),
+            Some(process(1)),
+        )
+        .unwrap() else {
+            panic!("forward-only");
+        };
+        blank_status.session.id = " \t\n".into();
+        assert!(matches!(
+            classified(
+                blank_status.clone(),
+                Details::default(),
+                EventTraits::default()
+            ),
+            Normalized::ForwardOnly(_)
+        ));
+        assert!(matches!(
+            classified(
+                blank_status,
+                Details::default(),
+                EventTraits {
+                    kind: DetailKind::Annotation,
+                    ..EventTraits::default()
+                }
+            ),
+            Normalized::Ignored
+        ));
+        for (agent, event, raw) in [
+            (Agent::Devin, "Stop", r#"{"session_id":"\t\n"}"#),
+            (Agent::Goose, "Stop", r#"{"session_id":"   "}"#),
+            (Agent::Copilot, "Stop", r#"{"sessionId":"\t"}"#),
+            (
+                Agent::Antigravity,
+                "Stop",
+                r#"{"conversationId":"  ","transcriptPath":"/log","fullyIdle":true}"#,
+            ),
+            (Agent::Cursor, "sessionStart", r#"{"conversation_id":"\n"}"#),
+        ] {
+            assert!(
+                canonical_native_input(agent, event, raw).is_err(),
+                "{agent:?} should reject blank session_id"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_native_cwd_and_goose_working_dir_variants_align_with_effective_hook_cwd() {
+        for (agent, event) in [
+            (Agent::Claude, "SessionStart"),
+            (Agent::Devin, "PreToolUse"),
+            (Agent::Copilot, "PreToolUse"),
+        ] {
+            let raw = r#"{"session_id":"s","cwd":""}"#;
+            let canonical = canonical_native_input(agent, event, raw).unwrap();
+            let env = HookEnvironment {
+                cwd: "/launch".into(),
+                ..env()
+            };
+            let Normalized::Recordable(status, _, _) =
+                normalize(agent, event, &canonical, &env, Some(process(1))).unwrap()
+            else {
+                panic!("{agent:?} recordable");
+            };
+            assert_eq!(status.session.cwd, "/launch", "{agent:?}");
+        }
+        for (raw, expected) in [
+            (r#"{"session_id":"s","working_dir":null}"#, "/launch"),
+            (r#"{"session_id":"s","working_dir":""}"#, "/launch"),
+            (r#"{"session_id":"s","cwd":"/stray"}"#, "/launch"),
+            (
+                r#"{"session_id":"s","working_dir":null,"cwd":"/stray"}"#,
+                "/launch",
+            ),
+            (
+                r#"{"session_id":"s","working_dir":"","cwd":"/stray"}"#,
+                "/launch",
+            ),
+            (
+                r#"{"session_id":"s","working_dir":"/work/goose","cwd":"/stray"}"#,
+                "/work/goose",
+            ),
+        ] {
+            assert_eq!(
+                effective_hook_cwd(Agent::Goose, raw, "/launch".into(), None),
+                expected,
+                "{raw}"
+            );
+            let canonical = canonical_native_input(Agent::Goose, "PreToolUse", raw).unwrap();
+            let env = HookEnvironment {
+                cwd: "/launch".into(),
+                ..env()
+            };
+            let Normalized::Recordable(status, _, _) = normalize(
+                Agent::Goose,
+                "PreToolUse",
+                &canonical,
+                &env,
+                Some(process(1)),
+            )
+            .unwrap() else {
+                panic!("recordable: {raw}");
+            };
+            assert_eq!(status.session.cwd, expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn cursor_model_falls_back_when_model_id_is_null_empty_or_wrong_type() {
+        for (payload, expected) in [
+            (
+                serde_json::json!({"session_id":"s","model_id":"claude-4","model":"auto"}),
+                Field::Set("claude-4".into()),
+            ),
+            (
+                serde_json::json!({"session_id":"s","model_id":null,"model":"auto"}),
+                Field::Set("auto".into()),
+            ),
+            (
+                serde_json::json!({"session_id":"s","model_id":"","model":"auto"}),
+                Field::Set("auto".into()),
+            ),
+            (
+                serde_json::json!({"session_id":"s","model_id":" \u{200b} ","model":"auto"}),
+                Field::Set("auto".into()),
+            ),
+            (
+                serde_json::json!({"session_id":"s","model_id":42,"model":"auto"}),
+                Field::Set("auto".into()),
+            ),
+            (
+                serde_json::json!({"session_id":"s","model":"auto"}),
+                Field::Set("auto".into()),
+            ),
+            (
+                serde_json::json!({"session_id":"s","model_id":null}),
+                Field::Clear,
+            ),
+            (
+                serde_json::json!({"session_id":"s","model_id":"","model":""}),
+                Field::Clear,
+            ),
+            (
+                serde_json::json!({"session_id":"s","model":null}),
+                Field::Clear,
+            ),
+            (serde_json::json!({"session_id":"s"}), Field::Keep),
+            (
+                serde_json::json!({"session_id":"s","model_id":42}),
+                Field::Keep,
+            ),
+        ] {
+            let details = details_of(Agent::Cursor, "sessionStart", &payload);
+            assert_eq!(details.model, expected, "{payload}");
+        }
     }
 }

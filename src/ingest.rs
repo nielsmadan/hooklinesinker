@@ -173,6 +173,7 @@ pub(crate) fn handle_ingest(
             normalize(agent, event, &input, env, process).map(|mut normalized| {
                 if agent == Agent::Codex
                     && let Normalized::Recordable(status, details, traits) = &mut normalized
+                    && status.running
                     && !traits.subagent_origin
                     && let Some(home) = &env.codex_home
                     && let Some(title) = crate::codex::session_title(home, &status.session.id)
@@ -273,7 +274,7 @@ pub(crate) fn handle_normalized(
     let fan_out = fan_out_to_sinks(
         ctx.into(),
         forwarded.as_slice(),
-        swept,
+        &swept_events(swept),
         deadline,
         &BTreeSet::new(),
     );
@@ -307,7 +308,7 @@ pub(crate) fn reset_sessions(ctx: &IngestContext) -> io::Result<ResetOutcome> {
     let delivery = fan_out_to_sinks(
         ctx.into(),
         &[],
-        outcome.ended.clone(),
+        &swept_events(outcome.ended.clone()),
         deadline,
         &BTreeSet::new(),
     )
@@ -392,7 +393,7 @@ pub(crate) fn refresh_tmux_sessions(
     let fan_out = fan_out_to_sinks(
         ctx.into(),
         &refreshed_events,
-        Vec::new(),
+        &[],
         deadline,
         &BTreeSet::new(),
     );
@@ -492,20 +493,20 @@ fn reconcile_tmux_refresh(
                     }
                     corrections.push(resend_labelled(&root));
                 }
-                removals.push(removal);
+                removals.push(synthetic_swept_event(removal));
             }
             CurrentStatus::Removed {
                 removal,
                 adopted_by: None,
             } => {
-                corrections.push(removal);
+                removals.push(removal);
             }
         }
     }
     if (corrections.is_empty() && removals.is_empty()) || Instant::now() >= deadline {
         return Vec::new();
     }
-    fan_out_to_sinks(ctx.into(), &corrections, removals, deadline, failed_sinks).problems
+    fan_out_to_sinks(ctx.into(), &corrections, &removals, deadline, failed_sinks).problems
 }
 
 fn delivery_deadline(store: &StatusStore) -> Instant {
@@ -597,7 +598,7 @@ fn converge_status(
             fan_out_to_sinks(
                 ctx.into(),
                 std::slice::from_ref(&resend_labelled(&current)),
-                Vec::new(),
+                &[],
                 deadline,
                 failed_sinks,
             )
@@ -610,7 +611,7 @@ fn converge_status(
             fan_out_to_sinks(
                 ctx.into(),
                 std::slice::from_ref(&resend_labelled(&root)),
-                vec![removal],
+                std::slice::from_ref(&synthetic_swept_event(removal)),
                 deadline,
                 failed_sinks,
             )
@@ -622,8 +623,8 @@ fn converge_status(
         })) => {
             fan_out_to_sinks(
                 ctx.into(),
+                &[],
                 std::slice::from_ref(&removal),
-                Vec::new(),
                 deadline,
                 failed_sinks,
             )
@@ -658,12 +659,12 @@ impl FanOutOutcome {
 fn fan_out_to_sinks(
     ctx: FanOutContext<'_>,
     forwarded: &[StatusEvent],
-    swept: Vec<StatusEvent>,
+    removals: &[StatusEvent],
     deadline: Instant,
     already_failed: &BTreeSet<String>,
 ) -> FanOutOutcome {
     let mut problems = Vec::new();
-    if forwarded.is_empty() && swept.is_empty() {
+    if forwarded.is_empty() && removals.is_empty() {
         return FanOutOutcome::skipped(problems, already_failed);
     }
     let Some(consumers) = ctx.consumers else {
@@ -722,8 +723,8 @@ fn fan_out_to_sinks(
             delivered_events += 1;
         }
     }
-    for swept_event in swept {
-        delivery.send(&synthetic_swept_event(swept_event), Backoff::ThisIngestOnly);
+    for removal in removals {
+        delivery.send(removal, Backoff::ThisIngestOnly);
     }
     let finished = delivery.finish();
     problems.extend(finished.problems);
@@ -898,6 +899,10 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
     }
 }
 
+fn swept_events(events: Vec<StatusEvent>) -> Vec<StatusEvent> {
+    events.into_iter().map(synthetic_swept_event).collect()
+}
+
 fn synthetic_swept_event(mut swept: StatusEvent) -> StatusEvent {
     // The `swept` event name is part of the protocol 1 consumer contract.
     swept.event = "swept".to_string();
@@ -987,5 +992,231 @@ mod tests {
             socket: None,
         });
         assert!(should_resend(&moved, &sent));
+    }
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("hls-ingest-{label}-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingClient {
+        bodies: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl HttpClient for RecordingClient {
+        fn post_json(&self, _url: &str, body: &[u8], _timeout: Duration) -> Result<u16, String> {
+            self.bodies
+                .lock()
+                .unwrap()
+                .push(serde_json::from_slice(body).unwrap());
+            Ok(200)
+        }
+    }
+
+    struct NoProcessLookup;
+
+    impl ProcessLiveness for NoProcessLookup {
+        fn process_is_alive(&self, _identity: &crate::protocol::ProcessIdentity) -> bool {
+            false
+        }
+    }
+
+    impl ProcessLookup for NoProcessLookup {
+        fn owner_of(
+            &self,
+            _hook_pid: u32,
+            _agent: Agent,
+        ) -> Option<crate::protocol::ProcessIdentity> {
+            None
+        }
+    }
+
+    struct EmptyEnv;
+
+    impl EnvSource for EmptyEnv {
+        fn var(&self, _name: &str) -> Option<String> {
+            None
+        }
+
+        fn command_output(&self, _program: &str, _args: &[&str]) -> Option<String> {
+            None
+        }
+
+        fn local_hostname(&self) -> String {
+            "host".into()
+        }
+    }
+
+    fn setup_backing_off_sink(
+        root: &Path,
+        now: Timestamp,
+    ) -> (StatusStore, ConsumerStore, StatusEvent) {
+        let store = StatusStore::open(root).unwrap();
+        let consumers = ConsumerStore::open(root).unwrap();
+        let sink = "http://127.0.0.1:7483/hook";
+        consumers
+            .register(&crate::protocol::Consumer {
+                name: "recovering".into(),
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                capabilities: vec![crate::protocol::Capability::Status],
+                sink: Some(sink.into()),
+            })
+            .unwrap();
+        store
+            .update_sink_states(&BTreeMap::from([(
+                "recovering".into(),
+                Some(SinkState {
+                    sink: sink.into(),
+                    failures: 1,
+                    failing_since: Some(now),
+                    retry_after: Some(now.after_seconds(10)),
+                    last_error: "connection refused".into(),
+                    last_failure_at: now,
+                }),
+            )]))
+            .unwrap();
+        let sent: StatusEvent = serde_json::from_value(serde_json::json!({
+            "protocol": 1,
+            "bindingId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "agent": "codex",
+            "event": "UserPromptSubmit",
+            "phase": "working",
+            "running": true,
+            "observedAt": "2026-10-30T00:00:00Z",
+            "session": {"id": "a", "cwd": "/tmp", "transcriptPath": null},
+            "process": null,
+            "terminal": null,
+            "tmux": null,
+            "git": null,
+            "remoteHost": null
+        }))
+        .unwrap();
+        (store, consumers, sent)
+    }
+
+    #[test]
+    fn convergence_removal_without_adoption_attempts_recovering_sinks_during_backoff() {
+        let dir = TempDir::new("converge-backoff");
+        let now = Timestamp::parse("2026-10-30T00:00:00Z").unwrap();
+        let (store, consumers, sent) = setup_backing_off_sink(&dir.0, now);
+        let client = RecordingClient::default();
+        let liveness = NoProcessLookup;
+        let ctx = IngestContext {
+            store: &store,
+            liveness: &liveness,
+            consumers: Some(&consumers),
+            http_client: &client,
+            now,
+        };
+
+        let problems =
+            converge_on_stored_status(&ctx, &sent, Instant::now() + Duration::from_secs(1));
+        assert!(problems.is_empty(), "{problems:?}");
+        let bodies = client.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["bindingId"], sent.binding_id);
+        assert_eq!(bodies[0]["event"], "UserPromptSubmit");
+        assert_eq!(bodies[0]["running"], false);
+        assert!(!store.sink_states().unwrap()["recovering"].is_failing());
+    }
+
+    #[test]
+    fn tmux_reconciliation_removal_without_adoption_attempts_recovering_sinks_during_backoff() {
+        let dir = TempDir::new("tmux-backoff");
+        let now = Timestamp::parse("2026-10-30T00:00:00Z").unwrap();
+        let (store, consumers, sent) = setup_backing_off_sink(&dir.0, now);
+        let client = RecordingClient::default();
+        let liveness = NoProcessLookup;
+        let ctx = RefreshContext {
+            store: &store,
+            liveness: &liveness,
+            consumers: Some(&consumers),
+            http_client: &client,
+            now,
+        };
+
+        let problems = reconcile_tmux_refresh(
+            &ctx,
+            &EmptyEnv,
+            "/tmp/tmux-1000/default",
+            std::slice::from_ref(&sent),
+            Instant::now() + Duration::from_secs(1),
+            &BTreeSet::new(),
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let bodies = client.bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["bindingId"], sent.binding_id);
+        assert_eq!(bodies[0]["event"], "UserPromptSubmit");
+        assert_eq!(bodies[0]["running"], false);
+        assert!(!store.sink_states().unwrap()["recovering"].is_failing());
+    }
+
+    #[test]
+    fn codex_session_end_skips_the_session_index_scan() {
+        let dir = TempDir::new("codex-end-skip");
+        let codex_home = dir.0.join("codex");
+        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::write(
+            codex_home.join("session_index.jsonl"),
+            "{\"id\":\"s\",\"thread_name\":\"Should not be scanned on end\"}\n",
+        )
+        .unwrap();
+        let store = StatusStore::open(&dir.0).unwrap();
+        let consumers = ConsumerStore::open(&dir.0).unwrap();
+        consumers
+            .register(&crate::protocol::Consumer {
+                name: "sink".into(),
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                capabilities: vec![crate::protocol::Capability::Status],
+                sink: Some("http://127.0.0.1:7483/hook".into()),
+            })
+            .unwrap();
+        let client = RecordingClient::default();
+        let liveness = NoProcessLookup;
+        let ctx = IngestContext {
+            store: &store,
+            liveness: &liveness,
+            consumers: Some(&consumers),
+            http_client: &client,
+            now: Timestamp::parse("2026-10-30T00:00:00Z").unwrap(),
+        };
+        let env = HookEnvironment {
+            codex_home: Some(codex_home),
+            cwd: "/tmp".into(),
+            host: "host".into(),
+            ..HookEnvironment::default()
+        };
+
+        let outcome = handle_ingest(
+            &ctx,
+            Agent::Codex,
+            "SessionEnd",
+            r#"{"session_id":"s"}"#,
+            &env,
+            1,
+        );
+        assert_eq!(outcome.problem, None);
+        let bodies = client.bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["event"], "SessionEnd");
+        assert_eq!(bodies[0]["running"], false);
+        assert!(bodies[0]["session"].get("title").is_none());
     }
 }

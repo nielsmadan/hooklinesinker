@@ -144,19 +144,17 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_string))
                 .unwrap_or_default();
-            let cwd = crate::normalize::effective_hook_cwd(
-                agent,
-                &input,
-                cwd,
-                std::env::var(if agent == Agent::Cursor {
-                    "CURSOR_PROJECT_DIR"
-                } else {
-                    "DEVIN_PROJECT_DIR"
-                })
-                .ok()
-                .as_deref(),
-            );
-            environment::gather_environment(&SystemEnv, cwd)
+            let project_dir = std::env::var(if agent == Agent::Cursor {
+                "CURSOR_PROJECT_DIR"
+            } else {
+                "DEVIN_PROJECT_DIR"
+            })
+            .ok();
+            let cwd =
+                crate::normalize::effective_hook_cwd(agent, &input, cwd, project_dir.as_deref());
+            let mut env = environment::gather_environment(&SystemEnv, cwd);
+            env.project_dir = project_dir;
+            env
         },
         |cwd| environment::gather_server_environment(&SystemEnv, cwd),
     );
