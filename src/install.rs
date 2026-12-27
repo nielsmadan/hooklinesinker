@@ -87,6 +87,12 @@ pub(crate) struct ActiveExecutable {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HookExecutables {
+    pub active: ActiveExecutable,
+    pub prior: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExecutableChoice {
     Keep,
     Declare(PathBuf),
@@ -96,6 +102,11 @@ pub(crate) enum ExecutableChoice {
 #[derive(Serialize, Deserialize)]
 struct Declaration {
     executable: PathBuf,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct ExecutableHistory {
+    executables: Vec<PathBuf>,
 }
 
 struct ActiveVersion {
@@ -119,6 +130,7 @@ pub(crate) struct Installer {
     data_root: PathBuf,
     // In the state root, so deleting the private copy under the data root cannot revert to it.
     declaration_path: PathBuf,
+    history_path: PathBuf,
 }
 
 impl Installer {
@@ -127,6 +139,7 @@ impl Installer {
         Ok(Self {
             data_root: roots.data,
             declaration_path: roots.state.join("executable.json"),
+            history_path: roots.state.join("executable-history.json"),
         })
     }
 
@@ -195,6 +208,13 @@ impl Installer {
         ))
     }
 
+    pub(crate) fn hook_executables(&self) -> io::Result<HookExecutables> {
+        // Read active before history: switches record superseded paths before updating executable.json.
+        let active = self.active_executable()?;
+        let prior = self.read_history()?;
+        Ok(HookExecutables { active, prior })
+    }
+
     fn declared_executable(&self) -> io::Result<Option<PathBuf>> {
         let Some(declaration) = read_json_file::<Declaration>(&self.declaration_path)? else {
             return Ok(None);
@@ -242,6 +262,55 @@ impl Installer {
         }
     }
 
+    fn read_history(&self) -> io::Result<Vec<PathBuf>> {
+        let Some(history) = read_json_file::<ExecutableHistory>(&self.history_path)? else {
+            return Ok(Vec::new());
+        };
+        if let Some(writable) = writable_by_others(&self.history_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing the executable history in {}: {} is writable by other users",
+                    self.history_path.display(),
+                    writable.display()
+                ),
+            ));
+        }
+        for executable in &history.executables {
+            if !executable.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} records a relative executable {}",
+                        self.history_path.display(),
+                        executable.display()
+                    ),
+                ));
+            }
+        }
+        Ok(history.executables)
+    }
+
+    fn record_prior_executable(&self, executable: &Path) -> io::Result<()> {
+        let mut executables = self.read_history()?;
+        if executables.iter().any(|existing| existing == executable) {
+            return Ok(());
+        }
+        executables.push(executable.to_path_buf());
+        if let Some(parent) = self.history_path.parent() {
+            crate::paths::ensure_private_dir(parent)?;
+        }
+        write_json_private(&self.history_path, &ExecutableHistory { executables })
+    }
+
+    fn remove_history(&self) -> io::Result<()> {
+        match fs::remove_file(&self.history_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn declare_locked(&self, path: &Path, protocol_major: u16) -> io::Result<InstalledVersion> {
         if !path.is_absolute() {
             return Err(io::Error::new(
@@ -253,6 +322,11 @@ impl Installer {
             ));
         }
         let installed = compatible_declared(path, protocol_major)?;
+        if let Ok(Some(previous)) = self.declared_executable()
+            && previous != path
+        {
+            self.record_prior_executable(&previous)?;
+        }
         self.write_declaration(path)?;
         Ok(installed)
     }
@@ -393,6 +467,9 @@ impl Installer {
             ExecutableChoice::Declare(path) => self.declare_locked(path, candidate.protocol_major),
             ExecutableChoice::Private => {
                 let installed = self.install_candidate_locked(candidate)?;
+                if let Ok(Some(previous)) = self.declared_executable() {
+                    self.record_prior_executable(&previous)?;
+                }
                 self.remove_declaration()?;
                 Ok(installed)
             }
@@ -453,6 +530,7 @@ impl Installer {
             Err(e) => return Err(e),
         }
         self.remove_declaration()?;
+        self.remove_history()?;
         let removed = consumers.remove(name)?;
         debug_assert_eq!(removed, RemoveOutcome::Removed);
 
@@ -683,6 +761,7 @@ mod tests {
     }
 
     fn hook_manager_in(base: &Path, install: &Installer) -> HookManager {
+        let executables = install.hook_executables().unwrap();
         HookManager::new(HookRoots {
             claude_dir: base.join("claude"),
             codex_dir: base.join("codex"),
@@ -694,19 +773,29 @@ mod tests {
             kimi_code_dir: base.join("kimi-code"),
             goose_root: base.join("goose"),
             copilot_home: base.join("copilot"),
-            binary_path: install.active_executable().unwrap().path,
+            binary_path: executables.active.path,
             home: base.join("home"),
         })
+        .with_prior_executables(executables.prior)
     }
 
     fn deployed_binary(version: &str, protocol: u16) -> PathBuf {
-        deployed_script(&format!(
-            "echo '{{\"protocol\":{protocol},\"version\":\"{version}\"}}'"
-        ))
+        deployed_binary_named("hooklinesinker", version, protocol)
+    }
+
+    fn deployed_binary_named(name: &str, version: &str, protocol: u16) -> PathBuf {
+        deployed_script_named(
+            name,
+            &format!("echo '{{\"protocol\":{protocol},\"version\":\"{version}\"}}'"),
+        )
     }
 
     fn deployed_script(body: &str) -> PathBuf {
-        let path = temp_root("deployed").join("opt/bin/hooklinesinker");
+        deployed_script_named("hooklinesinker", body)
+    }
+
+    fn deployed_script_named(name: &str, body: &str) -> PathBuf {
+        let path = temp_root("deployed").join("opt/bin").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         set_mode(&path, 0o755);
@@ -1045,6 +1134,206 @@ mod tests {
             install.active_executable().unwrap().source,
             ExecutableSource::Private
         );
+    }
+
+    #[test]
+    fn switching_declared_executables_across_backends_and_staggered_refreshes() {
+        let install = installation();
+        let base = temp_root("hooks-declared-staggered");
+        let first = deployed_binary_named("hls-alpha", "1.6.0", 1);
+        let second = deployed_binary_named("hls-beta", "1.7.0", 1);
+        let third = deployed_binary_named("hls-gamma", "1.8.0", 1);
+
+        let wave_one = [Agent::Claude, Agent::Cursor, Agent::Kimi];
+        let wave_two = [Agent::Droid, Agent::Copilot, Agent::Antigravity];
+
+        declare(&install, &first).unwrap();
+        for agent in wave_one {
+            assert_eq!(
+                hook_manager_in(&base, &install)
+                    .install(agent)
+                    .unwrap()
+                    .state,
+                HookState::Installed,
+                "{agent:?}"
+            );
+        }
+
+        declare(&install, &second).unwrap();
+        for agent in wave_two {
+            assert_eq!(
+                hook_manager_in(&base, &install)
+                    .install(agent)
+                    .unwrap()
+                    .state,
+                HookState::Installed,
+                "{agent:?}"
+            );
+        }
+
+        declare(&install, &third).unwrap();
+        fs::remove_file(&first).unwrap();
+        fs::remove_file(&second).unwrap();
+
+        let hooks = hook_manager_in(&base, &install);
+        for agent in wave_one.into_iter().chain(wave_two) {
+            let before = hooks.status(agent).unwrap();
+            assert_eq!(before.state, HookState::Drifted, "{agent:?}");
+            let after = hooks.install(agent).unwrap();
+            assert_eq!(after.state, HookState::Installed, "{agent:?}");
+            assert!(
+                after
+                    .entries
+                    .iter()
+                    .all(|entry| entry.command.starts_with(&third.display().to_string())),
+                "{agent:?} did not replace prior hook: {:?}",
+                after.entries
+            );
+        }
+    }
+
+    #[test]
+    fn returning_to_private_removes_declaration_for_older_readers_while_keeping_history() {
+        let install = installation();
+        let base = temp_root("hooks-return-private");
+        let deployed = deployed_binary_named("hls-alpha", "1.6.0", 1);
+        declare(&install, &deployed).unwrap();
+        hook_manager_in(&base, &install)
+            .install(Agent::Claude)
+            .unwrap();
+
+        install
+            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private)
+            .unwrap();
+
+        assert!(
+            !install.declaration_path.exists(),
+            "executable.json must be removed so older CLIs see private mode"
+        );
+        assert!(
+            read_json_file::<Declaration>(&install.declaration_path)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(install.hook_executables().unwrap().prior, vec![deployed]);
+
+        let hooks = hook_manager_in(&base, &install);
+        assert_eq!(
+            hooks.status(Agent::Claude).unwrap().state,
+            HookState::Drifted
+        );
+        let refreshed = hooks.install(Agent::Claude).unwrap();
+        assert_eq!(refreshed.state, HookState::Installed);
+        assert!(refreshed.entries.iter().all(|entry| {
+            entry
+                .command
+                .starts_with(&install.private_binary_path().display().to_string())
+        }));
+    }
+
+    #[test]
+    fn last_consumer_uninstall_removes_prior_and_active_declared_hooks_and_clears_history() {
+        let install = installation();
+        let base = temp_root("hooks-last-consumer-prior");
+        let first = deployed_binary_named("hls-alpha", "1.6.0", 1);
+        let second = deployed_binary_named("hls-beta", "1.7.0", 1);
+        let consumers = ConsumerStore::open(temp_root("consumers-last-prior")).unwrap();
+        consumers
+            .register(&Consumer {
+                name: "rollout".into(),
+                protocol: 1,
+                capabilities: vec![Capability::Status],
+                sink: None,
+            })
+            .unwrap();
+
+        declare(&install, &first).unwrap();
+        let claude_path = base.join("claude/settings.json");
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        let foreign_same_basename = serde_json::json!({
+            "hooks": [{
+                "type": "command",
+                "command": "/unrelated/hls-alpha ingest --agent claude --event Stop",
+                "timeout": 5
+            }]
+        });
+        fs::write(
+            &claude_path,
+            serde_json::json!({"hooks": {"Stop": [foreign_same_basename]}}).to_string(),
+        )
+        .unwrap();
+        hook_manager_in(&base, &install)
+            .install(Agent::Claude)
+            .unwrap();
+
+        declare(&install, &second).unwrap();
+        hook_manager_in(&base, &install)
+            .install(Agent::Kimi)
+            .unwrap();
+
+        let hooks = hook_manager_in(&base, &install);
+        install
+            .uninstall_consumer(&consumers, &hooks, "rollout")
+            .unwrap();
+
+        let claude_after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert_eq!(
+            claude_after["hooks"]["Stop"],
+            serde_json::json!([foreign_same_basename])
+        );
+        assert_eq!(
+            hook_manager_in(&base, &install)
+                .status(Agent::Kimi)
+                .unwrap()
+                .state,
+            HookState::Missing
+        );
+        assert!(!install.declaration_path.exists());
+        assert!(!install.history_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_writable_or_relative_history_file_is_refused() {
+        let install = installation();
+        let first = deployed_binary_named("hls-alpha", "1.6.0", 1);
+        let second = deployed_binary_named("hls-beta", "1.7.0", 1);
+        declare(&install, &first).unwrap();
+        declare(&install, &second).unwrap();
+        set_mode(&install.history_path, 0o622);
+
+        let err = install.hook_executables().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        set_mode(&install.history_path, 0o600);
+        fs::write(&install.history_path, r#"{"executables":["relative/hls"]}"#).unwrap();
+        let err = install.hook_executables().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn unreadable_declaration_still_recovers_on_return_to_private_or_explicit_declare() {
+        let install = installation();
+        fs::create_dir_all(install.declaration_path.parent().unwrap()).unwrap();
+        fs::write(&install.declaration_path, "{").unwrap();
+
+        let deployed = deployed_binary_named("hls-recovered", "1.6.0", 1);
+        let declared = declare(&install, &deployed).unwrap();
+        assert_eq!(declared.executable, deployed);
+        assert_eq!(install.active_executable().unwrap().path, deployed);
+        assert_eq!(
+            install.hook_executables().unwrap().prior,
+            Vec::<PathBuf>::new()
+        );
+
+        fs::write(&install.declaration_path, "{").unwrap();
+        let installed = install
+            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private)
+            .unwrap();
+
+        assert_eq!(installed.active_version, "0.3.0");
+        assert!(!install.declaration_path.exists());
     }
 
     #[test]
