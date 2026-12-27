@@ -40,6 +40,11 @@ impl Consumer {
     }
 }
 
+#[derive(Deserialize)]
+struct ConsumerProtocolRecord {
+    protocol: u16,
+}
+
 #[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ConsumerRegistration {
@@ -172,6 +177,23 @@ impl ConsumerStore {
 
     pub(crate) fn parse_problems(&self) -> io::Result<Vec<String>> {
         Ok(self.snapshot()?.problems)
+    }
+
+    pub(crate) fn registered_protocols(&self) -> io::Result<Vec<u16>> {
+        let _guard = self.lock()?;
+        let scanned = read_json_records(&self.consumers_dir, "consumer", |_, bytes| {
+            serde_json::from_slice::<ConsumerProtocolRecord>(bytes)
+                .map(|record| record.protocol)
+                .map_err(|e| e.to_string())
+        })?;
+        let mut protocols: Vec<u16> = scanned
+            .records
+            .into_iter()
+            .map(|(_, protocol)| protocol)
+            .collect();
+        protocols.sort_unstable();
+        protocols.dedup();
+        Ok(protocols)
     }
 
     fn clear_retry_state(&self, consumer: &str) {
