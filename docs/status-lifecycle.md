@@ -532,7 +532,7 @@ an agent's vocabulary is itself recorded, so a vocabulary change is visible rath
 silent. Store-open and stdin-read failures return before normalization and sweeping.
 The health log retains at most 50 problems, and a repeat of an identical problem refreshes
 its entry instead of evicting the other 49. Each problem carries a `kind`. A `sink` failure
-identifies an individual consumer. `sinkFanout` covers consumer lookup, retry state, and
+identifies an individual consumer. `sinkFanout` covers consumer store open and lookup, retry state, and
 the delivery budget. The remaining kinds are `ingest`, `sweep`, and `other`. Records written
 before the field read back as `other`.
 `observedAt` is parsed once, at deserialization, so an unparseable timestamp fails the

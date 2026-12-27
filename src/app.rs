@@ -127,7 +127,7 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
         Ok(consumers) => Some(consumers),
         Err(e) => {
             let _ = store.record_health(HealthProblem::new(
-                HealthKind::Other,
+                HealthKind::SinkFanout,
                 format!("failed to open consumer store: {e}"),
             ));
             None
@@ -375,7 +375,7 @@ fn reset_ledger() -> Result<ResetOutcome, String> {
     let consumers = ConsumerStore::open(&root)
         .inspect_err(|e| {
             let _ = store.record_health(HealthProblem::new(
-                HealthKind::Other,
+                HealthKind::SinkFanout,
                 format!("failed to open consumer store: {e}"),
             ));
         })
