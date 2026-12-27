@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_OUTPUT_CAP: u64 = 64 * 1024;
+const MAX_SYMLINK_HOPS: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SemVer {
@@ -270,7 +271,7 @@ impl Installer {
         }
     }
 
-    fn read_history(&self) -> io::Result<Vec<PathBuf>> {
+    pub(crate) fn read_history(&self) -> io::Result<Vec<PathBuf>> {
         let Some(history) = read_json_file::<ExecutableHistory>(&self.history_path)? else {
             return Ok(Vec::new());
         };
@@ -330,6 +331,19 @@ impl Installer {
             ));
         }
         let installed = compatible_declared(path, protocol_major)?;
+        if let Some(parent) = self.declaration_path.parent() {
+            crate::paths::ensure_private_dir(parent)?;
+            if let Some(writable) = writable_by_others(parent) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing the declaration in {}: {} is writable by other users",
+                        self.declaration_path.display(),
+                        writable.display()
+                    ),
+                ));
+            }
+        }
         if let Ok(Some(previous)) = self.declared_executable()
             && previous != path
         {
@@ -392,8 +406,17 @@ impl Installer {
         self.install_candidate_locked(candidate)
     }
 
+    fn active_version_for_install(&self) -> io::Result<Option<ActiveVersion>> {
+        match self.active_version() {
+            // A dangling bin/hooklinesinker whose versions/<ver>/ directory or protocol marker
+            // was removed is damaged state that activation should repair rather than aborting.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result,
+        }
+    }
+
     fn install_candidate_locked(&self, candidate: &Candidate) -> io::Result<InstalledVersion> {
-        match self.active_version()? {
+        match self.active_version_for_install()? {
             None => self.activate(candidate),
             Some(active) => {
                 if candidate.protocol_major != active.protocol_major {
@@ -405,10 +428,7 @@ impl Installer {
                         ),
                     ));
                 }
-                if !self.active_binary_is_usable(&active) {
-                    return self.activate(candidate);
-                }
-                if candidate.version > active.version {
+                if !self.active_binary_is_usable(&active) || candidate.version > active.version {
                     self.activate(candidate)
                 } else {
                     Ok(self.private_installed(active.version_str, active.protocol_major))
@@ -473,7 +493,7 @@ impl Installer {
         consumers: Option<&ConsumerStore>,
     ) -> io::Result<()> {
         if !self.has_declaration()? {
-            if let Some(active) = self.active_version()? {
+            if let Some(active) = self.active_version_for_install()? {
                 if active.protocol_major != candidate.protocol_major {
                     return Err(incompatible_protocol_error(
                         candidate.protocol_major,
@@ -515,7 +535,7 @@ impl Installer {
             ExecutableChoice::Declare(path) => self.declare_locked(path, candidate.protocol_major),
             ExecutableChoice::Private => {
                 let installed = if self.has_declaration()? {
-                    match self.active_version()? {
+                    match self.active_version_for_install()? {
                         Some(active)
                             if active.protocol_major == candidate.protocol_major
                                 && self.active_binary_is_usable(&active)
@@ -541,6 +561,37 @@ impl Installer {
         }
     }
 
+    pub(crate) fn uninstall_consumer_with(
+        &self,
+        consumers: &ConsumerStore,
+        name: &str,
+        make_hooks: impl FnOnce(PathBuf) -> io::Result<HookManager>,
+    ) -> io::Result<UninstallOutcome> {
+        let _guard = self.lock()?;
+        let registered = consumers.list()?;
+        if !registered.iter().any(|consumer| consumer.name == name) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("consumer {name} is not registered"),
+            ));
+        }
+        if registered.len() > 1 {
+            let removed = consumers.remove(name)?;
+            debug_assert_eq!(removed, RemoveOutcome::Removed);
+            return Ok(UninstallOutcome {
+                was_last_consumer: false,
+                leftover_hooks: Vec::new(),
+            });
+        }
+
+        let binary_path = self
+            .active_executable()
+            .map_or_else(|_| self.private_binary_path(), |active| active.path);
+        let hooks = make_hooks(binary_path)?;
+        self.teardown_last_consumer_locked(consumers, &hooks, name)
+    }
+
+    #[cfg(test)]
     pub(crate) fn uninstall_consumer(
         &self,
         consumers: &ConsumerStore,
@@ -563,19 +614,32 @@ impl Installer {
                 leftover_hooks: Vec::new(),
             });
         }
+        self.teardown_last_consumer_locked(consumers, hooks, name)
+    }
 
+    fn teardown_last_consumer_locked(
+        &self,
+        consumers: &ConsumerStore,
+        hooks: &HookManager,
+        name: &str,
+    ) -> io::Result<UninstallOutcome> {
         // Aborting mid-loop would leave earlier agents torn down, the consumer registered,
         // and every retry failing at the same agent, so collect refusals and finish.
         let mut leftover_hooks = Vec::new();
         for agent in Agent::ALL {
             match hooks.uninstall(agent) {
                 Ok(status) if status.state == crate::hooks::HookState::Missing => {}
-                Ok(status) => leftover_hooks.push(format!(
-                    "{} hooks remain {} at {}",
-                    agent.as_str(),
-                    status.state.as_str(),
-                    status.path.display()
-                )),
+                Ok(status) => {
+                    let reason = status
+                        .reason
+                        .map_or_default(|reason| format!(" ({reason})"));
+                    leftover_hooks.push(format!(
+                        "{} hooks remain {}{reason} at {}",
+                        agent.as_str(),
+                        status.state.as_str(),
+                        status.path.display()
+                    ));
+                }
                 Err(e) => {
                     leftover_hooks.push(format!(
                         "{} hooks could not be removed: {e}",
@@ -673,25 +737,132 @@ fn compatible_declared(path: &Path, protocol_major: u16) -> io::Result<Installed
     Ok(installed)
 }
 
+enum PendingComponent {
+    RootDir,
+    ParentDir,
+    Normal(std::ffi::OsString),
+}
+
+fn push_components(stack: &mut Vec<PendingComponent>, path: &Path) {
+    for comp in path.components().rev() {
+        match comp {
+            std::path::Component::RootDir => stack.push(PendingComponent::RootDir),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => stack.push(PendingComponent::ParentDir),
+            std::path::Component::Normal(name) => {
+                stack.push(PendingComponent::Normal(name.to_os_string()));
+            }
+            std::path::Component::Prefix(prefix) => {
+                stack.push(PendingComponent::Normal(prefix.as_os_str().to_os_string()));
+            }
+        }
+    }
+}
+
 // Hooks run the declared path on every agent event, so anyone who can replace it must already be
 // trusted; a sticky directory such as /tmp only lets its owners replace entries.
 fn writable_by_others(path: &Path) -> Option<PathBuf> {
-    let canonical = fs::canonicalize(path).ok();
-    path.ancestors()
-        .chain(canonical.iter().flat_map(|path| path.ancestors()))
-        .find(|candidate| fs::metadata(candidate).is_ok_and(|meta| others_can_replace(&meta)))
-        .map(Path::to_path_buf)
+    writable_by_others_with_uid(path, current_effective_uid())
+}
+
+fn writable_by_others_with_uid(path: &Path, current_uid: Option<u32>) -> Option<PathBuf> {
+    let start = if path.is_relative() {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut pending = Vec::new();
+    push_components(&mut pending, &start);
+
+    let mut current = PathBuf::new();
+    let mut hops = 0usize;
+
+    while let Some(comp) = pending.pop() {
+        match comp {
+            PendingComponent::RootDir => {
+                current.clear();
+                current.push(Path::new("/"));
+            }
+            PendingComponent::ParentDir => {
+                current.pop();
+            }
+            PendingComponent::Normal(name) => {
+                current.push(name);
+            }
+        }
+
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+
+        if others_can_replace_with_uid(&meta, current_uid) {
+            return Some(current);
+        }
+
+        if meta.file_type().is_symlink() {
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Some(current);
+            }
+            let Ok(target) = fs::read_link(&current) else {
+                return Some(current);
+            };
+            if target.is_absolute() {
+                current.clear();
+            } else {
+                current.pop();
+            }
+            push_components(&mut pending, &target);
+        }
+    }
+
+    None
 }
 
 #[cfg(unix)]
-fn others_can_replace(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt;
+fn current_effective_uid() -> Option<u32> {
+    use std::sync::OnceLock;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    static CURRENT_UID: OnceLock<Option<u32>> = OnceLock::new();
+    *CURRENT_UID.get_or_init(|| {
+        let mut system = System::new().ok()?;
+        let pid = Pid::from_u32(std::process::id());
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing().with_user(UpdateKind::Always),
+        );
+        let process = system.process(pid)?;
+        process
+            .effective_user_id()
+            .or_else(|| process.user_id())
+            .map(|uid| **uid)
+    })
+}
+
+#[cfg(not(unix))]
+fn current_effective_uid() -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn others_can_replace_with_uid(metadata: &fs::Metadata, current_uid: Option<u32>) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let uid = metadata.uid();
+    if uid != 0 && current_uid != Some(uid) {
+        return true;
+    }
+    if metadata.file_type().is_symlink() {
+        return false;
+    }
     let mode = metadata.permissions().mode();
     mode & 0o022 != 0 && !(metadata.is_dir() && mode & 0o1000 != 0)
 }
 
 #[cfg(not(unix))]
-fn others_can_replace(_metadata: &fs::Metadata) -> bool {
+fn others_can_replace_with_uid(_metadata: &fs::Metadata, _current_uid: Option<u32>) -> bool {
     false
 }
 
@@ -770,15 +941,57 @@ fn probe_executable(path: &Path, timeout: Duration) -> io::Result<VersionRespons
 }
 
 fn copy_executable_and_fsync(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::copy(src, dst)?;
-    let file = File::open(dst)?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_COPY_ID: AtomicU64 = AtomicU64::new(0);
+
+    let mut source = File::open(src)?;
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = dst
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("hooklinesinker"));
+
+    let (tmp_path, mut file) = (|| -> io::Result<(PathBuf, File)> {
+        for _ in 0..100 {
+            let id = NEXT_COPY_ID.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = std::ffi::OsString::from(".");
+            tmp_name.push(file_name);
+            tmp_name.push(format!(".tmp-{}-{id}", std::process::id()));
+            let tmp_path = parent.join(tmp_name);
+            let mut options = fs::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o755);
+            }
+            match options.open(&tmp_path) {
+                Ok(file) => return Ok((tmp_path, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("could not allocate a temporary file for {}", dst.display()),
+        ))
+    })()?;
+
+    let result = (|| -> io::Result<()> {
+        io::copy(&mut source, &mut file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, dst)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -1148,6 +1361,87 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn multi_hop_symlink_through_writable_directory_is_refused() {
+        let base = temp_root("multihop-writable");
+        let safe_dir = base.join("safe");
+        let writable_dir = base.join("writable");
+        fs::create_dir_all(&safe_dir).unwrap();
+        fs::create_dir_all(&writable_dir).unwrap();
+        set_mode(&safe_dir, 0o755);
+        set_mode(&writable_dir, 0o777);
+
+        let target = deployed_binary("1.6.0", 1);
+        let hop_b = writable_dir.join("hop-b");
+        let hop_a = safe_dir.join("hop-a");
+        symlink(&target, &hop_b).unwrap();
+        symlink(&hop_b, &hop_a).unwrap();
+
+        let install = installation();
+        let error = declare(&install, &hop_a).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains("writable by other users"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&writable_dir.display().to_string()),
+            "{error}"
+        );
+
+        // Tightening the intermediate directory lets the clean multi-hop chain succeed.
+        set_mode(&writable_dir, 0o755);
+        let installed = declare(&install, &hop_a).unwrap();
+        assert_eq!(installed.executable, hop_a);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_uid_entries_in_sticky_directory_are_rejected() {
+        let base = temp_root("sticky-foreign-uid");
+        let sticky_dir = base.join("sticky");
+        fs::create_dir_all(&sticky_dir).unwrap();
+        set_mode(&sticky_dir, 0o1777);
+        let file = sticky_dir.join("hooklinesinker");
+        fs::write(&file, "#!/bin/sh\n").unwrap();
+        set_mode(&file, 0o755);
+        let link = sticky_dir.join("link");
+        symlink(&file, &link).unwrap();
+
+        let me = current_effective_uid().expect("unix process has an effective uid");
+        let other = me.wrapping_add(1).max(1);
+        let file_meta = fs::symlink_metadata(&file).unwrap();
+        let link_meta = fs::symlink_metadata(&link).unwrap();
+        let sticky_meta = fs::symlink_metadata(&sticky_dir).unwrap();
+
+        assert!(!others_can_replace_with_uid(&sticky_meta, Some(me)));
+        assert!(!others_can_replace_with_uid(&file_meta, Some(me)));
+        assert!(!others_can_replace_with_uid(&link_meta, Some(me)));
+        assert!(others_can_replace_with_uid(&file_meta, Some(other)));
+        assert!(others_can_replace_with_uid(&link_meta, Some(other)));
+        assert!(others_can_replace_with_uid(&sticky_meta, Some(other)));
+
+        // Root-owned system paths remain trusted for any non-root user.
+        let root_meta = fs::symlink_metadata("/").unwrap();
+        assert!(!others_can_replace_with_uid(&root_meta, Some(other)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_is_bounded_and_rejected() {
+        let base = temp_root("symlink-loop");
+        fs::create_dir_all(&base).unwrap();
+        let a = base.join("a");
+        let b = base.join("b");
+        symlink(&b, &a).unwrap();
+        symlink(&a, &b).unwrap();
+
+        assert!(writable_by_others(&a).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_declaration_others_can_write_is_not_followed() {
         let install = installation();
         declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
@@ -1156,6 +1450,38 @@ mod tests {
         let error = install.active_executable().unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn declaring_under_a_writable_state_ancestor_is_refused_without_writing_declaration() {
+        let state_parent = temp_root("writable-state-parent").join("state-parent");
+        fs::create_dir_all(&state_parent).unwrap();
+        set_mode(&state_parent, 0o775);
+        let install = Installer::open(InstallRoots {
+            data: temp_root("writable-state-data"),
+            state: state_parent.join("hooklinesinker"),
+        })
+        .unwrap();
+        let deployed = deployed_binary("1.6.0", 1);
+
+        let error = declare(&install, &deployed).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains("writable by other users"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&state_parent.display().to_string())
+        );
+        assert!(!install.declaration_path.exists());
+        assert_eq!(
+            install.active_executable().unwrap().source,
+            ExecutableSource::Private
+        );
     }
 
     #[test]
@@ -1687,6 +2013,43 @@ mod tests {
     }
 
     #[test]
+    fn missing_version_dir_or_protocol_marker_is_repaired_from_the_candidate() {
+        for remove_whole_dir in [true, false] {
+            let install = installation_with_active("0.2.0", 1);
+            let version_dir = install.versions_dir().join("0.2.0");
+            if remove_whole_dir {
+                fs::remove_dir_all(&version_dir).unwrap();
+            } else {
+                fs::remove_file(version_dir.join("protocol")).unwrap();
+            }
+            let replacement = candidate("0.1.0", 1);
+
+            let result = install
+                .select_executable_locked(&replacement, &ExecutableChoice::Keep, None)
+                .unwrap();
+            assert_eq!(result.active_version, "0.1.0");
+            assert_eq!(
+                fs::read(install.private_binary_path()).unwrap(),
+                fs::read(&replacement.binary_path).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn missing_active_binary_still_rejects_incompatible_protocol_major() {
+        let install = installation_with_active("0.2.0", 1);
+        let active_target = install.versions_dir().join("0.2.0").join("hooklinesinker");
+        fs::remove_file(&active_target).unwrap();
+
+        let error = install
+            .install_candidate(&candidate("0.3.0", 2))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("incompatible"), "{error}");
+        assert!(!install.versions_dir().join("0.3.0").exists());
+    }
+
+    #[test]
     fn newer_compatible_candidate_replaces_the_active_version() {
         let install = installation_with_active("0.2.0", 1);
         let result = install.install_candidate(&candidate("0.3.0", 1)).unwrap();
@@ -1700,6 +2063,59 @@ mod tests {
         assert!(result.is_err());
         let active = install.install_candidate(&candidate("0.2.0", 1)).unwrap();
         assert_eq!(active.active_version, "0.2.0");
+    }
+
+    #[test]
+    fn copy_executable_and_fsync_replaces_atomically_and_leaves_no_temp_files() {
+        use std::io::Read;
+
+        let dir = temp_root("atomic-copy");
+        fs::create_dir_all(&dir).unwrap();
+        let src1 = dir.join("src1");
+        let src2 = dir.join("src2");
+        let dst = dir.join("hooklinesinker");
+        fs::write(&src1, b"#!/bin/sh\necho v1\n").unwrap();
+        fs::write(&src2, b"#!/bin/sh\necho v2-longer\n").unwrap();
+
+        copy_executable_and_fsync(&src1, &dst).unwrap();
+        let mut old_handle = File::open(&dst).unwrap();
+        #[cfg(unix)]
+        let old_ino = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = fs::metadata(&dst).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+            meta.ino()
+        };
+
+        copy_executable_and_fsync(&src2, &dst).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), b"#!/bin/sh\necho v2-longer\n");
+        let mut old_bytes = Vec::new();
+        old_handle.read_to_end(&mut old_bytes).unwrap();
+        assert_eq!(old_bytes, b"#!/bin/sh\necho v1\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let meta = fs::metadata(&dst).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+            assert_ne!(meta.ino(), old_ino);
+        }
+
+        // Failed copy leaves existing destination intact and leaves no temp files behind.
+        let missing = dir.join("does-not-exist");
+        assert_eq!(
+            copy_executable_and_fsync(&missing, &dst)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(fs::read(&dst).unwrap(), b"#!/bin/sh\necho v2-longer\n");
+        let leftover_temps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftover_temps.is_empty(), "{leftover_temps:?}");
     }
 
     #[test]

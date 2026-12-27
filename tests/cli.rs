@@ -3143,3 +3143,210 @@ fn sessions_refresh_tmux_cli_contract_and_error_handling() {
     drop(sleeper);
     std::fs::remove_dir_all(temp).unwrap();
 }
+
+#[test]
+fn ingest_and_reset_isolate_consumer_store_open_failures_as_sink_fanout() {
+    for mode in ["ingest", "reset"] {
+        let temp = unique_temp_dir(&format!("consumer-store-open-{mode}"));
+        let state_dir = temp.join("hooklinesinker");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("consumers"), "not a directory").unwrap();
+
+        match mode {
+            "ingest" => {
+                let output = hooklinesinker_isolated(&temp)
+                    .args(["ingest", "--agent", "claude", "--event", "Stop"])
+                    .write_stdin(r#"{"session_id":"s1","cwd":"/tmp"}"#)
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+            }
+            "reset" => {
+                let output = hooklinesinker_isolated(&temp)
+                    .args(["sessions", "reset", "--json"])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+            }
+            _ => unreachable!(),
+        }
+
+        let sessions: Value = serde_json::from_slice(
+            &hooklinesinker_isolated(&temp)
+                .args(["sessions", "--json"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        assert_eq!(
+            sessions["problems"],
+            serde_json::json!([]),
+            "{mode}: consumer store error leaked into sessions problems"
+        );
+
+        let doctor: Value = serde_json::from_slice(
+            &hooklinesinker_isolated(&temp)
+                .args(["doctor", "--json"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let checks = doctor["checks"].as_array().unwrap();
+        assert!(
+            checks.iter().any(|c| {
+                c["name"] == "last_sink_error"
+                    && c["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("failed to open consumer store")
+            }),
+            "{mode}: missing consumer store error in last_sink_error: {checks:?}"
+        );
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "ingest_problems" && c["ok"] == true),
+            "{mode}: ingest_problems should stay ok: {checks:?}"
+        );
+
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+}
+
+#[test]
+fn uninstall_non_last_consumer_ignores_corrupt_declaration_and_invalid_agent_env() {
+    let temp = unique_temp_dir("uninstall-non-last-corrupt-decl");
+    for consumer in ["alpha", "beta"] {
+        let output = hooklinesinker_isolated(&temp)
+            .args(["install", "--consumer", consumer])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    let declaration = temp.join("hooklinesinker/executable.json");
+    std::fs::write(&declaration, "{not-json").unwrap();
+
+    let output = hooklinesinker_isolated(&temp)
+        .env("OPENCODE_CONFIG_DIR", "relative/opencode")
+        .args(["uninstall", "--consumer", "alpha"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("removed consumer alpha"));
+    assert!(!stdout.contains("last consumer"));
+    assert!(declaration.exists());
+
+    let consumers: Value = serde_json::from_slice(
+        &hooklinesinker_isolated(&temp)
+            .args(["consumers", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let names: Vec<&str> = consumers["consumers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["beta"]);
+
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn uninstall_last_consumer_recovers_from_corrupt_declaration() {
+    let temp = unique_temp_dir("uninstall-last-corrupt-decl");
+    install_isolated(&temp);
+    let install_hooks = hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "claude"])
+        .output()
+        .unwrap();
+    assert!(install_hooks.status.success());
+
+    let declaration = temp.join("hooklinesinker/executable.json");
+    std::fs::write(&declaration, "{not-json").unwrap();
+
+    let output = hooklinesinker_isolated(&temp)
+        .args(["uninstall", "--consumer", "test"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("last consumer; hooks and active binary removed")
+    );
+    assert!(!declaration.exists());
+
+    let hook_status: Value = serde_json::from_slice(
+        &hooklinesinker_isolated(&temp)
+            .args(["hooks", "status", "--agent", "claude", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(hook_status["state"], "missing");
+
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn hooks_install_uninstall_and_last_consumer_uninstall_include_unsupported_reason() {
+    let temp = unique_temp_dir("hooks-unsupported-reason");
+    install_isolated(&temp);
+
+    let plugin = temp.join("home/.config/opencode/plugins/hooklinesinker-opencode.ts");
+    std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+    std::fs::write(&plugin, "// unrelated user plugin\n").unwrap();
+
+    let install_err = hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "opencode"])
+        .output()
+        .unwrap();
+    assert!(!install_err.status.success());
+    let install_stderr = String::from_utf8_lossy(&install_err.stderr);
+    assert!(
+        install_stderr.contains("unsupported (the file is not one this tool generated)"),
+        "stderr: {install_stderr}"
+    );
+
+    let uninstall_err = hooklinesinker_isolated(&temp)
+        .args(["hooks", "uninstall", "--agent", "opencode"])
+        .output()
+        .unwrap();
+    assert!(!uninstall_err.status.success());
+    let uninstall_stderr = String::from_utf8_lossy(&uninstall_err.stderr);
+    assert!(
+        uninstall_stderr.contains("unsupported (the file is not one this tool generated)"),
+        "stderr: {uninstall_stderr}"
+    );
+
+    let consumer_uninstall = hooklinesinker_isolated(&temp)
+        .args(["uninstall", "--consumer", "test"])
+        .output()
+        .unwrap();
+    assert!(consumer_uninstall.status.success());
+    let leftover_stderr = String::from_utf8_lossy(&consumer_uninstall.stderr);
+    assert!(
+        leftover_stderr.contains(
+            "opencode hooks remain unsupported (the file is not one this tool generated)"
+        ),
+        "stderr: {leftover_stderr}"
+    );
+
+    std::fs::remove_dir_all(temp).unwrap();
+}

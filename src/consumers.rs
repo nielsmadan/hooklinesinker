@@ -208,10 +208,17 @@ impl ConsumerStore {
         let scanned = read_json_records(&self.consumers_dir, "consumer", |path, bytes| {
             let registration = serde_json::from_slice::<ConsumerRegistration>(bytes)
                 .map_err(|e| format!("failed to parse consumer record {}: {e}", path.display()))?;
-            registration
-                .consumer
+            let consumer = &registration.consumer;
+            consumer
                 .validate()
                 .map_err(|e| format!("invalid consumer record {}: {e}", path.display()))?;
+            if path.file_stem() != Some(std::ffi::OsStr::new(&consumer.name)) {
+                return Err(format!(
+                    "invalid consumer record {}: filename does not match consumer name {:?}",
+                    path.display(),
+                    consumer.name
+                ));
+            }
             Ok(registration)
         })?;
         Ok(ConsumerSnapshot {
@@ -467,6 +474,36 @@ mod tests {
                 .problems
                 .iter()
                 .any(|p| p.contains("unreadable.json"))
+        );
+        assert_eq!(store.list().unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn snapshot_reports_consumer_filename_mismatch_as_problem() {
+        let root = temp_root();
+        let store = ConsumerStore::open(root.clone()).unwrap();
+        store
+            .register(&consumer("juggler", &["status"], None))
+            .unwrap();
+        fs::copy(
+            root.join("consumers/juggler.json"),
+            root.join("consumers/juggler-bak.json"),
+        )
+        .unwrap();
+
+        let snapshot = store.snapshot().unwrap();
+        assert_eq!(snapshot.registrations.len(), 1);
+        assert_eq!(snapshot.registrations[0].consumer.name, "juggler");
+        assert_eq!(snapshot.problems.len(), 1);
+        assert!(
+            snapshot.problems[0].contains("juggler-bak.json"),
+            "{:?}",
+            snapshot.problems
+        );
+        assert!(
+            snapshot.problems[0].contains("does not match consumer name"),
+            "{:?}",
+            snapshot.problems
         );
         assert_eq!(store.list().unwrap_err().kind(), io::ErrorKind::InvalidData);
     }

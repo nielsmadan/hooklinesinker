@@ -1078,18 +1078,13 @@ mod tests {
                 sink: Some(sink.into()),
             })
             .unwrap();
+        let snapshot = consumers.snapshot().unwrap();
         store
-            .update_sink_states(&BTreeMap::from([(
-                "recovering".into(),
-                Some(SinkState {
-                    sink: sink.into(),
-                    failures: 1,
-                    failing_since: Some(now),
-                    retry_after: Some(now.after_seconds(10)),
-                    last_error: "connection refused".into(),
-                    last_failure_at: now,
-                }),
-            )]))
+            .record_sink_outcomes(
+                std::iter::once((&snapshot.registrations[0], Err("connection refused"))),
+                now,
+                None,
+            )
             .unwrap();
         let sent: StatusEvent = serde_json::from_value(serde_json::json!({
             "protocol": 1,
@@ -1125,8 +1120,12 @@ mod tests {
             now,
         };
 
-        let problems =
-            converge_on_stored_status(&ctx, &sent, Instant::now() + Duration::from_secs(1));
+        let problems = converge_status(
+            &ctx,
+            &sent,
+            Instant::now() + Duration::from_secs(1),
+            &BTreeSet::new(),
+        );
         assert!(problems.is_empty(), "{problems:?}");
         let bodies = client.bodies.lock().unwrap();
         assert_eq!(bodies.len(), 1);

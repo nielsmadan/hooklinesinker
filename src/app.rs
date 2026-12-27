@@ -494,8 +494,9 @@ fn run_uninstall(consumer_name: &str) {
     let result = (|| -> io::Result<UninstallOutcome> {
         let installer = open_installer()?;
         let consumers = ConsumerStore::open(paths::state_root()?)?;
-        let hooks = hook_manager(&installer)?;
-        installer.uninstall_consumer(&consumers, &hooks, consumer_name)
+        installer.uninstall_consumer_with(&consumers, consumer_name, |binary_path| {
+            HookRoots::from_env(binary_path).map(HookManager::new)
+        })
     })();
     match result {
         Ok(outcome) if outcome.was_last_consumer => {
@@ -543,14 +544,19 @@ fn run_hooks_install(agent: Agent) {
                 ),
             ));
         }
-        let hooks = hook_manager(&installer)?.with_native_hook_support(agent);
+        let hooks = HookManager::new(HookRoots::from_env(active.executable)?)
+            .with_prior_executables(installer.read_history()?)
+            .with_native_hook_support(agent);
         hooks.install(agent)
     })();
     match result {
         Ok(status) if status.state == HookState::Installed => print_hook_status_human(&status),
         Ok(status) => {
+            let reason = status
+                .reason
+                .map_or_default(|reason| format!(" ({reason})"));
             eprintln!(
-                "failed to install {} hooks: resulting state is {} ({})",
+                "failed to install {} hooks: resulting state is {}{reason} ({})",
                 agent.as_str(),
                 status.state.as_str(),
                 status.path.display()
@@ -568,8 +574,11 @@ fn run_hooks_uninstall(agent: Agent) {
     match with_hook_manager(|hooks| hooks.uninstall(agent)) {
         Ok(status) if status.state == HookState::Missing => print_hook_status_human(&status),
         Ok(status) => {
+            let reason = status
+                .reason
+                .map_or_default(|reason| format!(" ({reason})"));
             eprintln!(
-                "failed to uninstall {} hooks: resulting state is {} ({})",
+                "failed to uninstall {} hooks: resulting state is {}{reason} ({})",
                 agent.as_str(),
                 status.state.as_str(),
                 status.path.display()
