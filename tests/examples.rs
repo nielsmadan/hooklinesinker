@@ -5,10 +5,11 @@
 #![cfg(unix)]
 
 use serde_json::Value;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -58,6 +59,37 @@ fn usable_node() -> bool {
 
 struct IsolatedHome {
     root: PathBuf,
+}
+
+impl Drop for IsolatedHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn kill_and_wait(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.0.as_mut().map_or(Ok(None), Child::try_wait)
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
 }
 
 impl IsolatedHome {
@@ -325,9 +357,11 @@ fn poll_and_sink_server_track_a_live_session_end_to_end() {
     wrapper_cmd.arg(&claude_script);
     home.apply(&mut wrapper_cmd);
     wrapper_cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut wrapper = wrapper_cmd
-        .spawn()
-        .expect("failed to spawn fake claude agent");
+    let mut wrapper = ChildGuard::new(
+        wrapper_cmd
+            .spawn()
+            .expect("failed to spawn fake claude agent"),
+    );
 
     assert!(
         wait_for_file(&ready1, Duration::from_secs(10)),
@@ -349,7 +383,7 @@ fn poll_and_sink_server_track_a_live_session_end_to_end() {
         .env("PORT", "0")
         .stdout(std::fs::File::create(&sink_log).unwrap())
         .stderr(std::fs::File::create(home.root.join("sink.err")).unwrap());
-    let mut sink = sink_cmd.spawn().expect("failed to spawn sink-server.mjs");
+    let mut sink = ChildGuard::new(sink_cmd.spawn().expect("failed to spawn sink-server.mjs"));
 
     assert!(
         wait_for_log_contains(&sink_log, "hydrate complete", Duration::from_secs(10)),
@@ -392,8 +426,7 @@ fn poll_and_sink_server_track_a_live_session_end_to_end() {
     );
 
     // An unrelated ingest must sweep the dead binding and remove the sink's row.
-    wrapper.kill().expect("failed to kill fake claude agent");
-    wrapper.wait().expect("failed to reap fake claude agent");
+    wrapper.kill_and_wait();
 
     let codex_fixture = repo_root().join("tests/fixtures/codex-stop.json");
     let codex_stdin = std::fs::read_to_string(&codex_fixture).unwrap();
@@ -412,8 +445,238 @@ fn poll_and_sink_server_track_a_live_session_end_to_end() {
     let final_log = read_log(&sink_log);
     assert!(final_log.contains("post remove"), "{final_log}");
 
-    sink.kill().ok();
-    let _ = sink.wait();
+    sink.kill_and_wait();
+}
+
+fn parse_listening_port(log: &str, host_prefix: &str) -> Option<u16> {
+    let prefix = format!("listening on http://{host_prefix}:");
+    let start = log.find(&prefix)? + prefix.len();
+    let rest = &log[start..];
+    let end = rest.find("/hook")?;
+    rest[..end].parse().ok()
+}
+
+fn send_http_request(port: u16, method: &str, path: &str, chunks: &[&[u8]]) -> String {
+    let total_len: usize = chunks.iter().map(|c| c.len()).sum();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to sink-server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let header = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {total_len}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(header.as_bytes()).unwrap();
+    for chunk in chunks {
+        if stream.write_all(chunk).is_err() {
+            break;
+        }
+    }
+    let _ = stream.flush();
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+#[test]
+fn sink_server_registers_bracketed_ipv6_loopback_url() {
+    if !usable_node() {
+        return;
+    }
+    if TcpListener::bind("[::1]:0").is_err() {
+        eprintln!("SKIP: IPv6 loopback ::1 is unavailable on this host");
+        return;
+    }
+
+    let home = IsolatedHome::new("sink-ipv6");
+    let sink_log = home.root.join("sink.log");
+    let sink_err = home.root.join("sink.err");
+    let mut cmd = Command::new("node");
+    cmd.arg(sink_server_script());
+    home.apply(&mut cmd);
+    cmd.env("HOOKLINESINKER_BIN", bin_path())
+        .env("HOOKLINESINKER_CONSUMER", "examples-ipv6-sink")
+        .env("HOOKLINESINKER_HOST", "::1")
+        .env("PORT", "0")
+        .stdout(std::fs::File::create(&sink_log).unwrap())
+        .stderr(std::fs::File::create(&sink_err).unwrap());
+    let mut sink = ChildGuard::new(cmd.spawn().expect("spawn sink-server on ::1"));
+
+    assert!(
+        wait_for_log_contains(&sink_log, "hydrate complete", Duration::from_secs(10)),
+        "sink server failed IPv6 startup:\nstdout:\n{}\nstderr:\n{}",
+        read_log(&sink_log),
+        read_log(&sink_err)
+    );
+    let log = read_log(&sink_log);
+    assert!(log.contains("listening on http://[::1]:"), "{log}");
+    assert!(log.contains("sink=http://[::1]:"), "{log}");
+
+    let (code, stdout, stderr) = run_bin(&home, &["consumers", "--json"]);
+    assert_eq!(code, 0, "{stderr}");
+    let consumers: Value = serde_json::from_str(&stdout).unwrap();
+    let registered = consumers["consumers"].as_array().unwrap();
+    assert_eq!(registered.len(), 1, "{stdout}");
+    let url = registered[0]["sink"].as_str().unwrap();
+    assert!(url.starts_with("http://[::1]:"), "{url}");
+    assert!(url.ends_with("/hook"), "{url}");
+
+    sink.kill_and_wait();
+}
+
+#[test]
+fn sink_server_handles_non_object_json_missing_binding_404_and_multichunk_413() {
+    if !usable_node() {
+        return;
+    }
+
+    let home = IsolatedHome::new("sink-edge-bodies");
+    let stub = write_stub_bin(
+        &home.root,
+        "stub-hooklinesinker",
+        r#"{"protocol":1,"sessions":[],"problems":[]}"#,
+    );
+    let sink_log = home.root.join("sink.log");
+    let sink_err = home.root.join("sink.err");
+    let mut cmd = Command::new("node");
+    cmd.arg(sink_server_script());
+    home.apply(&mut cmd);
+    cmd.env("HOOKLINESINKER_BIN", &stub)
+        .env("PORT", "0")
+        .stdout(std::fs::File::create(&sink_log).unwrap())
+        .stderr(std::fs::File::create(&sink_err).unwrap());
+    let mut sink = ChildGuard::new(cmd.spawn().expect("spawn sink-server"));
+
+    assert!(
+        wait_for_log_contains(&sink_log, "hydrate complete", Duration::from_secs(10)),
+        "sink server never hydrated:\nstdout:\n{}\nstderr:\n{}",
+        read_log(&sink_log),
+        read_log(&sink_err)
+    );
+    let port = parse_listening_port(&read_log(&sink_log), "127.0.0.1")
+        .expect("missing listening port in log");
+
+    let not_found = send_http_request(port, "GET", "/hook", &[]);
+    assert!(not_found.starts_with("HTTP/1.1 404"), "{not_found}");
+
+    let null_resp = send_http_request(port, "POST", "/hook", &[b"null"]);
+    assert!(null_resp.starts_with("HTTP/1.1 200"), "{null_resp}");
+
+    let array_resp = send_http_request(port, "POST", "/hook", &[b"[1,2,3]"]);
+    assert!(array_resp.starts_with("HTTP/1.1 200"), "{array_resp}");
+
+    let missing_binding = send_http_request(
+        port,
+        "POST",
+        "/hook",
+        &[br#"{"protocol":1,"running":true}"#],
+    );
+    assert!(
+        missing_binding.starts_with("HTTP/1.1 200"),
+        "{missing_binding}"
+    );
+
+    // Send 1.5 MiB across multiple chunks to verify 413 stops reading without crashing.
+    let chunk = vec![b'a'; 64 * 1024];
+    let chunks: Vec<&[u8]> = (0..24).map(|_| chunk.as_slice()).collect();
+    let too_large = send_http_request(port, "POST", "/hook", &chunks);
+    assert!(too_large.starts_with("HTTP/1.1 413"), "{too_large}");
+
+    // Follow-up valid event proves the server is still alive and responsive.
+    let valid = br#"{"protocol":1,"bindingId":"b-ok","event":"SessionStart","running":true,"agent":"claude","phase":"idle","session":{"id":"s-ok"}}"#;
+    let ok_resp = send_http_request(port, "POST", "/hook", &[valid]);
+    assert!(ok_resp.starts_with("HTTP/1.1 200"), "{ok_resp}");
+
+    assert!(
+        wait_for_log_contains(&sink_log, "post add b-ok", Duration::from_secs(5)),
+        "sink server did not process follow-up valid POST:\nstdout:\n{}\nstderr:\n{}",
+        read_log(&sink_log),
+        read_log(&sink_err)
+    );
+    let log = read_log(&sink_log);
+    assert!(log.contains("ignoring non-object JSON body"), "{log}");
+    assert!(log.contains("skip: missing bindingId"), "{log}");
+    assert!(
+        read_log(&sink_err).is_empty(),
+        "unexpected stderr:\n{}",
+        read_log(&sink_err)
+    );
+    assert!(
+        sink.try_wait().unwrap().is_none(),
+        "sink server exited unexpectedly"
+    );
+
+    sink.kill_and_wait();
+}
+
+#[test]
+fn sink_server_closes_cleanly_on_startup_error_and_rejects_bad_config() {
+    if !usable_node() {
+        return;
+    }
+
+    let home = IsolatedHome::new("sink-startup-errors");
+
+    let non_loopback = Command::new("node")
+        .arg(sink_server_script())
+        .env("HOOKLINESINKER_HOST", "0.0.0.0")
+        .output()
+        .unwrap();
+    assert!(!non_loopback.status.success());
+    assert!(
+        String::from_utf8_lossy(&non_loopback.stderr).contains("loopback"),
+        "{}",
+        String::from_utf8_lossy(&non_loopback.stderr)
+    );
+
+    for bad_port in ["not-a-number", "70000", "-1"] {
+        let bad = Command::new("node")
+            .arg(sink_server_script())
+            .env("PORT", bad_port)
+            .output()
+            .unwrap();
+        assert!(!bad.status.success(), "PORT={bad_port} should fail");
+        assert!(
+            String::from_utf8_lossy(&bad.stderr).contains("PORT"),
+            "PORT={bad_port}: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+    }
+
+    let failing_bin = home.root.join("fail-bin");
+    std::fs::write(&failing_bin, "#!/bin/sh\necho 'install boom' >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&failing_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let sink_log = home.root.join("startup-fail.log");
+    let mut cmd = Command::new("node");
+    cmd.arg(sink_server_script());
+    home.apply(&mut cmd);
+    cmd.env("HOOKLINESINKER_BIN", &failing_bin)
+        .env("PORT", "0")
+        .stdout(std::fs::File::create(&sink_log).unwrap())
+        .stderr(Stdio::null());
+    let mut sink = ChildGuard::new(cmd.spawn().expect("spawn failing sink-server"));
+
+    let mut status = None;
+    assert!(
+        wait_for(
+            || sink.try_wait().unwrap().is_some_and(|s| {
+                status = Some(s);
+                true
+            }),
+            Duration::from_secs(10),
+        ),
+        "sink server stayed alive after startup failure:\n{}",
+        read_log(&sink_log)
+    );
+    assert_eq!(status.unwrap().code(), Some(1));
+    assert!(
+        read_log(&sink_log).contains("startup failed:"),
+        "{}",
+        read_log(&sink_log)
+    );
 }
 
 fn assert_poll_shows_live_session(home: &IsolatedHome) {

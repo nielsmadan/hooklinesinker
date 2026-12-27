@@ -604,6 +604,39 @@ fn pi_only_a_quit_shutdown_removes_the_session() {
 }
 
 #[test]
+fn pi_quit_shutdown_drains_and_survives_full_queue_and_stalled_hooks() {
+    let Some(full) = run("pi:shutdown_quit_full_queue") else {
+        return;
+    };
+    let events = full.events();
+    assert_eq!(events.len(), 34);
+    assert_eq!(events.first().map(String::as_str), Some("session_start"));
+    assert!(events[1..33].iter().all(|e| e == "permission_prompt"));
+    assert_eq!(events.last().map(String::as_str), Some("session_shutdown"));
+    assert_eq!(
+        full.session_ids().last().map(String::as_str),
+        Some("pi-parent")
+    );
+
+    let stalled = run("pi:shutdown_quit_after_stalled_hook:pi-quit-slow")
+        .expect("node was available a moment ago");
+    assert_eq!(
+        stalled.events(),
+        ["session_start", "permission_prompt", "session_shutdown"]
+    );
+    assert_eq!(
+        stalled.session_ids(),
+        ["pi-parent", "pi-parent", "pi-parent"]
+    );
+    assert_eq!(stalled.running_pids, [] as [u64; 0]);
+    assert!(
+        stalled.elapsed_ms < HANG_BUDGET_MS * 2,
+        "quit shutdown took {}ms after a stalled hook",
+        stalled.elapsed_ms
+    );
+}
+
+#[test]
 fn pi_a_hanging_binary_cannot_block_the_adapter() {
     let Some(run) = run("pi:hanging_binary:hang") else {
         return;
@@ -689,6 +722,38 @@ fn pi_dead_async_runs_do_not_hold_working() {
         return;
     };
     assert_eq!(run.events(), ["session_start", "agent_settled"]);
+}
+
+#[test]
+fn pi_invalid_pids_do_not_hold_working() {
+    let Some(run) = run("pi:invalid_pids_do_not_hold_working") else {
+        return;
+    };
+    assert_eq!(run.events(), ["session_start", "agent_settled"]);
+}
+
+#[test]
+fn pi_scan_rejects_symlinks_oversized_and_invalid_pids() {
+    let Some(run) = run("pi:scan_rejects_symlinks_oversized_and_invalid_pids") else {
+        return;
+    };
+    assert_eq!(run.events(), ["session_start", "agent_settled"]);
+}
+
+#[test]
+fn pi_scan_rejects_symlinked_or_world_writable_root() {
+    let Some(run) = run("pi:scan_rejects_symlinked_or_world_writable_root") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session_start",
+            "agent_settled",
+            "session_start",
+            "agent_settled"
+        ]
+    );
 }
 
 #[test]
@@ -793,6 +858,23 @@ fn pi_one_of_two_runs_completing_keeps_the_hold() {
             "agent_start",
             "session_compact_working",
             "permission_prompt",
+            "agent_settled",
+            "session_before_compact"
+        ]
+    );
+}
+
+#[test]
+fn pi_completing_run_prunes_crashed_sibling_and_settles() {
+    let Some(run) = run("pi:completing_run_prunes_crashed_sibling_and_settles") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session_start",
+            "agent_start",
+            "session_compact_working",
             "agent_settled",
             "session_before_compact"
         ]
@@ -966,6 +1048,41 @@ fn opencode_v2_moves_roots_and_reports_forks_separately() {
     assert_eq!(
         run.stdin(2),
         &serde_json::json!({"session_id":"R","cwd":"/work/other","server_managed":true,"phase":"working","move_seq":10})
+    );
+}
+
+#[test]
+fn opencode_v2_survives_sync_throws_and_keeps_parented_forks_as_roots() {
+    let Some(run) = run("opencode2:resilience_and_fork_parent") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session.created",
+            "session.created",
+            "session.created",
+            "session.status.busy",
+            "session.inbox.delivered",
+            "session.idle",
+            "session.deleted",
+            "session.status.busy",
+            "session.idle",
+            "session.plugin.unloaded",
+            "session.plugin.unloaded",
+        ]
+    );
+    let session_ids = run.session_ids();
+    assert_eq!(
+        &session_ids[..9],
+        ["R", "sync-throw-context", "F", "F", "F", "F", "F", "R", "R",]
+    );
+    let mut unloaded = session_ids[9..].to_vec();
+    unloaded.sort();
+    assert_eq!(unloaded, ["R", "sync-throw-context"]);
+    assert_eq!(
+        run.warnings,
+        ["hooklinesinker: failed to handle OpenCode event"]
     );
 }
 
@@ -1284,6 +1401,27 @@ fn opencode_disposal_removes_only_roots() {
     };
     assert_eq!(run.events()[1..], ["session.created", "session.deleted"]);
     assert_eq!(run.session_ids()[1..], ["R", "R"]);
+}
+
+#[test]
+fn opencode_root_compacted_respects_permission_and_phase_tracking() {
+    let Some(run) = run("opencode1:root_compacted_respects_permission_and_phase_tracking") else {
+        return;
+    };
+    assert_eq!(
+        run.events()[1..],
+        [
+            "session.created",
+            "session.status.busy",
+            "permission.asked",
+            "permission.asked",
+            "session.status.busy",
+            "session.status.idle",
+            "session.compacted",
+            "session.status.idle",
+        ]
+    );
+    assert!(run.session_ids()[1..].iter().all(|id| id == "R"));
 }
 
 #[test]

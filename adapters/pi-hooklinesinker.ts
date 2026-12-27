@@ -9,6 +9,8 @@ const HOOK_TIMEOUT_MS = 2000;
 // Reports working without starting a turn, so a held session keeps its tool, problem and turn count.
 const HELD_WORKING_EVENT = "session_compact_working";
 const MAX_PENDING_HOOKS = 32;
+const MAX_ASYNC_RUN_ENTRIES = 256;
+const MAX_STATUS_FILE_BYTES = 64 * 1024;
 
 interface PiHookFields {
   reason?: string;
@@ -122,7 +124,12 @@ function isErrnoException(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && "code" in error;
 }
 
+function isValidPid(pid: unknown): pid is number {
+  return typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0;
+}
+
 function pidAlive(pid: number): boolean {
+  if (!isValidPid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -132,13 +139,15 @@ function pidAlive(pid: number): boolean {
 }
 
 // Mirrors pi-subagents' temp-root layout (src/shared/types.js).
-function asyncRunsDir(): string | undefined {
+function asyncRunsLocations(): { root: string; dir: string } | undefined {
   const configured = process.env.PI_SUBAGENTS_TEMP_ROOT?.trim();
   if (configured) {
-    return join(resolvePath(configured), "async-subagent-runs");
+    const root = resolvePath(configured);
+    return { root, dir: join(root, "async-subagent-runs") };
   }
   if (typeof process.getuid === "function") {
-    return join(tmpdir(), `pi-subagents-uid-${process.getuid()}`, "async-subagent-runs");
+    const root = join(tmpdir(), `pi-subagents-uid-${process.getuid()}`);
+    return { root, dir: join(root, "async-subagent-runs") };
   }
   return undefined;
 }
@@ -148,13 +157,55 @@ function completionOwnerId(): unknown {
   return Reflect.get(globalThis, Symbol.for("pi-subagents.completion-owner-id"));
 }
 
+async function isOwnedDirectory(path: string, expectedUid: number | undefined): Promise<boolean> {
+  try {
+    const { lstat } = await import("node:fs/promises");
+    const st = await lstat(path);
+    if (!st.isDirectory()) return false;
+    if (expectedUid !== undefined && st.uid !== expectedUid) return false;
+    if (process.platform !== "win32" && (st.mode & 0o002) !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readBoundedStatusFile(
+  statusPath: string,
+  expectedUid: number | undefined,
+): Promise<string | undefined> {
+  const [{ constants: fsConstants }, { lstat, open }] = await Promise.all([
+    import("node:fs"),
+    import("node:fs/promises"),
+  ]);
+  const preStat = await lstat(statusPath);
+  if (!preStat.isFile() || preStat.size > MAX_STATUS_FILE_BYTES) return undefined;
+  if (expectedUid !== undefined && preStat.uid !== expectedUid) return undefined;
+  const noFollow = typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+  const handle = await open(statusPath, fsConstants.O_RDONLY | noFollow);
+  try {
+    const st = await handle.stat();
+    if (!st.isFile() || st.size > MAX_STATUS_FILE_BYTES) return undefined;
+    if (expectedUid !== undefined && st.uid !== expectedUid) return undefined;
+    const raw = await readFile(handle);
+    if (raw.byteLength > MAX_STATUS_FILE_BYTES) return undefined;
+    return raw.toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
 async function liveAsyncRun(
   dir: string,
   entryName: string,
   runOwner: string,
+  expectedUid: number | undefined,
 ): Promise<[string, number] | undefined> {
   try {
-    const raw = await readFile(join(dir, entryName, "status.json"), "utf8");
+    const entryDir = join(dir, entryName);
+    if (!(await isOwnedDirectory(entryDir, expectedUid))) return undefined;
+    const raw = await readBoundedStatusFile(join(entryDir, "status.json"), expectedUid);
+    if (raw === undefined) return undefined;
     const status: unknown = JSON.parse(raw);
     if (!isRecord(status)) return undefined;
     if (status.state !== "queued" && status.state !== "running") return undefined;
@@ -163,7 +214,7 @@ async function liveAsyncRun(
     if ("completionOwnerId" in status && status.completionOwnerId !== completionOwnerId()) {
       return undefined;
     }
-    if (typeof status.pid !== "number" || !pidAlive(status.pid)) return undefined;
+    if (!isValidPid(status.pid) || !pidAlive(status.pid)) return undefined;
     const id = typeof status.runId === "string" ? status.runId : entryName;
     return [id, status.pid];
   } catch {
@@ -172,14 +223,22 @@ async function liveAsyncRun(
 }
 
 async function liveAsyncRuns(runOwner: string): Promise<Map<string, number>> {
-  const dir = asyncRunsDir();
-  if (!dir) return new Map();
+  const locations = asyncRunsLocations();
+  if (!locations) return new Map();
+  const expectedUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+  if (
+    !(await isOwnedDirectory(locations.root, expectedUid)) ||
+    !(await isOwnedDirectory(locations.dir, expectedUid))
+  ) {
+    return new Map();
+  }
   try {
-    const entries = await readdir(dir, { withFileTypes: true });
+    const entries = await readdir(locations.dir, { withFileTypes: true });
     const found = await Promise.all(
       entries
         .filter((entry) => entry.isDirectory())
-        .map((entry) => liveAsyncRun(dir, entry.name, runOwner)),
+        .slice(0, MAX_ASYNC_RUN_ENTRIES)
+        .map((entry) => liveAsyncRun(locations.dir, entry.name, runOwner, expectedUid)),
     );
     return new Map(found.filter((entry): entry is [string, number] => entry !== undefined));
   } catch {
@@ -309,6 +368,16 @@ export default function (pi: PiHost) {
     return queueHook({ event, sessionId: rememberSessionId(ctx), fields });
   }
 
+  function drainShutdownHook(request: HookRequest): Promise<void> {
+    const queued = hookQueue.then(() => runHook({ ...request, timeoutMs: HOOK_TIMEOUT_MS }));
+    const settled = queued.then(
+      () => {},
+      () => {},
+    );
+    hookQueue = settled;
+    return settled;
+  }
+
   function queueHook(request: HookRequest): Promise<void> {
     if (pendingHooks >= MAX_PENDING_HOOKS) return Promise.resolve();
     const queuedAt = Date.now();
@@ -375,7 +444,7 @@ export default function (pi: PiHost) {
     if (!session.ui) return;
     if (!isRecord(payload)) return;
     if (typeof payload.sessionId !== "string" || payload.sessionId !== session.runOwner) return;
-    if (typeof payload.id !== "string" || typeof payload.pid !== "number") return;
+    if (typeof payload.id !== "string" || !isValidPid(payload.pid)) return;
     liveRuns.set(payload.id, payload.pid);
   });
   pi.events.on("subagent:async-complete", (payload) => {
@@ -390,6 +459,7 @@ export default function (pi: PiHost) {
     if (!runId) return;
     completedDuringScan?.add(runId);
     const wasLive = liveRuns.delete(runId);
+    pruneDeadRuns();
     if (wasLive && liveRuns.size === 0 && heldWorking && payload.triggerTurn === false) {
       heldWorking = false;
       midTurn = false;
@@ -500,7 +570,7 @@ export default function (pi: PiHost) {
     epoch += 1;
     session = { ui: false };
     if (wasUI && event?.reason === "quit") {
-      await queueHook({ event: "session_shutdown", sessionId: id });
+      await drainShutdownHook({ event: "session_shutdown", sessionId: id });
     } else {
       await hookQueue;
     }

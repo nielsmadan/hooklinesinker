@@ -11,8 +11,8 @@
 //   { "<scenario>": { invocations: [{ args, stdin }], registeredChannels,
 //                     subscribedChannels, elapsedMs } }
 
-import { mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync, watch } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync, symlinkSync, watch } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -36,12 +36,13 @@ mkdirSync(PI_EMPTY_ASYNC_ROOT, { recursive: true });
 process.env.PI_SUBAGENTS_TEMP_ROOT = PI_EMPTY_ASYNC_ROOT;
 
 function usesProductionBudget(scenario) {
-  return scenario.endsWith(":hang") || scenario.endsWith(":slow") || scenario.endsWith(":stubborn") || scenario.endsWith(":dispose-slow") || scenario.endsWith(":deletion-slow") || scenario.endsWith(":dispose_many_roots") || scenario.endsWith(":dispose_full_queue");
+  return scenario.endsWith(":hang") || scenario.endsWith(":slow") || scenario.endsWith(":stubborn") || scenario.endsWith(":dispose-slow") || scenario.endsWith(":deletion-slow") || scenario.endsWith(":pi-quit-slow") || scenario.endsWith(":dispose_many_roots") || scenario.endsWith(":dispose_full_queue");
 }
 
 function recorderTail(scenario) {
   if (scenario.endsWith(":deletion-slow")) return 'if [[ "$*" == *session.deleted* ]]; then trap "" TERM; sleep 3600; fi';
   if (scenario.endsWith(":dispose-slow")) return 'if [[ "$*" == *session.status.busy* ]]; then trap "" TERM; sleep 3600; fi';
+  if (scenario.endsWith(":pi-quit-slow")) return 'if [[ "$*" == *permission_prompt* ]]; then trap "" TERM; sleep 3600; fi';
   if (scenario.endsWith(":hang")) return "sleep 3600";
   if (scenario.endsWith(":slow")) return "sleep 0.05";
   if (scenario.endsWith(":stubborn")) return "trap '' TERM; sleep 3600";
@@ -416,6 +417,131 @@ async function runPi(scenario, adapterPath, invocations) {
       await settle();
       break;
 
+    case "pi:invalid_pids_do_not_hold_working":
+      await start();
+      for (const [index, pid] of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY].entries()) {
+        asyncStarted({ id: `bad-${index}`, sessionId: "/sessions/pi-parent.jsonl", pid });
+      }
+      await settle();
+      break;
+
+    case "pi:scan_rejects_symlinks_oversized_and_invalid_pids": {
+      const baseDir = join(workdir, scenario.replaceAll(":", "-"));
+      const asyncRoot = join(baseDir, "async-root");
+      const runsDir = join(asyncRoot, "async-subagent-runs");
+      const validPayload = JSON.stringify({
+        runId: "valid-target",
+        state: "running",
+        sessionId: "/sessions/pi-parent.jsonl",
+        pid: process.pid,
+      });
+      const writeStatus = (runId, raw) => {
+        const dir = join(runsDir, runId);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, "status.json"), raw);
+      };
+      for (const [runId, pid] of [["r-zero", 0], ["r-neg", -1], ["r-float", 1.5]]) {
+        writeStatus(
+          runId,
+          JSON.stringify({
+            runId,
+            state: "running",
+            sessionId: "/sessions/pi-parent.jsonl",
+            pid,
+          }),
+        );
+      }
+      const externalFile = join(baseDir, "external-status.json");
+      writeFileSync(externalFile, validPayload);
+      const symlinkFileDir = join(runsDir, "r-symlink-file");
+      mkdirSync(symlinkFileDir, { recursive: true });
+      symlinkSync(externalFile, join(symlinkFileDir, "status.json"));
+
+      const externalDir = join(baseDir, "external-run");
+      mkdirSync(externalDir, { recursive: true });
+      writeFileSync(join(externalDir, "status.json"), validPayload);
+      symlinkSync(externalDir, join(runsDir, "r-symlink-dir"));
+
+      writeStatus(
+        "r-oversized",
+        JSON.stringify({
+          runId: "r-oversized",
+          state: "running",
+          sessionId: "/sessions/pi-parent.jsonl",
+          pid: process.pid,
+          padding: "x".repeat(70 * 1024),
+        }),
+      );
+
+      const previousTempRoot = process.env.PI_SUBAGENTS_TEMP_ROOT;
+      process.env.PI_SUBAGENTS_TEMP_ROOT = asyncRoot;
+      try {
+        await start();
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await settle();
+      } finally {
+        if (previousTempRoot === undefined) {
+          delete process.env.PI_SUBAGENTS_TEMP_ROOT;
+        } else {
+          process.env.PI_SUBAGENTS_TEMP_ROOT = previousTempRoot;
+        }
+      }
+      break;
+    }
+
+    case "pi:scan_rejects_symlinked_or_world_writable_root": {
+      const baseDir = join(workdir, scenario.replaceAll(":", "-"));
+      const realRoot = join(baseDir, "real-root");
+      const validDir = join(realRoot, "async-subagent-runs", "r-valid");
+      mkdirSync(validDir, { recursive: true });
+      writeFileSync(
+        join(validDir, "status.json"),
+        JSON.stringify({
+          runId: "r-valid",
+          state: "running",
+          sessionId: "/sessions/pi-parent.jsonl",
+          pid: process.pid,
+        }),
+      );
+      const symlinkRoot = join(baseDir, "symlink-root");
+      symlinkSync(realRoot, symlinkRoot);
+
+      const worldWritableRoot = join(baseDir, "world-writable-root");
+      const wwValidDir = join(worldWritableRoot, "async-subagent-runs", "r-ww");
+      mkdirSync(wwValidDir, { recursive: true });
+      writeFileSync(
+        join(wwValidDir, "status.json"),
+        JSON.stringify({
+          runId: "r-ww",
+          state: "running",
+          sessionId: "/sessions/pi-parent.jsonl",
+          pid: process.pid,
+        }),
+      );
+      chmodSync(worldWritableRoot, 0o777);
+
+      const previousTempRoot = process.env.PI_SUBAGENTS_TEMP_ROOT;
+      try {
+        process.env.PI_SUBAGENTS_TEMP_ROOT = symlinkRoot;
+        await start();
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await settle();
+
+        process.env.PI_SUBAGENTS_TEMP_ROOT = worldWritableRoot;
+        await start(ctx, "reload");
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        await settle();
+      } finally {
+        chmodSync(worldWritableRoot, 0o755);
+        if (previousTempRoot === undefined) {
+          delete process.env.PI_SUBAGENTS_TEMP_ROOT;
+        } else {
+          process.env.PI_SUBAGENTS_TEMP_ROOT = previousTempRoot;
+        }
+      }
+      break;
+    }
+
     case "pi:async_runs_of_other_sessions_are_ignored":
       await start();
       asyncStarted({ id: "run-1", sessionId: "/sessions/someone-else.jsonl", pid: process.pid });
@@ -632,6 +758,25 @@ async function runPi(scenario, adapterPath, invocations) {
       await lifecycle.get("session_before_compact")({}, ctx);
       break;
 
+    case "pi:completing_run_prunes_crashed_sibling_and_settles": {
+      const sibling = spawn("sleep", ["60"], { stdio: "ignore" });
+      try {
+        await start();
+        await lifecycle.get("agent_start")({}, ctx);
+        asyncStarted({ id: "run-live", sessionId: "/sessions/pi-parent.jsonl", pid: process.pid });
+        asyncStarted({ id: "run-crashed", sessionId: "/sessions/pi-parent.jsonl", pid: sibling.pid });
+        await settle();
+        const exited = new Promise((resolve) => sibling.once("exit", resolve));
+        sibling.kill("SIGKILL");
+        await exited;
+        asyncComplete({ runId: "run-live", triggerTurn: false });
+        await lifecycle.get("session_before_compact")({}, ctx);
+      } finally {
+        sibling.kill("SIGKILL");
+      }
+      break;
+    }
+
     case "pi:unknown_completion_keeps_the_hold":
       await start();
       await lifecycle.get("agent_start")({}, ctx);
@@ -658,6 +803,20 @@ async function runPi(scenario, adapterPath, invocations) {
     case "pi:shutdown_fork":
       await start();
       await shutdown(scenario.slice("pi:shutdown_".length));
+      break;
+
+    case "pi:shutdown_quit_full_queue":
+      await start();
+      for (let index = 0; index < 32; index += 1) {
+        prompt(`prompt-${index}`);
+      }
+      await shutdown("quit");
+      break;
+
+    case "pi:shutdown_quit_after_stalled_hook:pi-quit-slow":
+      await start();
+      prompt("stalled");
+      await shutdown("quit");
       break;
 
     case "pi:hanging_binary:hang":
@@ -1283,6 +1442,25 @@ async function runOpenCode(scenario, adapterPath) {
       }
       break;
 
+    case "opencode1:root_compacted_respects_permission_and_phase_tracking":
+      for (const event of [
+        { type: "session.created", properties: { sessionID: "R", info: { id: "R" } } },
+        {
+          type: "session.created",
+          properties: { sessionID: "C", info: { id: "C", parentID: "R" } },
+        },
+        { type: "session.status", properties: { sessionID: "C", status: { type: "busy" } } },
+        { type: "permission.asked", properties: { id: "p1", sessionID: "C" } },
+        { type: "session.compacted", properties: { sessionID: "R" } },
+        { type: "permission.replied", properties: { sessionID: "C", requestID: "p1" } },
+        { type: "session.status", properties: { sessionID: "C", status: { type: "idle" } } },
+        { type: "session.compacted", properties: { sessionID: "R" } },
+        { type: "session.updated", properties: { sessionID: "R", info: { id: "R" } } },
+      ]) {
+        await plugin.event({ event });
+      }
+      break;
+
     default:
       throw new Error(`unknown opencode scenario ${scenario}`);
   }
@@ -1389,6 +1567,26 @@ const V2_SCENARIOS = {
     v2Event("session.execution.succeeded", "R"),
   ],
   "opencode2:move_fork": [createdV2("R"), v2Event("session.execution.started", "R"), movedV2],
+  "opencode2:resilience_and_fork_parent": [
+    createdV2("R"),
+    {
+      type: "session.execution.started",
+      get data() {
+        throw new Error("sync event getter boom");
+      },
+    },
+    v2Event("session.execution.started", "sync-throw-get"),
+    createdV2("sync-throw-context"),
+    deliveredV2("sync-throw-context", "uncached-prompt", 1),
+    v2Event("session.forked", "F", { parentID: "R" }),
+    enqueuedV2("F", "fork-prompt"),
+    v2Event("session.execution.started", "F"),
+    deliveredV2("F", "fork-prompt", 2),
+    v2Event("session.execution.succeeded", "F"),
+    v2Event("session.deleted", "F"),
+    v2Event("session.execution.started", "R"),
+    v2Event("session.execution.succeeded", "R"),
+  ],
 };
 
 async function driveOpenCodeV2(plugin, events, location, onPull = () => {}) {
@@ -1418,21 +1616,23 @@ async function driveOpenCodeV2(plugin, events, location, onPull = () => {}) {
       },
     },
     session: {
-      async get({ sessionID }) {
-        if (sessionID === "missing") throw new Error("session not found");
-        return {
+      get({ sessionID }) {
+        if (sessionID === "sync-throw-get") throw new Error("sync get boom");
+        if (sessionID === "missing") return Promise.reject(new Error("session not found"));
+        return Promise.resolve({
           id: sessionID,
           location: sessionID === "outside" ? { directory: "/outside" }
             : sessionID === "outside-workspace" ? { ...location, workspaceID: "elsewhere" } : location,
-          parentID: sessionID === "C" ? "R" : undefined,
+          parentID: sessionID === "C" || sessionID === "F" ? "R" : undefined,
           time: sessionID === "R" && location === movedV2.data.location ? { busy: 20, idle: 5 } : undefined,
-        };
+        });
       },
-      async context({ sessionID }) {
-        return ["R", "outside-workspace"].includes(sessionID) ? [
+      context({ sessionID }) {
+        if (sessionID === "sync-throw-context") throw new Error("sync context boom");
+        return Promise.resolve(["R", "outside-workspace"].includes(sessionID) ? [
           { id: "previous-user", type: "user" },
           { id: "previous-synthetic", type: "synthetic" },
-        ] : [];
+        ] : []);
       },
     },
   });
@@ -1488,6 +1688,9 @@ const SCENARIOS = [
   [PI_ADAPTER, "pi:async_runs_hold_working_until_the_woken_parent_settles"],
   [PI_ADAPTER, "pi:async_run_completing_without_a_wake_settles"],
   [PI_ADAPTER, "pi:dead_async_runs_do_not_hold_working"],
+  [PI_ADAPTER, "pi:invalid_pids_do_not_hold_working"],
+  [PI_ADAPTER, "pi:scan_rejects_symlinks_oversized_and_invalid_pids"],
+  [PI_ADAPTER, "pi:scan_rejects_symlinked_or_world_writable_root"],
   [PI_ADAPTER, "pi:async_runs_of_other_sessions_are_ignored"],
   [PI_ADAPTER, "pi:async_run_finishing_mid_turn_settles_normally"],
   [PI_ADAPTER, "pi:async_runs_rebuilt_on_start"],
@@ -1497,9 +1700,12 @@ const SCENARIOS = [
   [PI_ADAPTER, "pi:scan_skips_runs_owned_by_another_process"],
   [PI_ADAPTER, "pi:completion_without_a_wake_mid_turn_settles_once"],
   [PI_ADAPTER, "pi:one_of_two_runs_completing_keeps_the_hold"],
+  [PI_ADAPTER, "pi:completing_run_prunes_crashed_sibling_and_settles"],
   [PI_ADAPTER, "pi:unknown_completion_keeps_the_hold"],
   [PI_ADAPTER, "pi:manual_compaction_with_live_runs_holds_working"],
   [PI_ADAPTER, "pi:shutdown_quit"],
+  [PI_ADAPTER, "pi:shutdown_quit_full_queue"],
+  [PI_ADAPTER, "pi:shutdown_quit_after_stalled_hook:pi-quit-slow"],
   [PI_ADAPTER, "pi:shutdown_reload"],
   [PI_ADAPTER, "pi:shutdown_new"],
   [PI_ADAPTER, "pi:shutdown_resume"],
@@ -1552,6 +1758,7 @@ const SCENARIOS = [
 ];
 
 const sharedScenarios = SCENARIOS.filter(([asset]) => asset === OPENCODE_ADAPTER);
+SCENARIOS.push([OPENCODE_ADAPTER, "opencode1:root_compacted_respects_permission_and_phase_tracking"]);
 SCENARIOS.push(...sharedScenarios.map(([asset, scenario]) => [asset, scenario.replace(/^opencode:/, "kilo:")]));
 SCENARIOS.push([OPENCODE_ADAPTER, "kilo:kilo_status_precedence:defaults"]);
 SCENARIOS.push([OPENCODE_ADAPTER, "kilo:dispose_callback"]);
