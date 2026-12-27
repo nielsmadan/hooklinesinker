@@ -61,6 +61,20 @@ for target in "${targets[@]}"; do
     fi
 done
 
+has() {
+    [[ " ${targets[*]} " == *" $1 "* ]]
+}
+
+if (has aarch64-apple-darwin && ! has x86_64-apple-darwin) || (! has aarch64-apple-darwin && has x86_64-apple-darwin); then
+    echo "a macOS artifact needs both apple-darwin targets (they are lipo'd together)" >&2
+    exit 1
+fi
+
+if has aarch64-apple-darwin && has x86_64-apple-darwin && ! command -v lipo >/dev/null 2>&1; then
+    echo "lipo is required to build the universal macOS binary" >&2
+    exit 1
+fi
+
 if command -v shasum >/dev/null 2>&1; then
     sha256() { shasum -a 256 "$@"; }
 else
@@ -90,13 +104,9 @@ stage="$(mktemp -d "$repo_root/.dist-stage.XXXXXX")"
 if [ -z "$binaries" ]; then
     for target in "${targets[@]}"; do
         echo "Building $target..."
-        cargo build --release --target "$target"
+        cargo build --locked --release --target "$target"
     done
 fi
-
-has() {
-    [[ " ${targets[*]} " == *" $1 "* ]]
-}
 
 if has aarch64-apple-darwin && has x86_64-apple-darwin; then
     echo "Combining the macOS targets into a universal binary..."

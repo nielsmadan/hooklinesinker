@@ -18,10 +18,10 @@ uninstall:
     @cargo uninstall hooklinesinker
 
 test:
-    @cargo test
+    @cargo test --locked
 
 lint:
-    @cargo clippy --all-targets --all-features -- -D warnings
+    @cargo clippy --locked --all-targets --all-features -- -D warnings
     @npm run lint
 
 check-adapters:
@@ -48,7 +48,7 @@ check-dist binaries="binaries":
     #!/usr/bin/env bash
     set -euo pipefail
     bash scripts/build-release.sh --binaries "{{binaries}}"
-    expected="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+    expected="$(python3 -c 'import re, sys; from pathlib import Path; pkg = re.search(r"(?ms)^\[package\]\s*\n(.*?)(?=^\[|\Z)", Path("Cargo.toml").read_text()); versions = re.findall(r"(?m)^version\s*=\s*\"([^\"]+)\"(?:\s*#.*)?\s*$", pkg.group(1)) if pkg else []; sys.exit("Expected one [package].version in Cargo.toml") if len(versions) != 1 else print(versions[0])')"
     actual="$(./dist/hooklinesinker-macos-universal version --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
     if [ "$actual" != "$expected" ]; then
         echo "assembled binary version $actual does not match Cargo.toml version $expected" >&2
@@ -68,23 +68,45 @@ refresh-active:
     set -euo pipefail
     data="${XDG_DATA_HOME:-$HOME/.local/share}/hooklinesinker"
     link="$data/bin/hooklinesinker"
-    cargo build --release
+    cargo build --locked --release
     active="$(target/release/hooklinesinker doctor --json || true)"
-    if printf '%s' "$active" | python3 -c 'import json,sys; checks={c["name"]: c for c in json.load(sys.stdin)["checks"]}; sys.exit(0 if "declared with" in checks["active_executable"]["detail"] else 1)'; then
-        echo "an executable is declared; hooks do not use the private copy" >&2
-        echo "replace the declared binary instead, or run install --consumer <name> --no-executable" >&2
-        exit 1
-    fi
+    printf '%s' "$active" | python3 -c '
+    import json, sys
+    try:
+        checks = {c["name"]: c for c in json.load(sys.stdin)["checks"]}
+        check = checks["active_executable"]
+        ok = check["ok"]
+        detail = check["detail"]
+    except Exception as exc:
+        sys.exit(f"failed to parse doctor --json output: {exc}")
+    if not isinstance(detail, str):
+        sys.exit("invalid active_executable detail in doctor --json output")
+    if "declared with" in detail:
+        sys.exit(
+            "an executable is declared; hooks do not use the private copy\n"
+            "replace the declared binary instead, or run install --consumer <name> --no-executable"
+        )
+    if ok is not True or "(private copy; no executable declared)" not in detail:
+        sys.exit(f"active_executable is not a usable private copy (ok={ok!r}, detail={detail!r})")
+    '
     if [ ! -L "$link" ]; then
         echo "no active hooklinesinker install at $link" >&2
         echo "activate one first: hooklinesinker install --consumer <name>" >&2
         exit 1
     fi
+    tmp=""
+    cleanup() {
+        if [ -n "$tmp" ] && [ -e "$tmp" ]; then
+            rm -f "$tmp"
+        fi
+    }
+    trap cleanup EXIT
     target="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$link")"
     tmp="$(mktemp "$(dirname "$target")/hooklinesinker.XXXXXX")"
     cp target/release/hooklinesinker "$tmp"
     chmod +x "$tmp"
     mv -f "$tmp" "$target"
+    tmp=""
     echo "refreshed $target"
     "$link" version --json
 

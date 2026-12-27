@@ -44,7 +44,7 @@ class SmokeAgentTests(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def driver(self, native, native_timeout=None):
+    def driver(self, native, native_timeout=None, agent="antigravity"):
         ready_read, ready_write = os.pipe()
         wrapper = f"""
 import importlib.util, os, select, sys
@@ -88,7 +88,7 @@ sys.exit(smoke.main())
 """
         try:
             process = subprocess.Popen(
-                [sys.executable, "-B", "-c", wrapper, "antigravity", str(native),
+                [sys.executable, "-B", "-c", wrapper, agent, str(native),
                  "--hls", str(self.hls), "--root-parent", str(self.root)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 pass_fds=(ready_write,),
@@ -231,6 +231,44 @@ sys.exit(smoke.main())
         self.assertEqual(attempts[1]["command"][-2:], ["-p", "Reply with OK. Do not use tools."])
         self.assertEqual(report["binarySha256"], hashlib.sha256(native.read_bytes()).hexdigest())
         self.assertEqual(report["hlsSha256"], hashlib.sha256(self.hls.read_bytes()).hexdigest())
+
+    def test_devin_uses_version_subcommand_and_prompt_arguments(self):
+        native = self.executable("native", "print('OK')\n")
+        report = self.finish(self.driver(native, agent="devin"), 0)
+        attempts = [result for result in report["results"] if result["command"][0] == str(native)]
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0]["command"], [str(native), "version"])
+        self.assertEqual(
+            attempts[1]["command"],
+            [str(native), "--respect-workspace-trust", "false", "--print", "Reply with OK. Do not use tools."],
+        )
+
+    def test_sink_captures_posted_events_with_no_content_response(self):
+        expected_events = [
+            {"event": "session_start", "agent": "antigravity"},
+            {"event": "session_end", "agent": "antigravity"},
+        ]
+        native = self.executable("native", (
+            "import json, sys, urllib.request\n"
+            f"calls_path = {str(self.calls)!r}\n"
+            f"payloads = {expected_events!r}\n"
+            "if sys.argv[1:] != ['--version']:\n"
+            "    with open(calls_path) as handle:\n"
+            "        install_args = json.loads(handle.readline())\n"
+            "    sink_url = install_args[install_args.index('--sink') + 1]\n"
+            "    for payload in payloads:\n"
+            "        body = json.dumps(payload).encode('utf-8')\n"
+            "        req = urllib.request.Request(\n"
+            "            sink_url,\n"
+            "            data=body,\n"
+            "            headers={'Content-Type': 'application/json'},\n"
+            "            method='POST',\n"
+            "        )\n"
+            "        with urllib.request.urlopen(req, timeout=5) as response:\n"
+            "            assert response.status == 204, response.status\n"
+        ))
+        report = self.finish(self.driver(native), 0)
+        self.assertEqual(report["events"], expected_events)
 
     def test_hashing_uses_bounded_memory(self):
         path = self.root / "large-binary"

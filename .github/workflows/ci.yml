@@ -5,6 +5,8 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+permissions:
+  contents: read
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -64,6 +66,8 @@ jobs:
         run: npm ci
       - if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
         run: cargo test --locked
+      - if: runner.os == 'macOS' && matrix.target == 'aarch64-apple-darwin'
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
       - run: cargo build --locked --release --target ${{ matrix.target }}
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.linker }}

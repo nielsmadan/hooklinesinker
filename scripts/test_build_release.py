@@ -1,5 +1,6 @@
 import hashlib
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -35,11 +36,15 @@ class BuildReleaseTests(unittest.TestCase):
         path.write_text(f"#!/bin/bash\nset -euo pipefail\n{body}\n")
         path.chmod(0o755)
 
-    def run_script(self, target=TARGET):
-        env = os.environ.copy()
-        env["PATH"] = f"{self.bin}:{env['PATH']}"
+    def run_script(self, *targets, env=None):
+        if not targets:
+            targets = (TARGET,)
+        if env is None:
+            env = os.environ.copy()
+            env["PATH"] = f"{self.bin}:{env['PATH']}"
+        bash = shutil.which("bash") or "/bin/bash"
         return subprocess.run(
-            ["bash", str(self.repo / "scripts" / "build-release.sh"), target],
+            [bash, str(self.repo / "scripts" / "build-release.sh"), *targets],
             cwd=self.repo,
             env=env,
             text=True,
@@ -191,6 +196,68 @@ cat "${inputs[@]}" >"$out"
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("binaries directory not found", result.stderr)
+
+    def test_cargo_build_passes_locked(self):
+        args_file = self.repo / "cargo-args.txt"
+        self.command("rustup", f'echo "{TARGET}"')
+        self.command(
+            "cargo",
+            f"""
+printf '%s\\n' "$@" >"{args_file}"
+target=""
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--target" ]; then
+        target="$2"
+        break
+    fi
+    shift
+done
+mkdir -p "$PWD/target/$target/release"
+printf new >"$PWD/target/$target/release/hooklinesinker"
+""",
+        )
+
+        result = self.run_script()
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            args_file.read_text().splitlines(),
+            ["build", "--locked", "--release", "--target", TARGET],
+        )
+
+    def test_half_paired_apple_targets_rejected_before_building(self):
+        invoked = self.repo / "invoked"
+        self.command("rustup", f'echo rustup >>"{invoked}"')
+        self.command("cargo", f'echo cargo >>"{invoked}"')
+
+        for targets in [
+            ("aarch64-apple-darwin",),
+            ("x86_64-apple-darwin",),
+            ("aarch64-apple-darwin", TARGET),
+        ]:
+            with self.subTest(targets=targets):
+                result = self.run_script(*targets)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("both apple-darwin targets", result.stderr)
+                self.assertFalse(invoked.exists())
+                self.assertEqual((self.repo / "dist" / "existing").read_text(), "keep")
+
+    def test_missing_lipo_rejected_before_compiling_macos_targets(self):
+        invoked = self.repo / "invoked"
+        self.command("rustup", f'echo rustup >>"{invoked}"')
+        self.command("cargo", f'echo cargo >>"{invoked}"')
+        dirname = shutil.which("dirname")
+        self.assertIsNotNone(dirname)
+        os.symlink(dirname, self.bin / "dirname")
+        env = os.environ.copy()
+        env["PATH"] = str(self.bin)
+
+        result = self.run_script("aarch64-apple-darwin", "x86_64-apple-darwin", env=env)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("lipo is required", result.stderr)
+        self.assertFalse(invoked.exists())
+        self.assertEqual((self.repo / "dist" / "existing").read_text(), "keep")
 
 
 if __name__ == "__main__":
