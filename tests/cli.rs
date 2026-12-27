@@ -970,6 +970,52 @@ fn doctor_does_not_fail_on_a_stale_sink_error() {
 }
 
 #[test]
+fn consumer_store_open_failure_is_a_sink_diagnostic_for_ingest() {
+    check_consumer_store_open_failure("ingest");
+}
+
+#[test]
+fn consumer_store_open_failure_is_a_sink_diagnostic_for_reset() {
+    check_consumer_store_open_failure("reset");
+}
+
+fn check_consumer_store_open_failure(action: &str) {
+    let temp = unique_temp_dir(action);
+    let consumers = private_state_dir(&temp).join("consumers");
+    std::fs::write(&consumers, "not a directory").unwrap();
+    let mut command = hooklinesinker_isolated(&temp);
+    if action == "ingest" {
+        command
+            .args(["ingest", "--agent", "codex", "--event", "SessionStart"])
+            .write_stdin(r#"{"session_id":"cli-session"}"#);
+    } else {
+        command.args(["sessions", "reset", "--json"]);
+    }
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{action}: {output:?}");
+    if action == "reset" {
+        let reset: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reset["problems"], serde_json::json!([]));
+    }
+
+    let sessions = hooklinesinker_isolated(&temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(sessions.status.success());
+    let envelope: Value = serde_json::from_slice(&sessions.stdout).unwrap();
+    assert_eq!(envelope["problems"], serde_json::json!([]), "{action}");
+
+    let (exit_code, checks) = doctor_checks(&temp);
+    assert_eq!(exit_code, 1);
+    assert!(
+        check_detail(&checks, "consumer_parse_problems").contains("failed to open consumer store")
+    );
+    assert!(check_detail(&checks, "last_sink_error").contains("failed to open consumer store"));
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
 fn consumer_lock_timeout_is_a_sink_diagnostic() {
     use fs2::FileExt;
 
