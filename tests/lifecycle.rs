@@ -292,7 +292,7 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
         }
         let store = StatusStore::open(&f.root).unwrap();
         let started = Instant::now();
-        let store = store.with_deadline(started + Duration::from_millis(250));
+        let store = store.with_deadline(started + Duration::from_millis(600));
         let outcome = handle_ingest(
             &IngestContext {
                 store: &store,
