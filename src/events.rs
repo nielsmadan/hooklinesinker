@@ -66,6 +66,7 @@ pub(crate) const CLAUDE: &[EventSpec] = &[
     event!("SubagentStart", None, 5, Update(Phase::Working)),
     event!("Stop", None, 5, Update(Phase::Idle)),
     event!("StopFailure", None, 5, Update(Phase::Idle)),
+    event!("Interrupt", None, 3, Update(Phase::Idle)),
     event!("PreCompact", Some("*"), 5, Update(Phase::Compacting)),
     event!("PostModelSwitch", None, 5, Annotate),
 ];
@@ -238,10 +239,8 @@ pub(crate) fn native_event_lookup(
 ) -> EventLookup {
     use EventLookup::{Mapped, Unmapped, Unrecognized};
     match (agent, event) {
-        (Agent::Claude, "PreToolUse" | "PermissionRequest")
-            if tool_name == Some("AskUserQuestion") =>
-        {
-            return Mapped(Update(Phase::Idle));
+        (Agent::Claude, "PreToolUse") if tool_name == Some("AskUserQuestion") => {
+            return Mapped(Update(Phase::Permission));
         }
         (Agent::Claude, "Stop") if background_work => {
             return Mapped(Update(Phase::Working));

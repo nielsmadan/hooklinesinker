@@ -163,6 +163,7 @@ fn hooks_install_writes_claude_settings_with_the_stable_binary_path() {
     let temp = unique_temp_dir("hooks-install-claude");
     install_isolated(&temp);
     let output = hooklinesinker_isolated(&temp)
+        .env("PATH", &temp)
         .args(["hooks", "install", "--agent", "claude"])
         .output()
         .unwrap();
@@ -178,6 +179,7 @@ fn hooks_install_writes_claude_settings_with_the_stable_binary_path() {
     assert!(command.ends_with("ingest --agent claude --event SessionStart"));
 
     let status_output = hooklinesinker_isolated(&temp)
+        .env("PATH", &temp)
         .args(["hooks", "status", "--agent", "claude", "--json"])
         .output()
         .unwrap();
@@ -185,6 +187,65 @@ fn hooks_install_writes_claude_settings_with_the_stable_binary_path() {
     let status: Value = serde_json::from_slice(&status_output.stdout).unwrap();
     assert_eq!(status["state"], "installed");
     assert_eq!(status["entries"].as_array().unwrap().len(), 12);
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_interrupt_registration_tracks_the_native_version() {
+    let temp = unique_temp_dir("claude-interrupt-version");
+    install_isolated(&temp);
+    let claude = temp.join("claude");
+    let empty_path = temp.join("empty-bin");
+    std::fs::create_dir(&empty_path).unwrap();
+
+    let command = |path: &std::path::Path, args: &[&str]| {
+        hooklinesinker_isolated(&temp)
+            .env("PATH", path)
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    let write_version = |version| {
+        std::fs::write(
+            &claude,
+            format!("#!/bin/sh\nprintf '%s\\n' '{version} (Claude Code)'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let status = |path: &std::path::Path| -> Value {
+        let bytes = command(path, &["hooks", "status", "--agent", "claude", "--json"]);
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    let hook_config = || -> Value {
+        let bytes = std::fs::read(temp.join("home/.claude/settings.json")).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    };
+
+    write_version("2.1.335");
+    command(&temp, &["hooks", "install", "--agent", "claude"]);
+    let interrupt = &hook_config()["hooks"]["Interrupt"][0]["hooks"][0]["command"];
+    assert!(interrupt.as_str().unwrap().ends_with("--event Interrupt"));
+    assert_eq!(status(&temp)["state"], "installed");
+
+    command(&empty_path, &["hooks", "install", "--agent", "claude"]);
+    assert_eq!(
+        &hook_config()["hooks"]["Interrupt"][0]["hooks"][0]["command"],
+        interrupt
+    );
+    assert_eq!(status(&empty_path)["state"], "installed");
+
+    write_version("2.1.334");
+    assert_eq!(status(&temp)["state"], "drifted");
+    command(&temp, &["hooks", "install", "--agent", "claude"]);
+    let config = hook_config();
+    assert!(config["hooks"]["SessionStart"].is_array());
+    assert!(config["hooks"].get("Interrupt").is_none());
+    assert_eq!(status(&temp)["state"], "installed");
+    std::fs::remove_dir_all(&temp).unwrap();
 }
 
 #[test]

@@ -1218,12 +1218,6 @@ fn claude_ask_user_question_waits_and_answer_resumes_work() {
                 "UserPromptSubmit",
                 &json!({"session_id": "a"}),
             );
-            fixture.send(
-                Agent::Claude,
-                "PermissionRequest",
-                &json!({"session_id": "a", "tool_name": "Bash"}),
-            );
-            assert_eq!(last_body(&fixture)["phase"], "permission");
             let question = json!({
                 "session_id": "a", "tool_name": "AskUserQuestion", "agent_id": child,
                 "background_tasks": [{"type": "subagent", "status": "running"}]
@@ -1231,14 +1225,14 @@ fn claude_ask_user_question_waits_and_answer_resumes_work() {
             for event in ["PreToolUse", "PermissionRequest"] {
                 fixture.send(Agent::Claude, event, &question);
                 let body = last_body(&fixture);
-                assert_eq!(body["phase"], "idle", "{event} {child:?}");
+                assert_eq!(body["phase"], "permission", "{event} {child:?}");
                 assert_eq!(body["activity"]["subagents"], 1);
                 assert_eq!(body["running"], true);
                 assert_eq!(
                     fixture.store.running(&fixture.owner).unwrap()[0].phase,
-                    Phase::Idle
+                    Phase::Permission
                 );
-                assert_eq!(fixture.record("a")["ownPhase"], "idle");
+                assert_eq!(fixture.record("a")["ownPhase"], "permission");
             }
             fixture.send(Agent::Claude, resumed, &question);
             assert_eq!(
@@ -1278,13 +1272,51 @@ fn claude_ask_user_question_in_a_separate_child_preserves_the_parent() {
         json!({"session_id": "child", "agent_id": "worker", "tool_name": "AskUserQuestion"});
     for event in ["PreToolUse", "PermissionRequest"] {
         fixture.send(Agent::Claude, event, &question);
-        assert_eq!(last_body(&fixture)["phase"], "idle");
+        assert_eq!(last_body(&fixture)["phase"], "permission");
         assert_eq!(fixture.record("parent"), parent);
         assert_eq!(fixture.ids(), ["child", "parent"]);
     }
     fixture.send(Agent::Claude, "PostToolUse", &question);
     assert_eq!(last_body(&fixture)["phase"], "working");
     assert_eq!(fixture.record("parent"), parent);
+}
+
+#[test]
+fn claude_interrupt_settles_tool_dialogs() {
+    for (event, tool) in [
+        ("PreToolUse", "AskUserQuestion"),
+        ("PermissionRequest", "Bash"),
+    ] {
+        let fixture = Fixture::new();
+        let session = json!({"session_id": "a"});
+        fixture.send(Agent::Claude, "SessionStart", &session);
+        fixture.send(Agent::Claude, "UserPromptSubmit", &session);
+        fixture.send(
+            Agent::Claude,
+            event,
+            &json!({"session_id": "a", "tool_name": tool}),
+        );
+        assert_eq!(last_body(&fixture)["phase"], "permission", "{tool}");
+
+        fixture.send(
+            Agent::Claude,
+            "Interrupt",
+            &json!({
+                "session_id": "a",
+                "source": "user",
+                "reason": "permission_denied",
+                "via": "terminal",
+            }),
+        );
+        let settled = last_body(&fixture);
+        assert_eq!(settled["event"], "Interrupt", "{tool}");
+        assert_eq!(settled["phase"], "idle", "{tool}");
+        assert_eq!(settled["running"], true, "{tool}");
+        assert_eq!(
+            fixture.store.running(&fixture.owner).unwrap()[0].phase,
+            Phase::Idle,
+        );
+    }
 }
 
 #[test]
