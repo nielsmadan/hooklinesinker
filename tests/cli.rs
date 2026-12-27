@@ -1434,12 +1434,10 @@ fn check_consumer_store_open_failure(action: &str) {
 
 #[test]
 fn consumer_lock_timeout_is_a_sink_diagnostic() {
-    use fs2::FileExt;
-
     let temp = unique_temp_dir("sink-consumer-lock-timeout");
     let lock_path = private_state_dir(&temp).join("consumers.lock");
     let lock = std::fs::File::create(&lock_path).unwrap();
-    lock.lock_exclusive().unwrap();
+    lock.lock().unwrap();
     let ingest = hooklinesinker_isolated(&temp)
         .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
         .write_stdin(r#"{"session_id":"cli-session"}"#)
@@ -3141,8 +3139,6 @@ console.log(JSON.stringify({{pid:process.pid, valid, malformed, sessions:JSON.pa
 
 #[test]
 fn cursor_held_status_lock_keeps_valid_and_invalid_input_responses_within_the_host_timeout() {
-    use fs2::FileExt;
-
     let temp = unique_temp_dir("cursor-lock-deadline");
     install_isolated(&temp);
     let lock = std::fs::OpenOptions::new()
@@ -3151,7 +3147,7 @@ fn cursor_held_status_lock_keeps_valid_and_invalid_input_responses_within_the_ho
         .write(true)
         .open(temp.join("hooklinesinker/status.lock"))
         .unwrap();
-    lock.lock_exclusive().unwrap();
+    lock.lock().unwrap();
     let binary = serde_json::json!(env!("CARGO_BIN_EXE_hooklinesinker"));
     let result = cursor_owner_output(
         &temp,

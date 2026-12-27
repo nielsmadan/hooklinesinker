@@ -1,6 +1,5 @@
-use fs2::FileExt;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,7 +116,7 @@ impl LockGuard {
                 file.set_permissions(fs::Permissions::from_mode(0o600))?;
             }
         }
-        acquire_lock_loop(path, deadline, || file.try_lock_exclusive())?;
+        acquire_lock_loop(path, deadline, || file.try_lock())?;
         Ok(Self { file })
     }
 
@@ -130,13 +129,13 @@ impl LockGuard {
 fn acquire_lock_loop(
     path: &Path,
     deadline: Instant,
-    mut try_lock: impl FnMut() -> io::Result<()>,
+    mut try_lock: impl FnMut() -> Result<(), TryLockError>,
 ) -> io::Result<()> {
     loop {
         match try_lock() {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(TryLockError::WouldBlock) => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(io::Error::new(
@@ -146,7 +145,7 @@ fn acquire_lock_loop(
                 }
                 thread::sleep(Duration::from_millis(10).min(remaining));
             }
-            Err(e) => return Err(e),
+            Err(TryLockError::Error(e)) => return Err(e),
         }
     }
 }
@@ -524,7 +523,9 @@ mod tests {
         acquire_lock_loop(&lock_path, expired, || {
             calls += 1;
             if calls < 3 {
-                Err(io::Error::from(io::ErrorKind::Interrupted))
+                Err(TryLockError::Error(io::Error::from(
+                    io::ErrorKind::Interrupted,
+                )))
             } else {
                 Ok(())
             }

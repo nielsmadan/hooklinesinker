@@ -2421,7 +2421,6 @@ mod tests {
 
     #[test]
     fn install_current_keeps_registration_inside_the_uninstall_transaction() {
-        use fs2::FileExt;
         use std::time::{Duration, Instant};
 
         let install = installation_with_active("0.0.1", crate::protocol::PROTOCOL_VERSION);
@@ -2468,11 +2467,13 @@ mod tests {
         let lock = File::open(install.data_root.join("install.lock")).unwrap();
         let deadline = Instant::now() + Duration::from_millis(100);
         while Instant::now() < deadline {
-            match lock.try_lock_exclusive() {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => panic!("failed to inspect installation lock: {e}"),
+            match lock.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => {
+                    panic!("failed to inspect installation lock: {e}")
+                }
                 Ok(()) => {
-                    FileExt::unlock(&lock).unwrap();
+                    lock.unlock().unwrap();
                     panic!("installation lock released before consumer registration");
                 }
             }
