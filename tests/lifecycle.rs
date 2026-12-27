@@ -2742,6 +2742,62 @@ fn convergence_reclaims_the_row_for_the_parent_that_adopted_a_stray() {
 }
 
 #[test]
+fn adoption_correction_skips_a_sink_that_already_failed_in_the_ingest() {
+    struct FailStrayPost<'a>(&'a Sink);
+
+    impl HttpClient for FailStrayPost<'_> {
+        fn post_json(
+            &self,
+            url: &str,
+            body: &[u8],
+            timeout: std::time::Duration,
+        ) -> Result<u16, String> {
+            self.0.post_json(url, body, timeout)?;
+            Ok(503)
+        }
+    }
+
+    let fixture = std::sync::Arc::new(Fixture::new());
+    droid(
+        &fixture,
+        "SessionStart",
+        &start(Agent::Droid, "P", "startup"),
+    );
+    let concurrent = std::sync::Arc::clone(&fixture);
+    *fixture.sink.2.lock().unwrap() = Some(Box::new(move || {
+        droid(
+            &concurrent,
+            "SessionStart",
+            &droid_spawn("C", "P", "startup"),
+        );
+    }));
+
+    handle_ingest(
+        &IngestContext {
+            http_client: &FailStrayPost(&fixture.sink),
+            ..fixture.context()
+        },
+        Agent::Droid,
+        "PreToolUse",
+        r#"{"session_id":"C","tool_name":"x"}"#,
+        &HookEnvironment::default(),
+        100,
+    );
+
+    let bodies = fixture.bodies();
+    let events: Vec<_> = bodies
+        .iter()
+        .map(|body| body["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        ["SessionStart", "child:SessionStart", "swept", "PreToolUse"]
+    );
+    assert_eq!(fixture.ids(), ["P"]);
+    assert_eq!(fixture.store.sink_states().unwrap()["monitor"].failures, 1);
+}
+
+#[test]
 fn adoption_cannot_delete_a_stray_if_only_one_revision_is_left() {
     let fixture = Fixture::new();
     droid(

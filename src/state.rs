@@ -3,6 +3,7 @@ use crate::children::{
     ChildEvent, Children, aggregate_phase, all_idle, child_key, child_phase, completion_holds_root,
     with_child,
 };
+use crate::consumers::ConsumerRegistration;
 use crate::details::{
     DetailKind, Details, EventTraits, HookScope, Transition, child_activity, kept_session,
     merged_activity, merged_session, running_children, subagent_count,
@@ -14,12 +15,12 @@ use crate::persistence::{
 };
 use crate::processes::{ProcessLiveness, Timestamp};
 use crate::protocol::{
-    Activity, Agent, Consumer, Phase, ProcessIdentity, SessionIdentity, StatusEvent, StatusRevision,
+    Activity, Agent, Phase, ProcessIdentity, SessionIdentity, StatusEvent, StatusRevision,
 };
 use crate::revisions::{
     RevisionAllocator, read_clock, require_initialization_evidence, require_uninitialized,
 };
-use crate::sinks::{SinkState, SinkStates, claim_due_retries};
+use crate::sinks::{SinkStates, claim_due_retries, next_sink_state};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -280,7 +281,11 @@ impl StatusStore {
     }
 
     fn lock(&self) -> io::Result<LockGuard> {
-        self.deadline.map_or_else(
+        self.lock_before(None)
+    }
+
+    fn lock_before(&self, deadline: Option<Instant>) -> io::Result<LockGuard> {
+        self.deadline.into_iter().chain(deadline).min().map_or_else(
             || LockGuard::acquire(&self.lock_path),
             |deadline| LockGuard::acquire_until(&self.lock_path, deadline),
         )
@@ -1078,36 +1083,55 @@ impl StatusStore {
     // Returns the states as read, so the caller tries the retries it claimed for itself.
     pub(crate) fn claim_sink_retries(
         &self,
-        consumers: &[Consumer],
+        registrations: &[ConsumerRegistration],
         now: Timestamp,
+        deadline: Option<Instant>,
     ) -> io::Result<SinkStates> {
-        let _guard = self.lock()?;
+        let _guard = self.lock_before(deadline)?;
         let states = self.read_sink_states_locked()?;
-        let claimed = claim_due_retries(&states, consumers, now);
+        let claimed = claim_due_retries(&states, registrations, now);
         if claimed != states {
             write_json_private(&self.sinks_path, &claimed)?;
         }
         Ok(states)
     }
 
-    // Writes only the touched consumers so a concurrent ingest's changes to others survive.
-    pub(crate) fn update_sink_states(
+    pub(crate) fn record_sink_outcomes<'a>(
         &self,
-        changes: &BTreeMap<String, Option<SinkState>>,
+        outcomes: impl Iterator<Item = (&'a ConsumerRegistration, Result<(), &'a str>)>,
+        now: Timestamp,
+        deadline: Option<Instant>,
     ) -> io::Result<()> {
-        let _guard = self.lock()?;
-        let mut states = self.read_sink_states_locked()?;
-        for (consumer, change) in changes {
-            match change {
-                Some(state) => states.insert(consumer.clone(), state.clone()),
-                None => states.remove(consumer),
-            };
+        let mut outcomes = outcomes.peekable();
+        if outcomes.peek().is_none() {
+            return Ok(());
         }
-        write_json_private(&self.sinks_path, &states)
+        let _guard = self.lock_before(deadline)?;
+        let mut states = self.read_sink_states_locked()?;
+        let mut changed = false;
+        for (registration, outcome) in outcomes {
+            let name = &registration.consumer.name;
+            let previous = states.get(name);
+            if let Some(state) = next_sink_state(previous, registration, outcome, now)
+                && previous != Some(&state)
+            {
+                states.insert(name.clone(), state);
+                changed = true;
+            }
+        }
+        if changed {
+            write_json_private(&self.sinks_path, &states)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn forget_sink_state(&self, consumer: &str) -> io::Result<()> {
-        self.update_sink_states(&BTreeMap::from([(consumer.to_string(), None)]))
+        let _guard = self.lock()?;
+        let mut states = self.read_sink_states_locked()?;
+        if states.remove(consumer).is_some() {
+            write_json_private(&self.sinks_path, &states)?;
+        }
+        Ok(())
     }
 
     fn read_sink_states_locked(&self) -> io::Result<SinkStates> {

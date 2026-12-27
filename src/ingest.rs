@@ -1,20 +1,18 @@
 use crate::agents::{ChildTracking, profile};
 use crate::children::ChildEvent;
-use crate::consumers::ConsumerStore;
+use crate::consumers::{ConsumerRegistration, ConsumerSnapshot, ConsumerStore};
 use crate::details::{Details, EventTraits, HookScope};
 use crate::environment::{self, EnvSource};
 use crate::lifecycle::{ChildClaim, SessionContext, awaits_user, clears_children};
 use crate::normalize::{HookEnvironment, Normalized, canonical_native_input, normalize};
 use crate::processes::{ProcessLiveness, ProcessLookup, Timestamp};
 use crate::protocol::{Agent, StatusEvent};
-use crate::sinks::{
-    HttpClient, SinkFanout, SinkState, SinkStates, next_sink_state, sink_backing_off, status_sink,
-};
+use crate::sinks::{HttpClient, SinkFanout, SinkStates, sink_backing_off, status_sink};
 use crate::state::{
     CurrentStatus, HealthKind, HealthProblem, IngestSessionOutcome, IngestSignals, ResetOutcome,
     StatusStore, SweepOutcome,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::path::{Component, Path};
 use std::time::{Duration, Instant};
@@ -24,6 +22,7 @@ use std::time::{Duration, Instant};
 const SINK_FANOUT_BUDGET: Duration = Duration::from_millis(1_000);
 pub(crate) const INGEST_BUDGET: Duration = Duration::from_millis(1_500);
 const STATE_WRITE_RESERVE: Duration = Duration::from_millis(100);
+const HEALTH_WRITE_RESERVE: Duration = Duration::from_millis(50);
 
 pub(crate) fn read_capped(reader: &mut impl Read, limit: u64) -> io::Result<String> {
     let mut buf = Vec::new();
@@ -284,7 +283,7 @@ pub(crate) fn handle_normalized(
         && Instant::now() < deadline
         && let Some(sent) = forwarded.as_ref()
     {
-        problems.extend(converge_on_stored_status(ctx, sent, deadline));
+        problems.extend(converge_status(ctx, sent, deadline, &fan_out.failed));
     }
     let messages: Vec<String> = problems.iter().map(|p| p.message.clone()).collect();
     let mut problem = (!messages.is_empty()).then(|| messages.join("; "));
@@ -587,12 +586,12 @@ fn should_resend(current: &StatusEvent, sent: &StatusEvent) -> bool {
 }
 
 // Fan-out runs unlocked, so a concurrent ingest can deliver an older aggregate after ours.
-fn converge_on_stored_status(
+fn converge_status(
     ctx: &IngestContext,
     sent: &StatusEvent,
     deadline: Instant,
+    failed_sinks: &BTreeSet<String>,
 ) -> Vec<HealthProblem> {
-    let no_failed = BTreeSet::new();
     match ctx.store.reconcile_delivery(sent, deadline) {
         Ok(Some(CurrentStatus::Stored(current))) if should_resend(&current, sent) => {
             fan_out_to_sinks(
@@ -600,7 +599,7 @@ fn converge_on_stored_status(
                 std::slice::from_ref(&resend_labelled(&current)),
                 Vec::new(),
                 deadline,
-                &no_failed,
+                failed_sinks,
             )
             .problems
         }
@@ -613,7 +612,7 @@ fn converge_on_stored_status(
                 std::slice::from_ref(&resend_labelled(&root)),
                 vec![removal],
                 deadline,
-                &no_failed,
+                failed_sinks,
             )
             .problems
         }
@@ -626,7 +625,7 @@ fn converge_on_stored_status(
                 std::slice::from_ref(&removal),
                 Vec::new(),
                 deadline,
-                &no_failed,
+                failed_sinks,
             )
             .problems
         }
@@ -671,8 +670,19 @@ fn fan_out_to_sinks(
         return FanOutOutcome::skipped(problems, already_failed);
     };
 
-    let snapshot = match consumers.snapshot_until(deadline) {
-        Ok(snapshot) => snapshot,
+    let (snapshot, stored_states) = match consumers.with_snapshot(Some(deadline), |mut snapshot| {
+        snapshot
+            .registrations
+            .retain(|registration| status_sink(&registration.consumer).is_some());
+        let states = if snapshot.registrations.is_empty() {
+            Ok(SinkStates::new())
+        } else {
+            ctx.store
+                .claim_sink_retries(&snapshot.registrations, ctx.now, Some(deadline))
+        };
+        Ok((snapshot, states))
+    }) {
+        Ok(delivery) => delivery,
         Err(e) => {
             problems.push(HealthProblem::new(
                 HealthKind::SinkFanout,
@@ -681,33 +691,26 @@ fn fan_out_to_sinks(
             return FanOutOutcome::skipped(problems, already_failed);
         }
     };
-    for problem in snapshot.problems {
+    for problem in &snapshot.problems {
         problems.push(HealthProblem::new(
             HealthKind::SinkFanout,
             format!("sink consumer lookup failed: {problem}"),
         ));
     }
-    let status_consumers = snapshot.consumers;
-    if !status_consumers
-        .iter()
-        .any(|consumer| status_sink(consumer).is_some())
-    {
+    if snapshot.registrations.is_empty() {
         return FanOutOutcome::skipped(problems, already_failed);
     }
 
-    let stored_states = ctx
-        .store
-        .claim_sink_retries(&status_consumers, ctx.now)
-        .unwrap_or_else(|e| {
-            problems.push(HealthProblem::new(
-                HealthKind::SinkFanout,
-                format!("failed to read sink states: {e}"),
-            ));
-            SinkStates::new()
-        });
+    let stored_states = stored_states.unwrap_or_else(|e| {
+        problems.push(HealthProblem::new(
+            HealthKind::SinkFanout,
+            format!("failed to read sink states: {e}"),
+        ));
+        SinkStates::new()
+    });
     let mut delivery = SinkDelivery::new(
         SinkFanout::new(ctx.http_client),
-        &status_consumers,
+        &snapshot.registrations,
         stored_states,
         already_failed.clone(),
         ctx.now,
@@ -725,12 +728,12 @@ fn fan_out_to_sinks(
     let finished = delivery.finish();
     problems.extend(finished.problems);
     let undelivered = finished.undelivered;
-    if !finished.changes.is_empty()
-        && let Err(e) = ctx.store.update_sink_states(&finished.changes)
-    {
-        problems.push(HealthProblem::new(
-            HealthKind::SinkFanout,
-            format!("failed to record sink states: {e}"),
+    if !finished.outcomes.is_empty() {
+        problems.extend(persist_sink_outcomes(
+            ctx,
+            consumers,
+            &snapshot,
+            &finished.outcomes,
         ));
     }
     if undelivered > 0 {
@@ -750,6 +753,52 @@ fn fan_out_to_sinks(
     }
 }
 
+fn persist_sink_outcomes(
+    ctx: FanOutContext<'_>,
+    consumers: &ConsumerStore,
+    snapshot: &ConsumerSnapshot,
+    outcomes: &[(String, Result<(), String>)],
+) -> Vec<HealthProblem> {
+    let deadline = ctx
+        .store
+        .deadline()
+        .map(|limit| limit.checked_sub(HEALTH_WRITE_RESERVE).unwrap_or(limit));
+    let mut problems = Vec::new();
+    if let Err(e) = consumers.with_snapshot(deadline, |current| {
+        problems.extend(
+            current
+                .problems
+                .iter()
+                .filter(|problem| !snapshot.problems.contains(problem))
+                .map(|problem| {
+                    HealthProblem::new(
+                        HealthKind::SinkFanout,
+                        format!("sink consumer lookup failed: {problem}"),
+                    )
+                }),
+        );
+        let outcomes = outcomes.iter().filter_map(|(name, result)| {
+            let registration = snapshot
+                .registrations
+                .iter()
+                .find(|registration| &registration.consumer.name == name)?;
+            current.registrations.contains(registration).then(|| {
+                (
+                    registration,
+                    result.as_ref().copied().map_err(String::as_str),
+                )
+            })
+        });
+        ctx.store.record_sink_outcomes(outcomes, ctx.now, deadline)
+    }) {
+        problems.push(HealthProblem::new(
+            HealthKind::SinkFanout,
+            format!("failed to record sink states: {e}"),
+        ));
+    }
+    problems
+}
+
 // A removal is sent once, so it still gets one attempt while its sink backs off; a consumer
 // that recovered inside the window would otherwise keep the dead row.
 #[derive(Clone, Copy)]
@@ -760,9 +809,9 @@ enum Backoff {
 
 struct SinkDelivery<'a, C: HttpClient> {
     fanout: SinkFanout<C>,
-    consumers: &'a [crate::protocol::Consumer],
-    stored: SinkStates,
+    registrations: &'a [ConsumerRegistration],
     states: SinkStates,
+    outcomes: Vec<(String, Result<(), String>)>,
     failed: BTreeSet<String>,
     now: Timestamp,
     deadline: Instant,
@@ -773,24 +822,24 @@ struct SinkDelivery<'a, C: HttpClient> {
 struct DeliveryOutcome {
     problems: Vec<HealthProblem>,
     undelivered: usize,
-    changes: BTreeMap<String, Option<SinkState>>,
+    outcomes: Vec<(String, Result<(), String>)>,
     failed: BTreeSet<String>,
 }
 
 impl<'a, C: HttpClient> SinkDelivery<'a, C> {
-    fn new(
+    const fn new(
         fanout: SinkFanout<C>,
-        consumers: &'a [crate::protocol::Consumer],
-        stored: SinkStates,
+        registrations: &'a [ConsumerRegistration],
+        states: SinkStates,
         failed: BTreeSet<String>,
         now: Timestamp,
         deadline: Instant,
     ) -> Self {
         Self {
             fanout,
-            consumers,
-            states: stored.clone(),
-            stored,
+            registrations,
+            states,
+            outcomes: Vec::new(),
             failed,
             now,
             deadline,
@@ -802,15 +851,19 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
     // A sink that failed earlier in this ingest is skipped, so a hook pays one timeout at most.
     fn send(&mut self, event: &StatusEvent, backoff: Backoff) -> bool {
         let reachable: Vec<_> = self
-            .consumers
+            .registrations
             .iter()
-            .filter(|consumer| !self.failed.contains(&consumer.name))
-            .filter(|consumer| match backoff {
-                Backoff::Respect => !consumer.sink.as_deref().is_some_and(|sink| {
-                    sink_backing_off(self.states.get(&consumer.name), sink, self.now)
-                }),
-                Backoff::ThisIngestOnly => true,
+            .filter(|registration| !self.failed.contains(&registration.consumer.name))
+            .filter(|registration| {
+                if matches!(backoff, Backoff::Respect)
+                    && let Some(state) = self.states.get(&registration.consumer.name)
+                    && state.matches(registration)
+                {
+                    return !sink_backing_off(Some(state), &state.sink, self.now);
+                }
+                true
             })
+            .map(|registration| &registration.consumer)
             .cloned()
             .collect();
         let outcome = self
@@ -818,14 +871,13 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
             .send_until(event, &reachable, Some(self.deadline));
         self.undelivered += outcome.undelivered;
         let delivered = !outcome.delivered.is_empty();
-        for name in &outcome.delivered {
-            self.record(name, Ok(()));
-        }
+        self.outcomes
+            .extend(outcome.delivered.into_iter().map(|name| (name, Ok(()))));
         for problem in outcome.problems {
-            self.record(&problem.consumer, Err(&problem.message));
-            self.failed.insert(problem.consumer.clone());
-            // Doctor classifies by kind, not by this message's wording.
             let message = format!("sink {} failed: {}", problem.consumer, problem.message);
+            self.outcomes
+                .push((problem.consumer.clone(), Err(problem.message)));
+            self.failed.insert(problem.consumer.clone());
             self.problems.push(HealthProblem::new(
                 HealthKind::Sink {
                     consumer: problem.consumer,
@@ -836,33 +888,11 @@ impl<'a, C: HttpClient> SinkDelivery<'a, C> {
         delivered
     }
 
-    fn record(&mut self, name: &str, result: Result<(), &str>) {
-        let Some(sink) = self
-            .consumers
-            .iter()
-            .find(|consumer| consumer.name == name)
-            .and_then(|consumer| consumer.sink.as_deref())
-        else {
-            return;
-        };
-        match next_sink_state(self.states.get(name), sink, result, self.now) {
-            Some(state) => self.states.insert(name.to_string(), state),
-            None => self.states.remove(name),
-        };
-    }
-
     fn finish(self) -> DeliveryOutcome {
-        let changes = self
-            .consumers
-            .iter()
-            .map(|consumer| &consumer.name)
-            .filter(|name| self.states.get(*name) != self.stored.get(*name))
-            .map(|name| (name.clone(), self.states.get(name).cloned()))
-            .collect();
         DeliveryOutcome {
             problems: self.problems,
             undelivered: self.undelivered,
-            changes,
+            outcomes: self.outcomes,
             failed: self.failed,
         }
     }

@@ -493,9 +493,14 @@ a sink that has failed is not tried again. `swept` events still get one attempt 
 ingest, because each is sent only once and a consumer that recovered inside the window
 would otherwise keep the dead row. When the window ends, the first ingest to read the
 state claims the retry by pushing it one window forward, so concurrent hooks do not all
-pay the timeout. The first success clears the backoff; a changed sink URL or a new
-`install` for the consumer starts it afresh. Events skipped by the backoff are not
-recorded; `doctor` reports each failing sink in `sink_state`. See
+pay the timeout. Overlapping delivery results take effect in the order they are
+recorded under the state lock. Each failure increments the current count, a success
+clears the backoff, and a failure recorded after a success starts a fresh window.
+Each `install` starts a fresh registration, including an install with the same sink
+URL. A result from an earlier registration is ignored when updating retry state.
+The request itself runs outside the registry and state locks.
+Events skipped by the backoff are not recorded. `doctor` reports each failing sink
+in `sink_state`. See
 [decision 0008](decisions/0008-sink-backoff.md).
 
 Live and swept events share a one-second fan-out budget, with the live event attempted

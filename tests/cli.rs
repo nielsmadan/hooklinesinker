@@ -5,6 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "macos")]
+mod loopback;
+
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -1071,12 +1074,106 @@ fn doctor_last_sink_error(temp: &std::path::Path) -> String {
     check_detail(&checks, "last_sink_error")
 }
 
+#[cfg(target_os = "macos")]
+fn install_loopback_sink(temp: &std::path::Path) -> std::net::TcpListener {
+    let listener = loopback::listen();
+    hooklinesinker_isolated(temp)
+        .args(["install", "--consumer", "juggler", "--sink"])
+        .arg(format!("http://{}/hook", listener.local_addr().unwrap()))
+        .assert()
+        .success();
+    listener
+}
+
+#[cfg(target_os = "macos")]
+fn ingest_sink_session(temp: &std::path::Path, session: &str) {
+    let output = hooklinesinker_isolated(temp)
+        .current_dir(temp)
+        .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+        .write_stdin(serde_json::json!({"session_id": session}).to_string())
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    assert!(
+        error.contains("sink juggler failed: sink responded with status 503"),
+        "{error}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn retry_state_write_failure_is_a_sink_diagnostic() {
+    struct ImmutableFile(PathBuf);
+
+    impl Drop for ImmutableFile {
+        fn drop(&mut self) {
+            assert!(
+                std::process::Command::new("/usr/bin/chflags")
+                    .arg("nouchg")
+                    .arg(&self.0)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+    }
+
+    let temp = unique_temp_dir("sink-retry-write-failure");
+    let listener = install_loopback_sink(&temp);
+    let state_dir = private_state_dir(&temp);
+    let path = state_dir.join("sinks.json");
+    std::fs::write(&path, "{}").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        std::process::Command::new("/usr/bin/chflags")
+            .arg("uchg")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let immutable = ImmutableFile(path);
+
+    std::thread::scope(|scope| {
+        let ingest = scope.spawn(|| ingest_sink_session(&temp, "write-failure"));
+        let (request, event) = loopback::accept_sink_request(&listener);
+        loopback::reject_sink_request(request);
+        assert_eq!(event["session"]["id"], "write-failure");
+        ingest.join().unwrap();
+    });
+
+    assert!(doctor_last_sink_error(&temp).starts_with("failed to record sink states: "));
+    assert_eq!(std::fs::read_to_string(&immutable.0).unwrap(), "{}");
+    let health: Value =
+        serde_json::from_slice(&std::fs::read(state_dir.join("health.json")).unwrap()).unwrap();
+    assert!(health.as_array().unwrap().iter().any(|problem| {
+        problem["message"] == "sink juggler failed: sink responded with status 503"
+    }));
+    let output = hooklinesinker_isolated(&temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["problems"], serde_json::json!([]));
+
+    drop(immutable);
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
 fn write_sink_state(temp: &std::path::Path, consumer: &str, sink: &str) {
+    let state_dir = private_state_dir(temp);
+    let registration: Value = serde_json::from_slice(
+        &std::fs::read(state_dir.join("consumers").join(format!("{consumer}.json"))).unwrap(),
+    )
+    .unwrap();
     std::fs::write(
-        private_state_dir(temp).join("sinks.json"),
+        state_dir.join("sinks.json"),
         serde_json::json!({
             consumer: {
                 "sink": sink,
+                "registrationId": registration["registrationId"],
                 "failures": 2,
                 "failingSince": "2026-12-11T00:00:00Z",
                 "retryAfter": "2026-12-11T00:00:30Z",
@@ -1090,19 +1187,23 @@ fn write_sink_state(temp: &std::path::Path, consumer: &str, sink: &str) {
 }
 
 #[test]
-fn doctor_reports_an_unreachable_registered_sink_without_failing() {
+fn doctor_reports_an_unreachable_legacy_registration_without_failing() {
     let temp = unique_temp_dir("doctor-sink-state");
-    hooklinesinker_isolated(&temp)
-        .args([
-            "install",
-            "--consumer",
-            "juggler",
-            "--sink",
-            "http://127.0.0.1:7483/hook",
-        ])
-        .assert()
-        .success();
-    write_sink_state(&temp, "juggler", "http://127.0.0.1:7483/hook");
+    let state_dir = private_state_dir(&temp);
+    let consumers_dir = state_dir.join("consumers");
+    std::fs::create_dir(&consumers_dir).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&consumers_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        consumers_dir.join("juggler.json"),
+        r#"{"name":"juggler","protocol":1,"capabilities":["status"],"sink":"http://127.0.0.1:7483/hook"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        state_dir.join("sinks.json"),
+        r#"{"juggler":{"sink":"http://127.0.0.1:7483/hook","failures":2,"failingSince":"2026-12-11T00:00:00Z","retryAfter":"2026-12-11T00:00:30Z","lastError":"timeout: receive response","lastFailureAt":"2026-12-11T00:00:10Z"}}"#,
+    )
+    .unwrap();
 
     let (exit_code, checks) = doctor_checks(&temp);
 

@@ -1,5 +1,7 @@
-use crate::persistence::{LockGuard, read_json_records, write_private_atomic};
+use crate::persistence::{LockGuard, read_json_records, write_json_private};
 pub(crate) use crate::protocol::{Capability, Consumer};
+use crate::state::StatusStore;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::net::IpAddr;
@@ -38,12 +40,33 @@ impl Consumer {
     }
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ConsumerRegistration {
+    #[serde(flatten)]
+    pub consumer: Consumer,
+    #[serde(default)]
+    pub registration_id: Option<[u8; 16]>,
+}
+
 pub(crate) struct ConsumerSnapshot {
-    pub consumers: Vec<Consumer>,
+    pub registrations: Vec<ConsumerRegistration>,
     pub problems: Vec<String>,
 }
 
+impl ConsumerSnapshot {
+    pub(crate) fn into_parts(self) -> (Vec<Consumer>, Vec<String>) {
+        let consumers = self
+            .registrations
+            .into_iter()
+            .map(|registration| registration.consumer)
+            .collect();
+        (consumers, self.problems)
+    }
+}
+
 pub(crate) struct ConsumerStore {
+    root: PathBuf,
     consumers_dir: PathBuf,
     lock_path: PathBuf,
 }
@@ -55,6 +78,7 @@ impl ConsumerStore {
         crate::paths::ensure_private_dir(root)?;
         crate::paths::ensure_private_dir(&consumers_dir)?;
         Ok(Self {
+            root: root.to_path_buf(),
             lock_path: root.join("consumers.lock"),
             consumers_dir,
         })
@@ -70,12 +94,17 @@ impl ConsumerStore {
 
     pub(crate) fn register(&self, consumer: &Consumer) -> io::Result<()> {
         consumer.validate()?;
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(io::Error::other)?;
+        let registration = ConsumerRegistration {
+            consumer: consumer.clone(),
+            registration_id: Some(id),
+        };
 
         let _guard = self.lock()?;
-        let path = self.consumer_path(&consumer.name);
-        let bytes = serde_json::to_vec_pretty(consumer)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_private_atomic(&path, &bytes)
+        write_json_private(&self.consumer_path(&consumer.name), &registration)?;
+        self.clear_retry_state(&consumer.name);
+        Ok(())
     }
 
     pub(crate) fn get(&self, name: &str) -> io::Result<Option<Consumer>> {
@@ -92,20 +121,30 @@ impl ConsumerStore {
         validate_name(name)?;
         let _guard = self.lock()?;
         match fs::remove_file(self.consumer_path(name)) {
-            Ok(()) => Ok(RemoveOutcome::Removed),
+            Ok(()) => {
+                self.clear_retry_state(name);
+                Ok(RemoveOutcome::Removed)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RemoveOutcome::Missing),
             Err(e) => Err(e),
         }
     }
 
     pub(crate) fn snapshot(&self) -> io::Result<ConsumerSnapshot> {
-        let _guard = self.lock()?;
-        self.read_all_locked()
+        self.with_snapshot(None, Ok)
     }
 
-    pub(crate) fn snapshot_until(&self, deadline: Instant) -> io::Result<ConsumerSnapshot> {
-        let _guard = LockGuard::acquire_until(&self.lock_path, deadline)?;
-        self.read_all_locked()
+    // Retry claims, writes and resets acquire consumers.lock before status.lock.
+    pub(crate) fn with_snapshot<T>(
+        &self,
+        deadline: Option<Instant>,
+        use_snapshot: impl FnOnce(ConsumerSnapshot) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let _guard = deadline.map_or_else(
+            || self.lock(),
+            |deadline| LockGuard::acquire_until(&self.lock_path, deadline),
+        )?;
+        self.read_all_locked().and_then(use_snapshot)
     }
 
     pub(crate) fn list(&self) -> io::Result<Vec<Consumer>> {
@@ -116,7 +155,7 @@ impl ConsumerStore {
                 snapshot.problems.join("; "),
             ));
         }
-        Ok(snapshot.consumers)
+        Ok(snapshot.into_parts().0)
     }
 
     #[cfg(test)]
@@ -135,17 +174,30 @@ impl ConsumerStore {
         Ok(self.snapshot()?.problems)
     }
 
+    fn clear_retry_state(&self, consumer: &str) {
+        let cleared =
+            StatusStore::open(&self.root).and_then(|store| store.forget_sink_state(consumer));
+        if let Err(e) = cleared {
+            eprintln!("problem: failed to clear the sink state of {consumer}: {e}");
+        }
+    }
+
     fn read_all_locked(&self) -> io::Result<ConsumerSnapshot> {
         let scanned = read_json_records(&self.consumers_dir, "consumer", |path, bytes| {
-            let consumer = serde_json::from_slice::<Consumer>(bytes)
+            let registration = serde_json::from_slice::<ConsumerRegistration>(bytes)
                 .map_err(|e| format!("failed to parse consumer record {}: {e}", path.display()))?;
-            consumer
+            registration
+                .consumer
                 .validate()
                 .map_err(|e| format!("invalid consumer record {}: {e}", path.display()))?;
-            Ok(consumer)
+            Ok(registration)
         })?;
         Ok(ConsumerSnapshot {
-            consumers: scanned.records.into_iter().map(|(_, c)| c).collect(),
+            registrations: scanned
+                .records
+                .into_iter()
+                .map(|(_, registration)| registration)
+                .collect(),
             problems: scanned.problems,
         })
     }
@@ -378,8 +430,8 @@ mod tests {
         .unwrap();
         fs::create_dir(root.join("consumers/unreadable.json")).unwrap();
         let snapshot = store.snapshot().unwrap();
-        assert_eq!(snapshot.consumers.len(), 1);
-        assert_eq!(snapshot.consumers[0].name, "valid");
+        assert_eq!(snapshot.registrations.len(), 1);
+        assert_eq!(snapshot.registrations[0].consumer.name, "valid");
         assert_eq!(snapshot.problems.len(), 3);
         assert!(snapshot.problems.iter().any(|p| p.contains("broken.json")));
         assert!(
