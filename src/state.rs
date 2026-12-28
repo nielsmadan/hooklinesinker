@@ -43,7 +43,13 @@ pub(crate) enum HealthKind {
         consumer: String,
     },
     SinkFanout,
-    Ingest,
+    // Emitting harness and hook event of the failing ingest; absent when not identified.
+    Ingest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<Agent>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event: Option<String>,
+    },
     Sweep,
     #[default]
     #[serde(other)]
@@ -74,7 +80,7 @@ impl HealthProblem {
     }
 
     pub(crate) const fn is_ingest_failure(&self) -> bool {
-        matches!(self.kind, HealthKind::Ingest)
+        matches!(self.kind, HealthKind::Ingest { .. })
     }
 
     pub(crate) const fn is_recent_problem(&self, now: Timestamp) -> bool {
@@ -2181,7 +2187,13 @@ mod tests {
         let store = StatusStore::open(&dir.0).unwrap();
 
         store
-            .record_health(HealthProblem::new(HealthKind::Ingest, "ingest-fault"))
+            .record_health(HealthProblem::new(
+                HealthKind::Ingest {
+                    agent: None,
+                    event: None,
+                },
+                "ingest-fault",
+            ))
             .unwrap();
         let sink_burst = (0..=MAX_HEALTH_PROBLEMS).map(|i| {
             HealthProblem::new(
@@ -2199,7 +2211,13 @@ mod tests {
 
         let after_sink_burst = store.health_problems().unwrap();
         assert_eq!(after_sink_burst.len(), MAX_HEALTH_PROBLEMS + 1);
-        assert_eq!(after_sink_burst[0].kind, HealthKind::Ingest);
+        assert_eq!(
+            after_sink_burst[0].kind,
+            HealthKind::Ingest {
+                agent: None,
+                event: None
+            }
+        );
         assert_eq!(after_sink_burst[0].message, "ingest-fault");
         assert_eq!(after_sink_burst[1].message, "sink-01");
         assert_eq!(
@@ -2210,7 +2228,10 @@ mod tests {
         let session_burst = (0..=MAX_HEALTH_PROBLEMS).map(|i| {
             HealthProblem::new(
                 if i % 2 == 0 {
-                    HealthKind::Ingest
+                    HealthKind::Ingest {
+                        agent: None,
+                        event: None,
+                    }
                 } else {
                     HealthKind::Sweep
                 },
@@ -2237,6 +2258,48 @@ mod tests {
         assert_eq!(
             non_sink_entries.last().unwrap(),
             &format!("session-{MAX_HEALTH_PROBLEMS:02}")
+        );
+    }
+
+    #[test]
+    fn ingest_health_kind_provenance_is_typed_and_optional() {
+        let plain = serde_json::to_value(HealthKind::Ingest {
+            agent: None,
+            event: None,
+        })
+        .unwrap();
+        assert_eq!(plain, serde_json::json!({ "type": "ingest" }));
+
+        let identified = serde_json::to_value(HealthKind::Ingest {
+            agent: Some(Agent::Claude),
+            event: Some("SessionStart".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            identified,
+            serde_json::json!({ "type": "ingest", "agent": "claude", "event": "SessionStart" })
+        );
+
+        let legacy: HealthKind =
+            serde_json::from_value(serde_json::json!({ "type": "ingest" })).unwrap();
+        assert_eq!(
+            legacy,
+            HealthKind::Ingest {
+                agent: None,
+                event: None
+            }
+        );
+        assert!(
+            HealthProblem::new(legacy, "legacy").is_ingest_failure(),
+            "a legacy ingest record must stay an ingest failure"
+        );
+        let round_tripped: HealthKind = serde_json::from_value(identified).unwrap();
+        assert_eq!(
+            round_tripped,
+            HealthKind::Ingest {
+                agent: Some(Agent::Claude),
+                event: Some("SessionStart".into()),
+            }
         );
     }
 

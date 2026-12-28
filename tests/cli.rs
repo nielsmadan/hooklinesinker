@@ -2478,10 +2478,130 @@ fn malformed_ingest_stdin_exits_zero_and_records_health() {
 }
 
 #[test]
-fn oversized_ingest_stdin_exits_zero_and_records_health() {
+fn oversized_ingest_stdin_exits_zero_and_records_identified_health() {
     let temp = unique_temp_dir("ingest-oversized-stdin");
+    let marker = "HOOKLINE9-SYNTHETIC-PAYLOAD";
+    let payload = format!("{marker}{}", "a".repeat(1_048_577));
     let output = hooklinesinker_isolated(&temp)
         .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+        .write_stdin(payload.as_bytes())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("ingest problem: claude SessionStart: stdin read failed"),
+        "{stderr}"
+    );
+
+    let health: Value =
+        serde_json::from_slice(&std::fs::read(temp.join("hooklinesinker/health.json")).unwrap())
+            .unwrap();
+    let problems = health.as_array().unwrap();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0]["kind"]["type"], "ingest");
+    assert_eq!(problems[0]["kind"]["agent"], "claude");
+    assert_eq!(problems[0]["kind"]["event"], "SessionStart");
+    assert!(
+        problems[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("stdin exceeded the 1048576-byte cap"),
+        "message: {}",
+        problems[0]["message"]
+    );
+
+    let sessions_run = hooklinesinker_isolated(&temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(sessions_run.status.success());
+    let sessions: Value = serde_json::from_slice(&sessions_run.stdout).unwrap();
+    let shown = &sessions["problems"].as_array().unwrap()[0];
+    assert_eq!(shown["kind"]["agent"], "claude");
+    assert_eq!(shown["kind"]["event"], "SessionStart");
+
+    // The hook payload is caller data and never reaches a diagnostic.
+    let sessions_json = String::from_utf8(sessions_run.stdout).unwrap();
+    for text in [
+        stderr,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        sessions_json,
+        std::fs::read_to_string(temp.join("hooklinesinker/health.json")).unwrap(),
+    ] {
+        assert!(!text.contains(marker), "the payload marker leaked: {text}");
+    }
+}
+
+#[test]
+fn oversized_stdin_with_an_unknown_event_identifies_only_the_harness() {
+    let temp = unique_temp_dir("ingest-oversized-unknown-event");
+    let output = hooklinesinker_isolated(&temp)
+        .args([
+            "ingest",
+            "--agent",
+            "claude",
+            "--event",
+            "HOOKLINE9-unknown event",
+        ])
+        .write_stdin("a".repeat(1_048_577))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("ingest problem: claude: stdin read failed"),
+        "{stderr}"
+    );
+
+    let health: Value =
+        serde_json::from_slice(&std::fs::read(temp.join("hooklinesinker/health.json")).unwrap())
+            .unwrap();
+    let problem = &health.as_array().unwrap()[0];
+    assert_eq!(problem["kind"]["agent"], "claude");
+    assert!(problem["kind"].get("event").is_none(), "{problem}");
+    let health_json = std::fs::read_to_string(temp.join("hooklinesinker/health.json")).unwrap();
+    assert!(!stderr.contains("HOOKLINE9"), "{stderr}");
+    assert!(!health_json.contains("HOOKLINE9"), "{health_json}");
+}
+
+#[test]
+fn oversized_stdin_from_the_pi_adapter_keeps_adapter_event_provenance() {
+    let temp = unique_temp_dir("ingest-oversized-pi");
+    let output = hooklinesinker_isolated(&temp)
+        .args(["ingest", "--agent", "pi", "--event", "agent_settled"])
+        .write_stdin("a".repeat(1_048_577))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("ingest problem: pi agent_settled: stdin read failed")
+    );
+    let health: Value =
+        serde_json::from_slice(&std::fs::read(temp.join("hooklinesinker/health.json")).unwrap())
+            .unwrap();
+    let problem = &health.as_array().unwrap()[0];
+    assert_eq!(problem["kind"]["agent"], "pi");
+    assert_eq!(problem["kind"]["event"], "agent_settled");
+}
+
+// A known event without an EventSpec (an unmapped native hook) keeps provenance too.
+#[test]
+fn oversized_stdin_identifies_a_known_event_without_an_event_spec() {
+    let temp = unique_temp_dir("ingest-oversized-unmapped-spec");
+    let output = hooklinesinker_isolated(&temp)
+        .args([
+            "ingest",
+            "--agent",
+            "copilot",
+            "--event",
+            "PermissionRequest",
+        ])
         .write_stdin("a".repeat(1_048_577))
         .output()
         .unwrap();
@@ -2490,8 +2610,84 @@ fn oversized_ingest_stdin_exits_zero_and_records_health() {
     let health: Value =
         serde_json::from_slice(&std::fs::read(temp.join("hooklinesinker/health.json")).unwrap())
             .unwrap();
+    let problem = &health.as_array().unwrap()[0];
+    assert_eq!(problem["kind"]["agent"], "copilot");
+    assert_eq!(problem["kind"]["event"], "PermissionRequest");
+}
+
+// The native neutral response is independent of the failed telemetry read.
+#[test]
+fn oversized_stdin_still_returns_the_native_neutral_response() {
+    let temp = unique_temp_dir("ingest-oversized-neutral-response");
+    let output = hooklinesinker_isolated(&temp)
+        .args(["ingest", "--agent", "cursor", "--event", "sessionStart"])
+        .write_stdin("a".repeat(1_048_577))
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), "{}\n");
+    let health: Value =
+        serde_json::from_slice(&std::fs::read(temp.join("hooklinesinker/health.json")).unwrap())
+            .unwrap();
+    let problem = &health.as_array().unwrap()[0];
+    assert_eq!(problem["kind"]["agent"], "cursor");
+    assert_eq!(problem["kind"]["event"], "sessionStart");
+}
+
+// Input at exactly the cap is read and recorded, so the cap binds only above it.
+#[test]
+fn stdin_at_exactly_the_cap_is_not_a_read_failure() {
+    let temp = unique_temp_dir("ingest-cap-boundary");
+    let prefix = r#"{"session_id":"cap-boundary","cwd":"/tmp","pad":""#;
+    let payload = format!("{prefix}{}\"}}", "a".repeat(1_048_576 - prefix.len() - 2));
+    assert_eq!(payload.len(), 1_048_576);
+    let output = hooklinesinker_isolated(&temp)
+        .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+        .write_stdin(payload)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("ingest problem"));
     assert!(
-        health.as_array().unwrap()[0]["message"]
+        !temp.join("hooklinesinker/health.json").exists(),
+        "a payload at exactly the cap must not record a health problem"
+    );
+    let status_dir = temp.join("hooklinesinker/status");
+    assert_eq!(
+        json_file_count(&status_dir),
+        1,
+        "the at-cap payload was not recorded"
+    );
+}
+
+#[test]
+fn legacy_ingest_health_records_still_read_back_as_identified_problems() {
+    let temp = unique_temp_dir("ingest-legacy-health-record");
+    hooklinesinker_isolated(&temp)
+        .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+        .write_stdin("a".repeat(1_048_577))
+        .output()
+        .unwrap();
+    let health_path = temp.join("hooklinesinker/health.json");
+    let mut health: Vec<Value> =
+        serde_json::from_slice(&std::fs::read(&health_path).unwrap()).unwrap();
+    // Re-record it in the protocol shape written before the provenance fields existed.
+    health[0]["kind"] = serde_json::json!({ "type": "ingest" });
+    std::fs::write(&health_path, serde_json::to_vec(&health).unwrap()).unwrap();
+
+    let sessions = hooklinesinker_isolated(&temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(sessions.status.success());
+    let sessions: Value = serde_json::from_slice(&sessions.stdout).unwrap();
+    let problem = &sessions["problems"].as_array().unwrap()[0];
+    assert_eq!(problem["kind"]["type"], "ingest");
+    assert!(problem["kind"].get("agent").is_none());
+    assert!(
+        problem["message"]
             .as_str()
             .unwrap()
             .contains("stdin exceeded the 1048576-byte cap")

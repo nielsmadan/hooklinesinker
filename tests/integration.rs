@@ -4083,14 +4083,26 @@ fn damaged_consumer_record_reports_sink_health_while_valid_sink_receives_event()
 fn an_identical_repeated_problem_refreshes_its_entry_instead_of_evicting_others() {
     let store = store();
     store
-        .record_health(HealthProblem::new(HealthKind::Ingest, "a recurring fault"))
+        .record_health(HealthProblem::new(
+            HealthKind::Ingest {
+                agent: None,
+                event: None,
+            },
+            "a recurring fault",
+        ))
         .unwrap();
     store
         .record_health(HealthProblem::new(HealthKind::Other, "something else"))
         .unwrap();
     for _ in 0..80 {
         store
-            .record_health(HealthProblem::new(HealthKind::Ingest, "a recurring fault"))
+            .record_health(HealthProblem::new(
+                HealthKind::Ingest {
+                    agent: None,
+                    event: None,
+                },
+                "a recurring fault",
+            ))
             .unwrap();
     }
 
@@ -4103,7 +4115,13 @@ fn an_identical_repeated_problem_refreshes_its_entry_instead_of_evicting_others(
 fn the_same_message_under_a_different_kind_is_a_separate_problem() {
     let store = store();
     store
-        .record_health(HealthProblem::new(HealthKind::Ingest, "same words"))
+        .record_health(HealthProblem::new(
+            HealthKind::Ingest {
+                agent: None,
+                event: None,
+            },
+            "same words",
+        ))
         .unwrap();
     store
         .record_health(HealthProblem::new(HealthKind::Sweep, "same words"))
@@ -4142,7 +4160,10 @@ fn a_sink_failure_is_classified_by_kind_not_by_its_message_wording() {
         .unwrap();
     store
         .record_health(HealthProblem::new(
-            HealthKind::Ingest,
+            HealthKind::Ingest {
+                agent: None,
+                event: None,
+            },
             "sink juggler failed: a message that only looks like one",
         ))
         .unwrap();

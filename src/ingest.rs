@@ -40,6 +40,14 @@ pub(crate) struct IngestOutcome {
     pub problem: Option<String>,
 }
 
+// Ingest diagnostics other than the stdin read failure report without source provenance.
+const fn ingest_kind() -> HealthKind {
+    HealthKind::Ingest {
+        agent: None,
+        event: None,
+    }
+}
+
 pub(crate) struct IngestContext<'a> {
     pub store: &'a StatusStore,
     pub liveness: &'a dyn ProcessLookup,
@@ -205,7 +213,7 @@ pub(crate) fn handle_normalized(
         Normalized::Ignored => Ok(()),
         Normalized::Unrecognized => {
             problems.push(HealthProblem::new(
-                HealthKind::Ingest,
+                ingest_kind(),
                 format!(
                     "unrecognized {} event \"{event}\"; no status was recorded",
                     agent.as_str()
@@ -239,7 +247,7 @@ pub(crate) fn handle_normalized(
 
     let ingest_failed = outcome.is_err();
     if let Err(e) = outcome {
-        problems.push(HealthProblem::new(HealthKind::Ingest, e.to_string()));
+        problems.push(HealthProblem::new(ingest_kind(), e.to_string()));
     }
     problems.extend(
         retired
