@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.9.1 - 2026-12-28
+
+### Fixes
+
+- Harden release scripts, Justfile recipes, Lefthook, and CI
+- Harden ingest normalization, Codex index scan, and activity details
+- Harden hook config directory locking, atomic writes, and JSON reconciliation
+- Harden binary activation, declaration trust, and scoped uninstall
+- Harden Pi and OpenCode adapters and example sink server
+- Harden session state ordering, child isolation, convergence, and locks
+- Redact sink and TOML errors and harden doctor and CLI error handling
+- Identify harness and known event in ingest stdin read-failure diagnostics (#50)
+
 ## 1.9.0 - 2026-12-27
 
 ### Features
