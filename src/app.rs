@@ -127,8 +127,19 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
         Ok(input) => input,
         Err(e) => {
             let message = format!("stdin read failed: {e}");
-            let _ = store.record_health(HealthProblem::new(HealthKind::Ingest, message.clone()));
-            eprintln!("ingest problem: {message}");
+            let known_event = crate::normalize::known_hook_event(agent, event);
+            let _ = store.record_health(HealthProblem::new(
+                HealthKind::Ingest {
+                    agent: Some(agent),
+                    event: known_event.map(str::to_string),
+                },
+                message.clone(),
+            ));
+            let source = known_event.map_or_else(
+                || agent.as_str().to_string(),
+                |known| format!("{} {known}", agent.as_str()),
+            );
+            eprintln!("ingest problem: {source}: {message}");
             return;
         }
     };

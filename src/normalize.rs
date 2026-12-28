@@ -283,6 +283,15 @@ const fn native_action(lookup: EventLookup) -> MappedAction {
     }
 }
 
+// Diagnostics echo an event name only when this build's lookup already recognizes it.
+pub(crate) fn known_hook_event(agent: Agent, event: &str) -> Option<&str> {
+    let known = !matches!(
+        map_event(agent, event, None, None, false).0,
+        MappedAction::Unrecognized
+    ) || (agent == Agent::Opencode && OPENCODE_SERVER_EVENTS.contains(&event));
+    known.then_some(event)
+}
+
 fn map_event(
     agent: Agent,
     event: &str,
@@ -539,11 +548,22 @@ pub(crate) fn opencode_server_cwd(agent: Agent, input: &str) -> Option<String> {
     server_directory(&input).map(str::to_string)
 }
 
+// OpenCode server hook events, shared with the diagnostic vocabulary check.
+pub(crate) const OPENCODE_SERVER_EVENTS: &[&str] = &[
+    "session.inbox.delivered",
+    "session.moved",
+    OPENCODE_PLUGIN_UNLOADED,
+    "session.execution.interrupted",
+];
+
 fn map_server_event(
     event: &str,
     input: &serde_json::Value,
 ) -> io::Result<Option<(MappedAction, DetailRole)>> {
     use MappedAction::{RefreshOrCreate, Remove, Update};
+    if !OPENCODE_SERVER_EVENTS.contains(&event) {
+        return Ok(None);
+    }
     Ok(Some(match event {
         "session.inbox.delivered" | "session.moved" => {
             let phase = input
@@ -763,6 +783,54 @@ fn binding_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_hook_event_covers_native_and_adapter_vocabularies() {
+        assert_eq!(
+            known_hook_event(Agent::Claude, "SessionStart"),
+            Some("SessionStart")
+        );
+        assert_eq!(
+            known_hook_event(Agent::Copilot, "PermissionRequest"),
+            Some("PermissionRequest")
+        );
+        assert_eq!(
+            known_hook_event(Agent::Copilot, "notification"),
+            Some("notification")
+        );
+        assert_eq!(
+            known_hook_event(Agent::Pi, "agent_settled"),
+            Some("agent_settled")
+        );
+        assert_eq!(
+            known_hook_event(Agent::Pi, "session_start"),
+            Some("session_start")
+        );
+        assert_eq!(
+            known_hook_event(Agent::Opencode, "session.status.busy"),
+            Some("session.status.busy")
+        );
+        assert_eq!(
+            known_hook_event(Agent::Kilo, "session.status.scheduled"),
+            Some("session.status.scheduled")
+        );
+        // OpenCode server-only hooks resolve through the server vocabulary.
+        assert_eq!(
+            known_hook_event(Agent::Opencode, "session.inbox.delivered"),
+            Some("session.inbox.delivered")
+        );
+        assert_eq!(
+            known_hook_event(Agent::Opencode, OPENCODE_PLUGIN_UNLOADED),
+            Some(OPENCODE_PLUGIN_UNLOADED)
+        );
+
+        // Unknown to one harness, and arbitrary arguments, stay unknown.
+        assert_eq!(known_hook_event(Agent::Claude, "session.status.busy"), None);
+        assert_eq!(known_hook_event(Agent::Pi, "SessionStart"), None);
+        assert_eq!(known_hook_event(Agent::Copilot, "PermissionDenied"), None);
+        assert_eq!(known_hook_event(Agent::Pi, ""), None);
+        assert_eq!(known_hook_event(Agent::Opencode, ""), None);
+    }
 
     #[test]
     fn cursor_conversation_identity_is_required_and_generation_independent() {

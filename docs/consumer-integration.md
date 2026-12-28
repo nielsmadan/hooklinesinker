@@ -178,7 +178,7 @@ Nested optional identity objects inside `StatusEvent` (each field is `string | n
 `problems` uses structured `HealthProblem` objects in `sessions --json`, and plain `string[]`
 in every other JSON envelope:
 
-- **`HealthProblem`** (`sessions --json` `problems[]`): `{ "observedAt": "<RFC3339 UTC>", "message": "<string>", "kind": { "type": "ingest" | "sweep" | "other" | "sinkFanout" } | { "type": "sink", "consumer": "<name>" } }`. Sink kinds are filtered out of `sessions --json` and reported by `doctor` instead.
+- **`HealthProblem`** (`sessions --json` `problems[]`): `{ "observedAt": "<RFC3339 UTC>", "message": "<string>", "kind": { "type": "ingest"[, "agent": "<agent>"][, "event": "<event>"] } | { "type": "sweep" | "other" | "sinkFanout" } | { "type": "sink", "consumer": "<name>" } }`. Sink kinds are filtered out of `sessions --json` and reported by `doctor` instead. On the `ingest` kind the optional `agent` names the emitting harness. The optional `event` names the hook event and is recorded only alongside a known harness and only when the event is in that harness's known vocabulary. `ingest` records written before these fields existed carry neither.
 
 CLI `--json` envelopes and exit contracts (every envelope starts with `"protocol": 1`):
 

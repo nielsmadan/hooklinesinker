@@ -542,7 +542,9 @@ persisted or forwarded; tool inputs, outputs, prompts, task names/results, and
 `background_tasks[]` descriptions or commands do not enter status records, and a child's raw
 session or agent ID is never stored, only its digest. JSON errors report position without the
 offending value, and sink URL and TOML parse errors are redacted so credentials or config values
-never enter `health.json` or stderr. A transcript path is metadata; ingest does not open the transcript.
+never enter `health.json` or stderr. A read-failure diagnostic names the harness and, when
+the `--event` argument matches that harness's known vocabulary, the event name. The
+argument is never echoed otherwise. A transcript path is metadata; ingest does not open the transcript.
 [Session details](#session-details) are read from named fields in a separate lenient pass and
 pass a sanitizer before they are stored; prompt text, tool input and output, message bodies and
 tool error text are never read.
