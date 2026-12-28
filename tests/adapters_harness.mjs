@@ -11,9 +11,9 @@
 //   { "<scenario>": { invocations: [{ args, stdin }], registeredChannels,
 //                     subscribedChannels, elapsedMs } }
 
-import { mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync, symlinkSync, watch } from "node:fs";
+import { mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync, symlinkSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const [repoRoot, workdir] = process.argv.slice(2);
@@ -1645,15 +1645,14 @@ async function runOpenCodeV2(scenario, adapterPath, gate) {
   const { default: plugin } = await import(pathToFileURL(adapterPath).href);
   let pulls = 0;
   let pullsBeforeRelease;
-  if (gate) {
-    const watcher = watch(dirname(gate), () => {
-      if (!existsSync(gate + ".ready")) return;
-      watcher.close();
-      pullsBeforeRelease = pulls;
-      writeFileSync(gate, "");
-    });
-  }
-  const result = await driveOpenCodeV2(plugin, V2_SCENARIOS[scenario], v2Location, () => { pulls += 1; });
+  const releaseCheck = gate === undefined ? undefined : setInterval(() => {
+    if (!existsSync(gate + ".ready")) return;
+    clearInterval(releaseCheck);
+    pullsBeforeRelease = pulls;
+    writeFileSync(gate, "");
+  }, 10);
+  const result = await driveOpenCodeV2(plugin, V2_SCENARIOS[scenario], v2Location, () => { pulls += 1; })
+    .finally(() => clearInterval(releaseCheck));
   if (scenario !== "opencode2:move_fork") return { ...result, pullsBeforeRelease };
   const destination = movedV2.data.location;
   return driveOpenCodeV2(plugin, [
