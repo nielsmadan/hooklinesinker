@@ -493,7 +493,10 @@ function createAdapter(fields: OpenCodeHookFields, backgroundSubagents: boolean)
   };
 
   async function dispatch(handle: (send: Send) => void): Promise<void> {
-    if (disposal) return disposal;
+    if (disposal) {
+      await disposal;
+      return;
+    }
     const queued: Promise<void>[] = [];
     handle((request, record) => {
       queued.push(queueHook(request, record));
@@ -661,7 +664,8 @@ function setup({ location, event: bus, session }: V2Context) {
       if (type === "session.created" && !local(data.location)) return;
       if (type === "session.forked" && (!await readSession(sessionID, readSignal()) || signal.aborted)) return;
       if (parentId && !await learnSession(parentId)) return;
-      return send("session.created", { sessionID, info: { parentID: parentId } });
+      await send("session.created", { sessionID, info: { parentID: parentId } });
+      return;
     }
     if (type === "session.deleted") {
       forgetPrompts(sessionID);
@@ -693,21 +697,28 @@ function setup({ location, event: bus, session }: V2Context) {
         if (!inboxID || seq === undefined || seq <= (lastDelivery.get(sessionID) ?? -1) || adapter.isChild(sessionID)) return;
         if (!await deliveredUser(sessionID, inboxID) || signal.aborted) return;
         lastDelivery.set(sessionID, seq);
-        return adapter.turnDelivered(sessionID);
+        await adapter.turnDelivered(sessionID);
+        return;
       }
       case "session.execution.started":
-        return adapter.executionStarted(sessionID);
+        await adapter.executionStarted(sessionID);
+        return;
       case "session.execution.succeeded":
-        return adapter.executionEnded(sessionID, "session.idle");
+        await adapter.executionEnded(sessionID, "session.idle");
+        return;
       case "session.execution.failed":
-        return adapter.executionEnded(sessionID, "session.error");
+        await adapter.executionEnded(sessionID, "session.error");
+        return;
       case "session.execution.interrupted":
-        return adapter.executionEnded(sessionID, type);
+        await adapter.executionEnded(sessionID, type);
+        return;
       case "session.compaction.started":
-        return adapter.compaction(sessionID, true);
+        await adapter.compaction(sessionID, true);
+        return;
       case "session.compaction.ended":
       case "session.compaction.failed":
-        return adapter.compaction(sessionID, false);
+        await adapter.compaction(sessionID, false);
+        return;
       case "permission.asked": {
         const id = textField(data.id);
         if (id) await send(type, { sessionID, id });
@@ -719,7 +730,8 @@ function setup({ location, event: bus, session }: V2Context) {
         break;
       }
       case "tui.session.select":
-        return send(type, { sessionID });
+        await send(type, { sessionID });
+        return;
     }
   }
 

@@ -309,6 +309,20 @@ function runHook({
   });
 }
 
+function permissionRequestId(event: unknown): string | undefined {
+  return isRecord(event) && typeof event.requestId === "string" ? event.requestId : undefined;
+}
+
+function isPromptDecision(event: unknown): boolean {
+  if (!isRecord(event) || typeof event.resolution !== "string") return false;
+  return [
+    "user_approved",
+    "user_approved_for_session",
+    "user_denied",
+    "confirmation_unavailable",
+  ].includes(event.resolution);
+}
+
 export default function (pi: PiHost) {
   let session: Session = { ui: false };
   const pendingPermissionRequestIds = new Set<string>();
@@ -406,24 +420,10 @@ export default function (pi: PiHost) {
     return id;
   }
 
-  function permissionRequestId(event: unknown): string | undefined {
-    return isRecord(event) && typeof event.requestId === "string" ? event.requestId : undefined;
-  }
-
   function queuePermissionResolvedIfNonePending(sessionId: string | undefined) {
     if (pendingPermissionRequestIds.size === 0) {
       void queueHook({ event: "permission_resolved", sessionId });
     }
-  }
-
-  function isPromptDecision(event: unknown): boolean {
-    if (!isRecord(event) || typeof event.resolution !== "string") return false;
-    return [
-      "user_approved",
-      "user_approved_for_session",
-      "user_denied",
-      "confirmation_unavailable",
-    ].includes(event.resolution);
   }
 
   pi.events.on("permissions:ui_prompt", (event) => {
