@@ -351,14 +351,16 @@ ledger lock, using the merge rules in [`details.rs`](../src/details.rs), and eve
   `prompt-times.json` under the state root, keyed by a SHA-256 digest of
   `(agent, session.id, remote_host)` with a 512-entry cap and 30-day TTL. Unrelated events on an
   already-prompted live binding perform no extra reads or writes to `prompt-times.json`. Corrupt,
-  oversized, symlinked, or unreadable metadata degrades safely to unknown (`lastPromptAt` omitted)
-  while recording a health/parse problem without failing ingest; if persisting a newer prompt
-  fails, the stale `prompt-times.json` file is removed (and any failure to remove it is reported)
-  so a later cold rebind falls back to unknown rather than a known-stale time. Consumers that
-  treat an unknown `lastPromptAt` as ineligible remain safe across upgrades, resets, expiry, and
-  state errors.
+  oversized, symlinked, or unreadable metadata degrades to unknown (`lastPromptAt` omitted) while
+  recording a health/parse problem without failing ingest; if persisting a newer prompt fails, the
+  stale `prompt-times.json` file is removed (and any failure to remove it is reported) so a later
+  cold rebind falls back to unknown rather than a known-stale time. Consumers that treat an unknown
+  `lastPromptAt` as ineligible stay safe across upgrades, resets, expiry, and unreadable metadata;
+  because a failed invalidation is reported as a metadata health problem, consumers should treat
+  reported `problems` as a reason to defer consequential action.
 - **`awaitingUser`** latches `true` on a root Codex `PreToolUse` with
-  `tool_name="request_user_input"` while preserving the root's `idle` phase. Child
+  `tool_name="request_user_input"`. That `PreToolUse` event maps to `idle`, though the current
+  `phase` can change on an unrelated event while `awaitingUser` stays `true`. Child
   `request_user_input` events continue to map to `permission` on the root without setting
   `awaitingUser`. The marker persists across unrelated root or child events (including `Stop`,
   unrelated tool callbacks, and mid-turn `compact` `SessionStart`) and polling. It clears (and is

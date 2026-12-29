@@ -158,7 +158,8 @@ available, top-level optional fields on `StatusEvent` add:
   reliable human-versus-automatic distinction, so indistinguishable automated turns also advance
   `lastPromptAt` conservatively.
 - **`awaitingUser`**: boolean literal `true` when a Codex root has an open `request_user_input`
-  wait (while its `phase` remains `idle`), and omitted when resolved or unknown.
+  wait, and omitted when resolved or unknown. The question's `PreToolUse` event maps to `idle`,
+  though the current `phase` can change on an unrelated event while `awaitingUser` stays `true`.
 
 When available, `session` adds `title`, `model`, `effort`, and
 `permissionMode`. `activity` carries the current `tool`, failure `problem` (a snake_case token),
