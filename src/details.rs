@@ -27,7 +27,7 @@ pub(crate) struct Details {
     pub effort: Field<String>,
     pub permission_mode: Field<String>,
     pub tool: Field<String>,
-    pub problem: Option<String>,
+    pub problem: Field<String>,
     pub context_percent: Field<u8>,
 }
 
@@ -178,11 +178,12 @@ pub(crate) fn effort_field(value: Option<&serde_json::Value>) -> Field<String> {
     }
 }
 
-pub(crate) fn problem_token(value: Option<&serde_json::Value>) -> Option<String> {
+pub(crate) fn problem_field(value: Option<&serde_json::Value>) -> Field<String> {
     value
         .and_then(serde_json::Value::as_str)
         .map(|text| snake_case(&sanitize(text)))
         .filter(|token| !token.is_empty())
+        .map_or_default(Field::Set)
 }
 
 fn snake_case(token: &str) -> String {
@@ -312,7 +313,7 @@ pub(crate) fn merged_activity(
         } else {
             details.tool.apply(tool)
         },
-        problem: details.problem.clone().or(problem),
+        problem: details.problem.apply(problem),
         subagents,
         context_percent: details.context_percent.apply(earlier.context_percent),
         turns: earlier.turns.saturating_add(u32::from(traits.turn_start)),
@@ -452,8 +453,8 @@ mod tests {
         assert_eq!(snake_case("HTTPError"), "http_error");
         assert_eq!(snake_case("APIStatusError"), "api_status_error");
         assert_eq!(snake_case("HTTP"), "http");
-        assert_eq!(problem_token(Some(&serde_json::json!(" - "))), None);
-        assert_eq!(problem_token(Some(&serde_json::Value::Null)), None);
+        assert_eq!(problem_field(Some(&serde_json::json!(" - "))), Field::Keep);
+        assert_eq!(problem_field(Some(&serde_json::Value::Null)), Field::Keep);
     }
 
     fn session(model: Option<&str>, effort: Option<&str>) -> SessionIdentity {
@@ -655,7 +656,7 @@ mod tests {
         let failed = merged_activity(
             Some(&activity(None, None)),
             &Details {
-                problem: Some("rate_limit_error".into()),
+                problem: set("rate_limit_error"),
                 ..Details::default()
             },
             &root(),
@@ -777,7 +778,7 @@ mod tests {
         let root = activity(None, Some("interrupted"));
         let details = Details {
             tool: set("Bash"),
-            problem: Some("overloaded".into()),
+            problem: set("overloaded"),
             ..Details::default()
         };
         let fed = child_activity(&root, &details, Transition::steady(Phase::Working), 1);

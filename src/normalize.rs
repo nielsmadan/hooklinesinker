@@ -1,7 +1,7 @@
 use crate::agents::{EventSource, SubagentSource, profile};
 use crate::details::{
     DetailKind, Details, EventTraits, Field, HookScope, StopActivity, effort_field, percent_field,
-    problem_token, text_field,
+    problem_field, text_field,
 };
 use crate::events::{DetailRole, EventAction, EventLookup, native_event_lookup, native_event_role};
 use crate::lifecycle::{OPENCODE_PLUGIN_UNLOADED, subagent_id};
@@ -207,14 +207,47 @@ fn tool_field(role: DetailRole, native: &serde_json::Value) -> Field<String> {
     }
 }
 
+fn antigravity_problem(event: &str, native: &serde_json::Value) -> Field<String> {
+    match (
+        event,
+        native
+            .get("terminationReason")
+            .and_then(serde_json::Value::as_str),
+    ) {
+        ("PreInvocation", _) => Field::Clear,
+        ("Stop", Some("ERROR")) => {
+            let error = native
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let error = error.to_ascii_lowercase();
+            let rate_limited = [
+                "error 429,",
+                "http 429",
+                "429 too many requests",
+                "status: resource_exhausted",
+                "quota_exhausted",
+                "quota limit reached",
+                "insufficient_quota",
+                "quota exhausted",
+                "rate_limit_exceeded",
+                "rate limit exceeded",
+            ]
+            .into_iter()
+            .any(|marker| error.contains(marker));
+            Field::Set(if rate_limited { "rate_limit" } else { "error" }.into())
+        }
+        _ => Field::Keep,
+    }
+}
+
 fn agent_details(agent: Agent, event: &str, native: &serde_json::Value) -> Details {
     let text = |key: &str| text_field(native.get(key));
-    let failure = |key: &str| {
-        (event == "StopFailure")
-            .then(|| problem_token(native.get(key)))
-            .flatten()
+    let failure = |key: &str| match event {
+        "StopFailure" => problem_field(native.get(key)),
+        _ => Field::Keep,
     };
-    let interrupted = || (event == "Interrupt").then(|| "interrupted".to_string());
+    let interrupted = || Field::Set("interrupted".into());
     match agent {
         Agent::Claude => Details {
             model: match event {
@@ -231,7 +264,11 @@ fn agent_details(agent: Agent, event: &str, native: &serde_json::Value) -> Detai
         Agent::Codex => Details {
             model: text("model"),
             permission_mode: text("permission_mode"),
-            problem: interrupted(),
+            problem: if event == "Interrupt" {
+                interrupted()
+            } else {
+                Field::Keep
+            },
             ..Details::default()
         },
         Agent::Droid => Details {
@@ -252,7 +289,11 @@ fn agent_details(agent: Agent, event: &str, native: &serde_json::Value) -> Detai
         Agent::Kimi => Details {
             model: text("model"),
             title: text("session_title"),
-            problem: interrupted().or_else(|| failure("error_type")),
+            problem: if event == "Interrupt" {
+                interrupted()
+            } else {
+                failure("error_type")
+            },
             ..Details::default()
         },
         Agent::Pi => Details {
@@ -260,11 +301,12 @@ fn agent_details(agent: Agent, event: &str, native: &serde_json::Value) -> Detai
             effort: text("effort"),
             title: text("session_title"),
             context_percent: percent_field(native.get("context_percent"), 1.0),
-            problem: problem_token(native.get("problem")),
+            problem: problem_field(native.get("problem")),
             ..Details::default()
         },
         Agent::Antigravity => Details {
             model: text("modelName"),
+            problem: antigravity_problem(event, native),
             ..Details::default()
         },
         Agent::Cursor => Details {
@@ -275,12 +317,12 @@ fn agent_details(agent: Agent, event: &str, native: &serde_json::Value) -> Detai
             },
             problem: if event == "stop" {
                 match native.get("status").and_then(serde_json::Value::as_str) {
-                    Some("aborted") => Some("interrupted".into()),
-                    Some("error") => Some("error".into()),
-                    _ => None,
+                    Some("aborted") => interrupted(),
+                    Some("error") => Field::Set("error".into()),
+                    _ => Field::Keep,
                 }
             } else {
-                None
+                Field::Keep
             },
             ..Details::default()
         },
@@ -1579,7 +1621,7 @@ mod tests {
                 "StopFailure",
                 serde_json::json!({"session_id": "s", "error": "rate_limit", "effort": "low"}),
                 vec![
-                    ("error", |d, _| d.problem = None),
+                    ("error", |d, _| d.problem = Field::Keep),
                     ("effort", |d, _| d.effort = Field::Keep),
                 ],
             ),
@@ -1631,7 +1673,7 @@ mod tests {
                 serde_json::json!({"session_id": "s", "model": "m", "error": "Boom"}),
                 vec![
                     ("model", |d, _| d.model = Field::Keep),
-                    ("error", |d, _| d.problem = None),
+                    ("error", |d, _| d.problem = Field::Keep),
                 ],
             ),
             (
@@ -1642,7 +1684,7 @@ mod tests {
                 vec![
                     ("model", |d, _| d.model = Field::Keep),
                     ("session_title", |d, _| d.title = Field::Keep),
-                    ("error_type", |d, _| d.problem = None),
+                    ("error_type", |d, _| d.problem = Field::Keep),
                 ],
             ),
             (
@@ -1664,7 +1706,7 @@ mod tests {
                     ("effort", |d, _| d.effort = Field::Keep),
                     ("session_title", |d, _| d.title = Field::Keep),
                     ("context_percent", |d, _| d.context_percent = Field::Keep),
-                    ("problem", |d, _| d.problem = None),
+                    ("problem", |d, _| d.problem = Field::Keep),
                 ],
             ),
         ]

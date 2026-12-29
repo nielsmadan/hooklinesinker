@@ -364,6 +364,45 @@ fn pi_context_details_ride_along_with_handler_events() {
 }
 
 #[test]
+fn pi_reports_only_the_final_turn_problem() {
+    let Some(run) = run("pi:turn_problems") else {
+        return;
+    };
+    let events = run.events();
+    assert_eq!(
+        events,
+        [
+            "session_start",
+            "agent_start",
+            "agent_settled",
+            "agent_start",
+            "agent_settled",
+            "agent_start",
+            "agent_start",
+            "agent_settled",
+            "agent_start",
+            "agent_settled",
+        ]
+    );
+    assert_eq!(
+        run.stdin(2),
+        &serde_json::json!({"session_id": "pi-parent", "problem": "rate_limit"})
+    );
+    assert_eq!(
+        run.stdin(4),
+        &serde_json::json!({"session_id": "pi-parent", "problem": "error"})
+    );
+    assert_eq!(
+        run.stdin(7),
+        &serde_json::json!({"session_id": "pi-parent"})
+    );
+    assert_eq!(
+        run.stdin(9),
+        &serde_json::json!({"session_id": "pi-parent", "problem": "interrupted"})
+    );
+}
+
+#[test]
 fn pi_stale_context_getters_still_send_the_event() {
     let Some(run) = run("pi:details_with_throwing_getters") else {
         return;
