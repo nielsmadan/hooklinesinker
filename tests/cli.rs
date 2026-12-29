@@ -4052,3 +4052,216 @@ fn hooks_install_uninstall_and_last_consumer_uninstall_include_unsupported_reaso
 
     std::fs::remove_dir_all(temp).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_symlinked_configs_accept_matching_readonly_install_and_refuse_dangling() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = unique_temp_dir("hooks-symlinks-readonly");
+    install_isolated(&temp);
+
+    for agent in ["claude", "pi"] {
+        assert!(
+            hooklinesinker_isolated(&temp)
+                .args(["hooks", "install", "--agent", agent])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    let managed_dir = temp.join("managed");
+    std::fs::create_dir_all(&managed_dir).unwrap();
+
+    let claude_path = temp.join("home/.claude/settings.json");
+    let claude_source = managed_dir.join("claude-settings.json");
+    std::fs::copy(&claude_path, &claude_source).unwrap();
+    std::fs::remove_file(&claude_path).unwrap();
+    symlink(&claude_source, &claude_path).unwrap();
+
+    let pi_path = temp.join("home/.pi/agent/extensions/hooklinesinker-pi.ts");
+    let pi_source = managed_dir.join("hooklinesinker-pi.ts");
+    std::fs::copy(&pi_path, &pi_source).unwrap();
+    std::fs::remove_file(&pi_path).unwrap();
+    symlink(&pi_source, &pi_path).unwrap();
+
+    for file in [&claude_source, &pi_source] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    for dir in [claude_path.parent().unwrap(), pi_path.parent().unwrap()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    for (agent, source) in [("claude", &claude_source), ("pi", &pi_source)] {
+        let status = hooklinesinker_isolated(&temp)
+            .args(["hooks", "status", "--agent", agent, "--json"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        let json: Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(json["state"], "installed");
+
+        let install = hooklinesinker_isolated(&temp)
+            .args(["hooks", "install", "--agent", agent])
+            .output()
+            .unwrap();
+        assert!(
+            install.status.success(),
+            "matching {agent} symlink install failed: {}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+
+        let uninstall = hooklinesinker_isolated(&temp)
+            .args(["hooks", "uninstall", "--agent", agent])
+            .output()
+            .unwrap();
+        assert!(!uninstall.status.success());
+        let stderr = String::from_utf8_lossy(&uninstall.stderr);
+        assert!(
+            stderr.contains(&source.display().to_string()),
+            "{agent} stderr: {stderr}"
+        );
+    }
+
+    let kimi_path = temp.join("home/.kimi-code/config.toml");
+    let kimi_missing = managed_dir.join("missing-kimi.toml");
+    std::fs::create_dir_all(kimi_path.parent().unwrap()).unwrap();
+    symlink(&kimi_missing, &kimi_path).unwrap();
+
+    let kimi_status = hooklinesinker_isolated(&temp)
+        .args(["hooks", "status", "--agent", "kimi", "--json"])
+        .output()
+        .unwrap();
+    assert!(kimi_status.status.success());
+    let kimi_json: Value = serde_json::from_slice(&kimi_status.stdout).unwrap();
+    assert_eq!(kimi_json["state"], "missing");
+
+    let kimi_install = hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "kimi"])
+        .output()
+        .unwrap();
+    assert!(!kimi_install.status.success());
+    assert!(
+        String::from_utf8_lossy(&kimi_install.stderr).contains(&kimi_missing.display().to_string())
+    );
+    assert!(
+        std::fs::symlink_metadata(&kimi_path)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(!kimi_missing.exists());
+
+    for dir in [claude_path.parent().unwrap(), pi_path.parent().unwrap()] {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for file in [&claude_source, &pi_source] {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_last_consumer_uninstall_reports_remaining_symlinked_hooks_and_cleans_regular_files() {
+    use std::os::unix::fs::symlink;
+
+    let temp = unique_temp_dir("hooks-symlinks-last-consumer");
+    install_isolated(&temp);
+
+    for agent in ["claude", "pi"] {
+        assert!(
+            hooklinesinker_isolated(&temp)
+                .args(["hooks", "install", "--agent", agent])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    let managed_dir = temp.join("managed");
+    std::fs::create_dir_all(&managed_dir).unwrap();
+
+    let claude_path = temp.join("home/.claude/settings.json");
+    let claude_source = managed_dir.join("claude-settings.json");
+    let claude_canonical = std::fs::read_to_string(&claude_path).unwrap();
+    std::fs::write(&claude_source, &claude_canonical).unwrap();
+    std::fs::remove_file(&claude_path).unwrap();
+    symlink(&claude_source, &claude_path).unwrap();
+
+    let pi_path = temp.join("home/.pi/agent/extensions/hooklinesinker-pi.ts");
+    let pi_source = managed_dir.join("hooklinesinker-pi.ts");
+    let pi_canonical = std::fs::read_to_string(&pi_path).unwrap();
+    std::fs::write(&pi_source, &pi_canonical).unwrap();
+    std::fs::remove_file(&pi_path).unwrap();
+    symlink(&pi_source, &pi_path).unwrap();
+
+    // Hook-free live symlink (Droid) and dangling symlink (Kimi) must stay untouched with no errors.
+    let droid_path = temp.join("home/.factory/hooks.json");
+    let droid_source = managed_dir.join("droid-hooks.json");
+    std::fs::write(&droid_source, r#"{"custom":"keep"}"#).unwrap();
+    std::fs::create_dir_all(droid_path.parent().unwrap()).unwrap();
+    symlink(&droid_source, &droid_path).unwrap();
+
+    let kimi_path = temp.join("home/.kimi-code/config.toml");
+    std::fs::create_dir_all(kimi_path.parent().unwrap()).unwrap();
+    symlink(managed_dir.join("missing-kimi.toml"), &kimi_path).unwrap();
+
+    // Regular Codex config with unrelated settings installs and uninstalls normally.
+    let codex_path = temp.join("home/.codex/hooks.json");
+    std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+    std::fs::write(&codex_path, r#"{"unrelated":true}"#).unwrap();
+    assert!(
+        hooklinesinker_isolated(&temp)
+            .args(["hooks", "install", "--agent", "codex"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let consumer_uninstall = hooklinesinker_isolated(&temp)
+        .args(["uninstall", "--consumer", "test"])
+        .output()
+        .unwrap();
+    assert!(
+        consumer_uninstall.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&consumer_uninstall.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&consumer_uninstall.stderr);
+    assert!(
+        stderr.contains("problem: claude hooks could not be removed:")
+            && stderr.contains(&claude_source.display().to_string()),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("problem: pi hooks could not be removed:")
+            && stderr.contains(&pi_source.display().to_string()),
+        "stderr: {stderr}"
+    );
+    assert!(!stderr.contains("droid hooks"), "stderr: {stderr}");
+    assert!(!stderr.contains("kimi hooks"), "stderr: {stderr}");
+
+    for link in [&claude_path, &pi_path, &droid_path, &kimi_path] {
+        assert!(
+            std::fs::symlink_metadata(link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&claude_source).unwrap(),
+        claude_canonical
+    );
+    assert_eq!(std::fs::read_to_string(&pi_source).unwrap(), pi_canonical);
+    let codex_after: Value = serde_json::from_slice(&std::fs::read(&codex_path).unwrap()).unwrap();
+    assert_eq!(codex_after["unrelated"], Value::Bool(true));
+    assert_eq!(codex_after["hooks"], serde_json::json!({}));
+
+    std::fs::remove_dir_all(temp).unwrap();
+}

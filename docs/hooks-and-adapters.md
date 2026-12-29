@@ -36,6 +36,22 @@ Juggler handlers, which status does not count. A reconciliation that changes som
 renders the document again, keeping key order and the file's mode but not its original
 whitespace, and replaces it atomically.
 
+Symlinked configuration files and adapter files (including legacy Juggler adapter paths)
+are never replaced, rewritten, or unlinked. `hooks status` reads through live symlinks
+and reports `missing` for dangling symlinks. `hooks install` accepts a live symlink whose
+hooks already match the installed configuration (including home-relative spellings, a
+read-only target, and a read-only parent directory where a sibling lock cannot be created)
+when the parent directory is not group- or world-writable, any TypeScript target is not
+group- or world-writable, and no legacy cleanup is needed. Live symlinks with an
+`unsupported` shape or different adapter protocol return `unsupported` without modifying
+the link; any install that requires a write or replacement (including dangling symlinks
+and symlink loops) refuses with an error naming the symlink target. `hooks uninstall`
+succeeds as `missing` on dangling symlinks and on live symlinks with no owned or legacy
+hooks, returns `unsupported` on `unsupported` live symlinks, and refuses with an error
+naming the target file whenever owned or legacy hooks remain; last-consumer cleanup
+reports those remaining hooks as `problem:` warnings on stderr while preserving the links
+and targets.
+
 Kimi uses TOML `[[hooks]]` entries. Its installer uses `toml_edit` and writes only
 `event`, `command`, and `timeout`. Installation replaces recognized commands for managed
 events, including commands at old binary paths. Uninstallation removes those same commands.

@@ -78,8 +78,10 @@ hooklinesinker hooks status --agent claude
 ```
 
 Pick a [selector](../README.md#agents) for each agent you want to track. This edits the agent’s
-[user configuration](#agent-configuration-paths), preserving unrelated entries and leaving
-unsupported shapes alone. Start a fresh agent session to test it; existing sessions may not have
+[user configuration](#agent-configuration-paths), preserving unrelated entries, leaving
+unsupported shapes alone, and preserving symlinked configuration or adapter files (accepting
+already-matching live links read-only and naming the link target when a change is needed).
+Start a fresh agent session to test it; existing sessions may not have
 loaded the hooks. For Codex, approve the new hooks in `/hooks` or in the consumer’s trust UI.
 Hooklinesinker never edits Codex’s `config.toml` or its `trusted_hash` entries.
 
@@ -129,11 +131,12 @@ declared executables), the active symlink, and any executable declaration or his
 versions, stored state, and any deployed executable are kept. Unreadable remaining
 registrations block shared cleanup.
 
-During last-consumer cleanup, uninstall reports per-agent hook removal failures and remaining
+During last-consumer cleanup, uninstall reports per-agent hook removal failures (including
+symlinked configurations or adapters that still contain owned or legacy hooks) and remaining
 unsupported hooks as `problem:` warnings on stderr and finishes. An I/O error removing the
 active symlink, executable declaration, executable history, or final registration stops
-uninstall and keeps the final registration so you can retry. Unrelated or unsupported
-configuration stays untouched.
+uninstall and keeps the final registration so you can retry. Unrelated, unsupported, or
+symlinked configuration stays untouched.
 
 `hooks uninstall --agent AGENT` removes only that agent’s owned hooks, but affects every
 consumer. `just uninstall` removes only Cargo’s installed copy and does not unregister a consumer.
