@@ -27,6 +27,7 @@ fn hooklinesinker_isolated(temp: &std::path::Path) -> Command {
     cmd.env("XDG_STATE_HOME", temp);
     cmd.env("HOME", temp.join("home"));
     cmd.env("XDG_DATA_HOME", temp.join("data"));
+    cmd.env_remove("CLAUDE_CONFIG_DIR");
     cmd.env_remove("XDG_CONFIG_HOME");
     cmd.env_remove("OPENCODE_CONFIG_DIR");
     cmd.env_remove("KILO_CONFIG_DIR");
@@ -483,6 +484,128 @@ fn hooks_install_honors_kimi_code_home_override() {
     let config_path = kimi_home.join("config.toml");
     let text = std::fs::read_to_string(&config_path).unwrap();
     assert!(text.contains("ingest --agent kimi --event SessionStart"));
+}
+
+#[test]
+fn claude_config_dir_overrides_install_status_doctor_and_uninstall() {
+    let temp = unique_temp_dir("hooks-claude-config-dir");
+    install_isolated(&temp);
+
+    let home_claude = temp.join("home/.claude");
+    let alt_claude = temp.join("alt-claude");
+    std::fs::create_dir_all(&home_claude).unwrap();
+    std::fs::create_dir_all(&alt_claude).unwrap();
+
+    let home_settings_path = home_claude.join("settings.json");
+    let alt_settings_path = alt_claude.join("settings.json");
+    let home_original = r#"{"theme":"home-only"}"#;
+    let alt_original = r#"{"theme":"alt-only"}"#;
+    std::fs::write(&home_settings_path, home_original).unwrap();
+    std::fs::write(&alt_settings_path, alt_original).unwrap();
+
+    let install = hooklinesinker_isolated(&temp)
+        .env("CLAUDE_CONFIG_DIR", &alt_claude)
+        .args(["hooks", "install", "--agent", "claude"])
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&home_settings_path).unwrap(),
+        home_original
+    );
+    let alt_installed: Value =
+        serde_json::from_slice(&std::fs::read(&alt_settings_path).unwrap()).unwrap();
+    assert_eq!(alt_installed["theme"], "alt-only");
+    assert!(alt_installed["hooks"]["SessionStart"].is_array());
+
+    let status = hooklinesinker_isolated(&temp)
+        .env("CLAUDE_CONFIG_DIR", &alt_claude)
+        .args(["hooks", "status", "--agent", "claude", "--json"])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status_json: Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status_json["state"], "installed");
+    assert_eq!(status_json["path"].as_str(), alt_settings_path.to_str());
+
+    let doctor = hooklinesinker_isolated(&temp)
+        .env("CLAUDE_CONFIG_DIR", &alt_claude)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(doctor.status.success());
+    let doctor_json: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let hook_check = doctor_json["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "hook_status")
+        .unwrap();
+    assert_eq!(hook_check["ok"], true);
+    assert!(
+        hook_check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("claude=installed")
+    );
+
+    let default_status = hooklinesinker_isolated(&temp)
+        .args(["hooks", "status", "--agent", "claude", "--json"])
+        .output()
+        .unwrap();
+    assert!(default_status.status.success());
+    let default_status_json: Value = serde_json::from_slice(&default_status.stdout).unwrap();
+    assert_eq!(default_status_json["state"], "missing");
+    assert_eq!(
+        default_status_json["path"].as_str(),
+        home_settings_path.to_str()
+    );
+
+    let uninstall = hooklinesinker_isolated(&temp)
+        .env("CLAUDE_CONFIG_DIR", &alt_claude)
+        .args(["hooks", "uninstall", "--agent", "claude"])
+        .output()
+        .unwrap();
+    assert!(uninstall.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&home_settings_path).unwrap(),
+        home_original
+    );
+    let alt_after: Value =
+        serde_json::from_slice(&std::fs::read(&alt_settings_path).unwrap()).unwrap();
+    assert_eq!(alt_after["theme"], "alt-only");
+    assert_eq!(alt_after["hooks"], serde_json::json!({}));
+
+    let default_install = hooklinesinker_isolated(&temp)
+        .args(["hooks", "install", "--agent", "claude"])
+        .output()
+        .unwrap();
+    assert!(default_install.status.success());
+    let home_installed: Value =
+        serde_json::from_slice(&std::fs::read(&home_settings_path).unwrap()).unwrap();
+    assert_eq!(home_installed["theme"], "home-only");
+    assert!(home_installed["hooks"]["SessionStart"].is_array());
+    let alt_still_intact: Value =
+        serde_json::from_slice(&std::fs::read(&alt_settings_path).unwrap()).unwrap();
+    assert_eq!(alt_still_intact, alt_after);
+}
+
+#[test]
+fn claude_config_dir_rejects_relative_path() {
+    let temp = unique_temp_dir("hooks-claude-config-dir-relative");
+    install_isolated(&temp);
+
+    let output = hooklinesinker_isolated(&temp)
+        .env("CLAUDE_CONFIG_DIR", "relative/claude")
+        .args(["hooks", "status", "--agent", "claude"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("CLAUDE_CONFIG_DIR must be an absolute path"),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

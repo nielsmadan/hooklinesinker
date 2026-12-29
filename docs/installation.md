@@ -145,7 +145,7 @@ must be absolute; a relative `GOOSE_PATH_ROOT` is ignored, matching Goose.
 
 | `--agent` | Default path | Base directory override |
 |---|---|---|
-| `claude` | `~/.claude/settings.json` | — |
+| `claude` | `~/.claude/settings.json` | `CLAUDE_CONFIG_DIR` |
 | `codex` | `~/.codex/hooks.json` | — |
 | `opencode` | `~/.config/opencode/plugins/hooklinesinker-opencode.ts` | `OPENCODE_CONFIG_DIR`, then `$XDG_CONFIG_HOME/opencode` |
 | `pi` | `~/.pi/agent/extensions/hooklinesinker-pi.ts` | `PI_CODING_AGENT_DIR` |
