@@ -184,7 +184,7 @@ these roots:
 | State | `consumers.lock` | Lock serializing consumer registry reads and writes |
 | State | `health.json`, `sinks.json` | Recent problems and sink backoff |
 | State | `revisions.json`, `revisions.initialized` | Status revision clock and initialization marker |
-| State | `executable.json` | Active executable declaration, if set |
+| State | `executable.json` | Declared executable path and its recorded owner UID, if set |
 | State | `executable-history.json` | Previously declared executable paths, if any |
 
 Consumers read state through the CLI, not these private files. Separate data and state roots
@@ -202,30 +202,34 @@ If a package manager or deployment tool owns the binary, point the hooks at that
 /opt/bin/hooklinesinker hooks install --agent claude
 ```
 
-`--executable PATH` checks that `PATH version --json` reports a compatible protocol major and
-matches any existing shared installation before registration. Relative paths are made absolute
-without resolving symlinks, so a deployer can repoint a stable path to an updated binary. Nothing
-is copied, and the private `bin/` symlink is left as it is. The binary, every symlink hop and
-target, all of their ancestor directories, and `executable.json` (plus its ancestors, verified
-before writing) must not be group- or world-writable; inside a sticky directory such as `/tmp`,
-the directory itself is exempt while entries must be owned by the current user or root.
+`--executable PATH` shows who owns the resolved file and records its numeric user ID (UID).
+Declare a file whose owner you trust to update it. Hooklinesinker checks the file and path
+before running `PATH version --json` to verify protocol compatibility. It accepts path
+components owned by root, the current user, or the recorded owner. The declaration and its
+ancestors still require root or the current user. Group or world write access is refused,
+with an exception for sticky directories such as `/tmp` whose entries meet the same ownership
+rules. Relative paths are made absolute and retain their symlinks. A deployer can repoint the
+stable path to an updated binary with the same owner.
 
-Later registrations preserve the declaration unless they specify `--no-executable`, which
-returns to the private installation (even if the declaration is unreadable, removing
-`executable.json`) when the shared installation is on the CLI’s protocol major. Switching to
+Older declarations without a recorded UID accept only root and the current user. Run
+`install --consumer NAME --executable PATH` once to record the owner of an existing declaration.
+
+Later registrations that omit both flags preserve the declaration. `--no-executable` returns
+to the private installation when the shared installation is on the CLI’s protocol major, even
+if the declaration is unreadable. Switching to
 another declared path or returning to the private copy records the superseded trusted path in
 `executable-history.json` first, so hooks naming an earlier declared executable still show as
 drifted and are replaced on `hooks install` or removed on uninstall—even if the old binary had a
 different basename or was removed. Standalone `hooklinesinker ingest --agent <AGENT> --event <EVENT>`
 commands at any other path whose basename is `hooklinesinker` also count as drift, while
 unrelated handlers and unregistered paths with other basenames stay untouched. `doctor` reports
-the declared path (`active_executable`) and
-version (`active_version_target`); the version probe has a five-second limit. A missing, unsafe,
-unresponsive, or protocol-incompatible declared binary fails `doctor` and `hooks install`
-(leaving existing hook files unchanged) rather than falling back to the private copy. When the
-shared installation is still on the CLI’s protocol major, re-running `install` with a compatible
-`--executable PATH` or `--no-executable` repairs a missing, broken, or repointed declaration. With
-a declaration in place, private `bin/` and `versions/` can be removed. See
+the declared path and recorded owner in `active_executable`, and checks the version in
+`active_version_target` with a five-second probe. Registration, `doctor` and `hooks install`
+refuse a changed owner, including when `--executable` repeats the same path. Installed hooks
+invoke the configured path directly. To accept an intentional owner change, clear the
+declaration with `install --consumer NAME --no-executable`, then declare the path again.
+A missing, unsafe, unresponsive or incompatible binary also fails the version check. With a
+declaration in place, private `bin/` and `versions/` can be removed. See
 [decision 0007](decisions/0007-declared-active-executable.md).
 
 ## Change protocol major

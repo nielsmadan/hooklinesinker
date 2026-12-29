@@ -62,7 +62,7 @@ pub(super) enum Command {
             long,
             value_name = "PATH",
             conflicts_with = "no_executable",
-            help = "Use this deployed binary as the active executable instead of a private copy; omit to keep the declared one"
+            help = "Use this deployed binary and trust its file owner. Omit to keep the declaration"
         )]
         executable: Option<std::path::PathBuf>,
         #[arg(
