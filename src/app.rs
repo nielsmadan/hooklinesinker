@@ -155,26 +155,6 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
         }
     };
 
-    let env = crate::normalize::opencode_server_cwd(agent, &input).map_or_else(
-        || {
-            let cwd = std::env::current_dir()
-                .ok()
-                .and_then(|p| p.to_str().map(str::to_string))
-                .unwrap_or_default();
-            let project_dir = std::env::var(if agent == Agent::Cursor {
-                "CURSOR_PROJECT_DIR"
-            } else {
-                "DEVIN_PROJECT_DIR"
-            })
-            .ok();
-            let cwd =
-                crate::normalize::effective_hook_cwd(agent, &input, cwd, project_dir.as_deref());
-            let mut env = environment::gather_environment(&SystemEnv, cwd);
-            env.project_dir = project_dir;
-            env
-        },
-        |cwd| environment::gather_server_environment(&SystemEnv, cwd),
-    );
     let liveness = SystemProcessLookup::new();
     let http_client = UreqHttpClient::new();
     let hook_pid = std::process::id();
@@ -185,7 +165,40 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
         http_client: &http_client,
         now: crate::processes::Timestamp::now(),
     };
-    let outcome = ingest::handle_ingest(&ctx, agent, event, &input, &env, hook_pid);
+    let outcome = ingest::handle_ingest_with_env(
+        &ctx,
+        agent,
+        event,
+        &input,
+        hook_pid,
+        |native, probe_deadline| {
+            crate::normalize::opencode_server_cwd_value(agent, native).map_or_else(
+                || {
+                    let cwd = std::env::current_dir()
+                        .ok()
+                        .and_then(|p| p.to_str().map(str::to_string))
+                        .unwrap_or_default();
+                    let project_dir = std::env::var(if agent == Agent::Cursor {
+                        "CURSOR_PROJECT_DIR"
+                    } else {
+                        "DEVIN_PROJECT_DIR"
+                    })
+                    .ok();
+                    let cwd = crate::normalize::effective_hook_cwd_value(
+                        agent,
+                        native,
+                        cwd,
+                        project_dir.as_deref(),
+                    );
+                    let mut env =
+                        environment::gather_environment_until(&SystemEnv, cwd, probe_deadline);
+                    env.project_dir = project_dir;
+                    env
+                },
+                |cwd| environment::gather_server_environment_until(&SystemEnv, cwd, probe_deadline),
+            )
+        },
+    );
     // Agent hosts ignore hook stderr, so this surfaces the failure to a human running the
     // command by hand without touching ingest's exit-0 contract.
     if let Some(problem) = outcome.problem {

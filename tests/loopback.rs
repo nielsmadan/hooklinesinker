@@ -49,6 +49,15 @@ pub(super) fn accept_sink_request(
     (stream, serde_json::from_slice(&body).unwrap())
 }
 
+#[allow(dead_code, reason = "shared across integration and cli test targets")]
+pub(super) fn accept_sink_ok(mut stream: std::net::TcpStream) {
+    use std::io::Write;
+    stream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .unwrap();
+}
+
+#[allow(dead_code, reason = "shared across integration and cli test targets")]
 pub(super) fn reject_sink_request(mut stream: std::net::TcpStream) {
     use std::io::Write;
     stream

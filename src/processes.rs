@@ -1,16 +1,24 @@
 use crate::agents::profile;
 use crate::protocol::{Agent, ProcessIdentity};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 pub(crate) trait ProcessLiveness {
     fn process_is_alive(&self, identity: &ProcessIdentity) -> bool;
+    fn processes_alive(&self, identities: &[&ProcessIdentity]) -> Vec<bool> {
+        identities
+            .iter()
+            .map(|identity| self.process_is_alive(identity))
+            .collect()
+    }
 }
 
 pub(crate) trait ProcessLookup: ProcessLiveness {
@@ -113,7 +121,10 @@ pub(crate) fn wait_with_deadline(
 }
 
 pub(crate) fn local_hostname() -> String {
-    System::host_name().unwrap_or_else(|_| "localhost".to_string())
+    static HOSTNAME: OnceLock<String> = OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| System::host_name().unwrap_or_else(|_| "localhost".to_string()))
+        .clone()
 }
 
 pub(crate) fn now_rfc3339() -> String {
@@ -204,19 +215,74 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 // A PID whose start time still matches is the same process; a reused PID is not.
 fn pid_is_alive(identity: &ProcessIdentity) -> bool {
     let pid = Pid::from_u32(identity.pid);
+    let refresh_kind = ProcessRefreshKind::nothing().without_tasks();
     let mut current = System::new().expect("sysinfo supports every hooklinesinker target");
-    current.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[pid]),
-        true,
-        ProcessRefreshKind::nothing(),
-    );
+    current.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, refresh_kind);
+    if current.process(pid).is_none() {
+        current.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, refresh_kind);
+    }
     current
         .process(pid)
         .is_some_and(|process| format_epoch_seconds(process.start_time()) == identity.started_at)
 }
 
-// Liveness costs one targeted refresh per query. The paths that only poll liveness
-// (`sessions`, `doctor`) use this instead of paying for the full process table.
+fn check_pids_alive(
+    identities: &[&ProcessIdentity],
+    mut observe: impl FnMut(&[Pid]) -> Vec<Option<u64>>,
+) -> Vec<bool> {
+    if identities.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::with_capacity(identities.len());
+    let pids: Vec<Pid> = identities
+        .iter()
+        .filter_map(|identity| {
+            seen.insert(identity.pid)
+                .then_some(Pid::from_u32(identity.pid))
+        })
+        .collect();
+    let mut observed = HashMap::with_capacity(pids.len());
+    let mut missing = Vec::new();
+    for (&pid, started) in pids.iter().zip(observe(&pids)) {
+        match started {
+            Some(started) => {
+                observed.insert(pid, started);
+            }
+            None => missing.push(pid),
+        }
+    }
+    if !missing.is_empty() {
+        for (&pid, started) in missing.iter().zip(observe(&missing)) {
+            if let Some(started) = started {
+                observed.insert(pid, started);
+            }
+        }
+    }
+    identities
+        .iter()
+        .map(|identity| {
+            observed
+                .get(&Pid::from_u32(identity.pid))
+                .is_some_and(|&started| format_epoch_seconds(started) == identity.started_at)
+        })
+        .collect()
+}
+
+fn pids_alive(identities: &[&ProcessIdentity]) -> Vec<bool> {
+    if identities.is_empty() {
+        return Vec::new();
+    }
+    let mut current = System::new().expect("sysinfo supports every hooklinesinker target");
+    let refresh_kind = ProcessRefreshKind::nothing().without_tasks();
+    check_pids_alive(identities, |batch| {
+        current.refresh_processes_specifics(ProcessesToUpdate::Some(batch), true, refresh_kind);
+        batch
+            .iter()
+            .map(|&pid| current.process(pid).map(sysinfo::Process::start_time))
+            .collect()
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SystemProcessLiveness;
 
@@ -224,25 +290,96 @@ impl ProcessLiveness for SystemProcessLiveness {
     fn process_is_alive(&self, identity: &ProcessIdentity) -> bool {
         pid_is_alive(identity)
     }
+
+    fn processes_alive(&self, identities: &[&ProcessIdentity]) -> Vec<bool> {
+        pids_alive(identities)
+    }
 }
 
-// Ancestry walks and shared-host detection need every process at once, so ingest
-// pays for the full table that `SystemProcessLiveness` avoids.
+struct AncestorEntry {
+    parent: Option<u32>,
+    name: String,
+    started_at: String,
+    cmd: Vec<std::ffi::OsString>,
+}
+
+#[derive(Default)]
+struct AncestorCache {
+    system: Option<System>,
+    entries: HashMap<u32, Option<AncestorEntry>>,
+}
+
+impl AncestorCache {
+    fn entry(&mut self, pid: u32) -> Option<&AncestorEntry> {
+        let system = &mut self.system;
+        self.entries
+            .entry(pid)
+            .or_insert_with(|| {
+                let sys = system.get_or_insert_with(|| {
+                    System::new().expect("sysinfo supports every hooklinesinker target")
+                });
+                let target = Pid::from_u32(pid);
+                let refresh_kind = ProcessRefreshKind::nothing()
+                    .without_tasks()
+                    .with_cmd(UpdateKind::Always);
+                // Ancestry matching reads name, parent, start time and argv.
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[target]),
+                    true,
+                    refresh_kind,
+                );
+                if sys.process(target).is_none() {
+                    sys.refresh_processes_specifics(
+                        ProcessesToUpdate::Some(&[target]),
+                        true,
+                        refresh_kind,
+                    );
+                }
+                sys.process(target).map(|process| AncestorEntry {
+                    parent: process.parent().map(Pid::as_u32),
+                    name: process.name().to_string_lossy().into_owned(),
+                    started_at: format_epoch_seconds(process.start_time()),
+                    cmd: process.cmd().to_vec(),
+                })
+            })
+            .as_ref()
+    }
+
+    fn owner_of(&mut self, hook_pid: u32, agent: Agent) -> Option<ProcessIdentity> {
+        let mut current = Some(hook_pid);
+        let mut depth = 0;
+        while let Some(pid) = current {
+            if depth > 64 {
+                return None;
+            }
+            depth += 1;
+            let entry = self.entry(pid)?;
+            if is_agent_process(agent, &entry.name, &entry.cmd) {
+                return Some(ProcessIdentity {
+                    pid,
+                    started_at: entry.started_at.clone(),
+                    host: local_hostname(),
+                });
+            }
+            current = entry.parent;
+        }
+        None
+    }
+}
+
 pub(crate) struct SystemProcessLookup {
-    system: System,
+    cache: Mutex<AncestorCache>,
 }
 
 impl SystemProcessLookup {
     pub(crate) fn new() -> Self {
-        let mut system = System::new().expect("sysinfo supports every hooklinesinker target");
-        // Ancestry matching reads name, parent, start time and argv. `refresh_processes`
-        // leaves argv unset and would silently fall through to a same-named ancestor.
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
-        );
-        Self { system }
+        Self {
+            cache: Mutex::new(AncestorCache::default()),
+        }
+    }
+
+    fn lock_cache(&self) -> MutexGuard<'_, AncestorCache> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn expected_executables(agent: Agent) -> &'static [&'static str] {
@@ -702,14 +839,11 @@ impl Default for SystemProcessLookup {
 
 impl ProcessLiveness for SystemProcessLookup {
     fn process_is_alive(&self, identity: &ProcessIdentity) -> bool {
-        // Absent only proves the process postdates this snapshot, and sweeping decides
-        // deletion for records another ingest may have written since.
-        self.system
-            .process(Pid::from_u32(identity.pid))
-            .map_or_else(
-                || pid_is_alive(identity),
-                |process| format_epoch_seconds(process.start_time()) == identity.started_at,
-            )
+        pid_is_alive(identity)
+    }
+
+    fn processes_alive(&self, identities: &[&ProcessIdentity]) -> Vec<bool> {
+        pids_alive(identities)
     }
 }
 
@@ -753,66 +887,43 @@ fn goose_non_cli_in(
 
 impl ProcessLookup for SystemProcessLookup {
     fn goose_non_cli_host(&self, hook_pid: u32) -> bool {
+        let mut cache = self.lock_cache();
         goose_non_cli_in(hook_pid, |pid| {
-            let process = self.system.process(Pid::from_u32(pid))?;
-            Some((
-                process.parent().map(Pid::as_u32),
-                process.name().to_string_lossy().into_owned(),
-                process.cmd().to_vec(),
-            ))
+            let entry = cache.entry(pid)?;
+            Some((entry.parent, entry.name.clone(), entry.cmd.clone()))
         })
     }
 
     fn nearest_agent(&self, hook_pid: u32) -> Option<(Agent, ProcessIdentity)> {
+        let mut cache = self.lock_cache();
         nearest_agent_in(hook_pid, |pid| {
-            let process = self.system.process(Pid::from_u32(pid))?;
+            let entry = cache.entry(pid)?;
             let agent = Agent::ALL
                 .into_iter()
-                .find(|agent| {
-                    is_agent_process(*agent, &process.name().to_string_lossy(), process.cmd())
-                })
+                .find(|agent| is_agent_process(*agent, &entry.name, &entry.cmd))
                 .map(|agent| {
                     (
                         agent,
                         ProcessIdentity {
                             pid,
-                            started_at: format_epoch_seconds(process.start_time()),
+                            started_at: entry.started_at.clone(),
                             host: local_hostname(),
                         },
                     )
                 });
-            Some((process.parent().map(Pid::as_u32), agent))
+            Some((entry.parent, agent))
         })
     }
 
     fn has_exclusive_session(&self, identity: &ProcessIdentity, agent: Agent) -> bool {
-        self.system
-            .process(Pid::from_u32(identity.pid))
-            .is_some_and(|process| {
-                format_epoch_seconds(process.start_time()) == identity.started_at
-                    && !is_shared_session_host(agent, process.cmd())
-            })
+        let mut cache = self.lock_cache();
+        cache.entry(identity.pid).is_some_and(|entry| {
+            entry.started_at == identity.started_at && !is_shared_session_host(agent, &entry.cmd)
+        })
     }
 
     fn owner_of(&self, hook_pid: u32, agent: Agent) -> Option<ProcessIdentity> {
-        let mut current = Some(Pid::from(hook_pid as usize));
-        let mut depth = 0;
-        while let Some(pid) = current {
-            if depth > 64 {
-                return None;
-            }
-            depth += 1;
-            let process = self.system.process(pid)?;
-            if is_agent_process(agent, &process.name().to_string_lossy(), process.cmd()) {
-                return Some(ProcessIdentity {
-                    pid: pid.as_u32(),
-                    started_at: format_epoch_seconds(process.start_time()),
-                    host: local_hostname(),
-                });
-            }
-            current = process.parent();
-        }
-        None
+        self.lock_cache().owner_of(hook_pid, agent)
     }
 }
 
@@ -1271,6 +1382,184 @@ mod tests {
         assert!(alive);
         assert!(!lookup.process_is_alive(&identity));
         assert!(!SystemProcessLiveness.process_is_alive(&identity));
+    }
+
+    #[test]
+    fn targeted_ancestor_lookup_matches_full_table_and_checks_generation() {
+        let mut full = System::new().unwrap();
+        full.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+        );
+        let lookup = SystemProcessLookup::new();
+        let mut cache = lookup.lock_cache();
+        let mut current = Some(std::process::id());
+        let mut checked = 0;
+        while let Some(pid) = current {
+            if checked >= 64 {
+                break;
+            }
+            let Some(expected) = full.process(Pid::from_u32(pid)) else {
+                break;
+            };
+            let actual = cache.entry(pid).expect("live ancestor must be resolved");
+            assert_eq!(actual.parent, expected.parent().map(Pid::as_u32));
+            assert_eq!(actual.name, expected.name().to_string_lossy());
+            assert_eq!(
+                actual.started_at,
+                format_epoch_seconds(expected.start_time())
+            );
+            assert_eq!(actual.cmd, expected.cmd());
+            current = actual.parent;
+            checked += 1;
+        }
+        assert!(checked >= 1);
+        drop(cache);
+
+        let self_pid = std::process::id();
+        let self_started = format_epoch_seconds(
+            full.process(Pid::from_u32(self_pid))
+                .expect("current process must exist")
+                .start_time(),
+        );
+        let matching = ProcessIdentity {
+            pid: self_pid,
+            started_at: self_started,
+            host: local_hostname(),
+        };
+        let mismatched = ProcessIdentity {
+            pid: self_pid,
+            started_at: "1970-01-01T00:00:00Z".into(),
+            host: local_hostname(),
+        };
+        assert!(lookup.has_exclusive_session(&matching, Agent::Claude));
+        assert!(!lookup.has_exclusive_session(&mismatched, Agent::Claude));
+    }
+
+    #[test]
+    fn processes_alive_batches_live_dead_wrong_generation_and_duplicates() {
+        let lookup = SystemProcessLookup::new();
+        assert_eq!(lookup.processes_alive(&[]), [] as [bool; 0]);
+        assert_eq!(SystemProcessLiveness.processes_alive(&[]), [] as [bool; 0]);
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let pid = Pid::from_u32(child_pid);
+        let mut current = System::new().unwrap();
+        current.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let before = current.process(pid).map(|process| {
+            let live = ProcessIdentity {
+                pid: child_pid,
+                started_at: format_epoch_seconds(process.start_time()),
+                host: local_hostname(),
+            };
+            let wrong_gen = ProcessIdentity {
+                pid: child_pid,
+                started_at: "1970-01-01T00:00:00Z".into(),
+                host: local_hostname(),
+            };
+            let dead = ProcessIdentity {
+                pid: u32::MAX,
+                started_at: "1970-01-01T00:00:00Z".into(),
+                host: local_hostname(),
+            };
+            let batch = [&live, &dead, &wrong_gen, &live];
+            let lookup_before = lookup.processes_alive(&batch);
+            let liveness_before = SystemProcessLiveness.processes_alive(&batch);
+            (live, dead, wrong_gen, lookup_before, liveness_before)
+        });
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (live, dead, wrong_gen, lookup_before, liveness_before) =
+            before.expect("the spawned process is observable");
+        assert_eq!(lookup_before, vec![true, false, false, true]);
+        assert_eq!(liveness_before, vec![true, false, false, true]);
+        let batch = [&live, &dead, &wrong_gen, &live];
+        assert_eq!(
+            lookup.processes_alive(&batch),
+            vec![false, false, false, false]
+        );
+        assert_eq!(
+            SystemProcessLiveness.processes_alive(&batch),
+            vec![false, false, false, false]
+        );
+    }
+
+    #[test]
+    fn check_pids_alive_retries_missing_once_and_skips_retry_for_present_wrong_generation() {
+        let p1 = ProcessIdentity {
+            pid: 101,
+            started_at: format_epoch_seconds(1_000),
+            host: "test".into(),
+        };
+        let p2 = ProcessIdentity {
+            pid: 202,
+            started_at: format_epoch_seconds(2_000),
+            host: "test".into(),
+        };
+        let wrong_gen = ProcessIdentity {
+            pid: 303,
+            started_at: format_epoch_seconds(3_000),
+            host: "test".into(),
+        };
+
+        let mut empty_then_partial_calls = Vec::new();
+        let recovered = check_pids_alive(&[&p1, &p2, &p1], |batch| {
+            empty_then_partial_calls.push(batch.to_vec());
+            if empty_then_partial_calls.len() == 1 {
+                vec![None; batch.len()]
+            } else {
+                batch
+                    .iter()
+                    .map(|&pid| (pid == Pid::from_u32(101)).then_some(1_000))
+                    .collect()
+            }
+        });
+        assert_eq!(recovered, vec![true, false, true]);
+        assert_eq!(
+            empty_then_partial_calls,
+            vec![
+                vec![Pid::from_u32(101), Pid::from_u32(202)],
+                vec![Pid::from_u32(101), Pid::from_u32(202)],
+            ]
+        );
+
+        let mut partial_missing_calls = Vec::new();
+        let partial = check_pids_alive(&[&p1, &p2], |batch| {
+            partial_missing_calls.push(batch.to_vec());
+            if partial_missing_calls.len() == 1 {
+                vec![Some(1_000), None]
+            } else {
+                vec![Some(2_000)]
+            }
+        });
+        assert_eq!(partial, vec![true, true]);
+        assert_eq!(
+            partial_missing_calls,
+            vec![
+                vec![Pid::from_u32(101), Pid::from_u32(202)],
+                vec![Pid::from_u32(202)],
+            ]
+        );
+
+        let mut wrong_gen_calls = Vec::new();
+        let mismatched = check_pids_alive(&[&p1, &wrong_gen], |batch| {
+            wrong_gen_calls.push(batch.to_vec());
+            vec![Some(1_000), Some(9_999)]
+        });
+        assert_eq!(mismatched, vec![true, false]);
+        assert_eq!(
+            wrong_gen_calls,
+            vec![vec![Pid::from_u32(101), Pid::from_u32(303)]]
+        );
     }
     #[test]
     fn timestamp_parsing_rejects_invalid_calendar_values_and_overflow() {
