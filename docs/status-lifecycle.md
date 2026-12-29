@@ -288,6 +288,11 @@ Each agent sources child tracking differently:
   `background_tasks[]` still lists an entry of type `subagent`, `workflow`, `teammate`,
   `MCP task`, or `cloud session` with no `status` field or a `status` of `running`/`pending`; no
   `children` map is kept, and Claude's `SubagentStop` stays outside the installed vocabulary.
+  Non-child background work (a live `shell`, `monitor`, `remote`, or future-type task) and
+  session-scoped scheduled wakeups do **not** hold the session `working`: a root `Stop` with
+  only those settles `idle` while `activity.backgroundTasks` and `activity.scheduledWakeups`
+  (with their ID lists) explain what will wake it again — see
+  [session details](#session-details).
 - **Pi** and **OpenCode** track children inside their adapters instead of this ledger — see
   [hooks and adapters](hooks-and-adapters.md).
 
@@ -295,7 +300,8 @@ Each agent sources child tracking differently:
 
 Each record carries optional session details: `session.title`, `session.model`,
 `session.effort`, `session.permissionMode`, and an `activity` object with `tool`, `problem`,
-`subagents`, `contextPercent` and `turns`. Normalization reads them from the hook input in a
+`subagents`, `contextPercent`, `turns`, and — for Claude root stops — `backgroundTasks`,
+`scheduledWakeups`, `backgroundTaskIds` and `scheduledWakeupIds`. Normalization reads them from the hook input in a
 second, lenient pass over the JSON, so a missing or wrongly typed detail is skipped and never
 fails the event. For each value it records one of three outcomes: absent (keep the stored value),
 an explicit JSON `null` (clear it), or a value (set it). Text is trimmed, stripped of control and
@@ -333,6 +339,25 @@ ledger lock, using the merge rules in [`details.rs`](../src/details.rs), and eve
   For Claude it is the number of live entries in `background_tasks[]` when the event carries
   that array, and otherwise the stored count, reset to 0 when a turn starts. Other agents report
   0.
+- **`activity.backgroundTasks` and `activity.scheduledWakeups`** are read only from a Claude
+  root `Stop` or `StopFailure`. `backgroundTasks` counts the live entries in `background_tasks[]`
+  whose task type is not a child type — `shell`, `monitor`, `remote`, and future task-type
+  strings (a missing `status` counts as live, as with children; terminal and malformed statuses
+  and non-task values are excluded). `scheduledWakeups` is the length of `session_crons[]`.
+  A present empty array yields zero; a missing, null, or non-array value yields unknown, so the
+  field is omitted even after a stop that reported it. Every root turn start clears both counts
+  (and the ID lists below) back to unknown; unrelated events keep the last stop's values.
+- **`activity.backgroundTaskIds` and `activity.scheduledWakeupIds`** name the locally
+  actionable pending work: the `id` of a live `background_tasks[]` entry whose exact `type` is
+  `shell`, and the `id` of an object in `session_crons[]` — the only two ID sources Hooklinesinker
+  ever publishes from either array. A published ID is a plain token
+  (`[A-Za-z0-9][A-Za-z0-9_-]*`, 1–64 ASCII bytes); invalid values are skipped, at most ten IDs
+  are published across both lists (shell IDs first, source order within each list), and an empty
+  list is omitted. The counts above are independent of ID validity and the cap, and entries of
+  unknown, `monitor`, `remote`, and child types publish no IDs. A consumer explaining why an
+  `idle` Claude row has not ended, or deciding whether to close or retire it, reads these
+  fields — they describe the last observed root stop, so a consumer re-checks on later events
+  before acting; the policy is the consumer's own.
 - **`activity.turns`** counts observed turn starts for the binding: `UserPromptSubmit` for most
   command-hook hosts, `TurnStarted` for Kimi, `beforeSubmitPrompt` for Cursor, and `agent_start`
   for Pi. [OpenCode 2.x](hooks-and-adapters.md#opencode) counts delivered root user prompts without
@@ -577,7 +602,11 @@ queue does not drop a turn increment or a deletion.
 The capped raw input exists in memory while parsing. `NativeEvent` extracts
 session ID, transcript path, tool name, working directory, notification type, and whether
 Claude's `background_tasks[]` still names a live child agent (one boolean, derived from each
-entry's `type` and `status`; nothing else in that array is read).
+entry's `type` and `status`). The same lenient pass also derives, from a Claude root
+`Stop`/`StopFailure` only, the live non-child count in `background_tasks[]`, the length of
+`session_crons[]`, and the two permitted ID kinds — the `id` of a live `shell` task and of a
+`session_crons` object, validated as plain tokens and capped; commands, descriptions, prompts,
+schedules, and every other field of those arrays are discarded with the rest.
 Lifecycle handling also reads native `source`, `agent_id`, `source_type`, `source_id`,
 `calling_session_id`, and Pi `reason`, retaining only parallel/retired flags and, for a tracked
 child, its opaque key digest and phase, alongside private status. Raw payloads are never

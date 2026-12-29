@@ -1531,7 +1531,7 @@ fn annotated(stored: &StoredStatus, details: &Details, traits: &EventTraits) -> 
         details,
         &EventTraits {
             turn_start: false,
-            ..*traits
+            ..traits.clone()
         },
     )
 }
@@ -2583,6 +2583,21 @@ mod tests {
             StoredStatus::from(serde_json::from_value::<StoredStatusWire>(record).unwrap());
         assert_eq!(stored.status.activity.turns, 0);
         assert_eq!(stored.status.activity.subagents, 1);
+    }
+
+    #[test]
+    fn records_from_before_background_reporting_load_with_unknown_activity() {
+        let mut record = legacy_record();
+        record["activity"] =
+            json!({"tool": "Bash", "problem": "interrupted", "subagents": 1, "turns": 2});
+        let stored =
+            StoredStatus::from(serde_json::from_value::<StoredStatusWire>(record).unwrap());
+        assert_eq!(stored.status.activity.tool.as_deref(), Some("Bash"));
+        assert_eq!(stored.status.activity.turns, 2);
+        assert_eq!(stored.status.activity.background_tasks, None);
+        assert_eq!(stored.status.activity.scheduled_wakeups, None);
+        assert_eq!(stored.status.activity.background_task_ids, None);
+        assert_eq!(stored.status.activity.scheduled_wakeup_ids, None);
     }
 
     struct TempDir(PathBuf);

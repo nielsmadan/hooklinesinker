@@ -342,6 +342,14 @@ pub struct Activity {
     pub context_percent: Option<u8>,
     #[serde(default)]
     pub turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_wakeups: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_task_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_wakeup_ids: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -481,6 +489,10 @@ mod tests {
             subagents: 2,
             context_percent: Some(41),
             turns: 5,
+            background_tasks: Some(1),
+            scheduled_wakeups: Some(2),
+            background_task_ids: Some(vec!["shell-1".into()]),
+            scheduled_wakeup_ids: Some(vec!["cron-1".into(), "cron-2".into()]),
         };
         event
     }
@@ -500,7 +512,11 @@ mod tests {
                 "problem": "rate_limit_error",
                 "subagents": 2,
                 "contextPercent": 41,
-                "turns": 5
+                "turns": 5,
+                "backgroundTasks": 1,
+                "scheduledWakeups": 2,
+                "backgroundTaskIds": ["shell-1"],
+                "scheduledWakeupIds": ["cron-1", "cron-2"]
             })
         );
     }
@@ -534,6 +550,20 @@ mod tests {
             serde_json::from_value(serde_json::json!({"tool": "Bash", "subagents": 1})).unwrap();
         assert_eq!(activity.turns, 0);
         assert_eq!(activity.tool.as_deref(), Some("Bash"));
+    }
+
+    #[test]
+    fn an_activity_from_before_background_reporting_parses_with_unknown_counts() {
+        let activity: Activity = serde_json::from_value(serde_json::json!({
+            "tool": "Bash",
+            "subagents": 1,
+            "backgroundTasks": 2
+        }))
+        .unwrap();
+        assert_eq!(activity.background_tasks, Some(2));
+        assert_eq!(activity.scheduled_wakeups, None);
+        assert_eq!(activity.background_task_ids, None);
+        assert_eq!(activity.scheduled_wakeup_ids, None);
     }
 
     #[test]

@@ -126,7 +126,7 @@ only on `StopFailure`.
 
 | Agent | Fields |
 |---|---|
-| Claude | `model` (`SessionStart`), `to_model` (`PostModelSwitch`), `effort` (`{level}` object or bare string), `permission_mode`, `session_title`, `StopFailure.error` as the problem, `tool_name`, live children in `background_tasks[]`, a non-empty `agent_id` as subagent origin |
+| Claude | `model` (`SessionStart`), `to_model` (`PostModelSwitch`), `effort` (`{level}` object or bare string), `permission_mode`, `session_title`, `StopFailure.error` as the problem, `tool_name`, live children in `background_tasks[]`, a non-empty `agent_id` as subagent origin; on a root `Stop`/`StopFailure` also the live non-child count in `background_tasks[]`, the `session_crons[]` length, and the two permitted ID kinds (live `shell` task and `session_crons` entry IDs) as `activity.backgroundTasks`/`scheduledWakeups`/`backgroundTaskIds`/`scheduledWakeupIds` |
 | Codex | `model`, `permission_mode`, `tool_name`, `Interrupt` as problem `interrupted`; title from the session index below |
 | Cursor | `model_id` (fallback `model`), `tool_name`, `stop.status` as problem `interrupted` for `aborted` or `error` for `error` |
 | Droid | `permission_mode`, `tool_name` |

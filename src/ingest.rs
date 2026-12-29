@@ -346,6 +346,9 @@ fn handle_normalized_with(
         }
         Normalized::Recordable(mut status_event, details, traits) => {
             let lifecycle = require_lifecycle(lifecycle)?;
+            // Recorded before the call because `traits` moves into it; a failed record
+            // leaves `forwarded` None, so this assignment never converges on its own.
+            convergence_needed = needs_convergence(agent, traits.scope);
             let session_outcome = record_session_value(
                 ctx,
                 agent,
@@ -357,7 +360,6 @@ fn handle_normalized_with(
             )?;
             if session_outcome.forward {
                 forwarded = Some(status_event);
-                convergence_needed = needs_convergence(agent, traits.scope);
             }
             retired = session_outcome.retired;
             swept_with_ingest = true;

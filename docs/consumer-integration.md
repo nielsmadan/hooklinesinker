@@ -168,6 +168,20 @@ with zero when unknown or not yet counted; older records may omit `activity`. Tu
 observed turns for the binding, not the conversation’s complete history. OpenCode
 2.x counts delivered root user prompts; legacy OpenCode and Kilo don’t count turns.
 
+For a Claude root `Stop` or `StopFailure`, `activity` also carries `backgroundTasks` and
+`scheduledWakeups` — the number of live non-child background tasks (`shell`, `monitor`,
+`remote`, and future task types) and of session-scoped scheduled wakeups — plus
+`backgroundTaskIds` and `scheduledWakeupIds` naming the locally actionable ones (live `shell`
+tasks and `session_crons` entries; at most ten plain-token IDs across both lists, shell IDs
+first). Treat an omitted count or ID list as unknown, not zero: an older build, or a stop whose
+host sent no usable array, omits it, while a present zero means the host reported none. Both
+counts and ID lists clear at the session’s next root turn start, and an unrelated event keeps
+the last stop’s values. These fields describe the last observed root stop, not the instant of a
+query or poll: a later stop re-reports them, and a consumer re-checks on later events before
+acting. An `idle` Claude row whose last stop carried `backgroundTasks` or `scheduledWakeups`
+above zero was paused on that work, not ended; what you conclude from it is your own policy. See
+[session details](status-lifecycle.md#session-details).
+
 Values are merged before delivery, so consumers display what a record carries rather than
 merging raw events. Detail-only changes such as a model switch may appear in the snapshot
 before the next push update. See [session details](status-lifecycle.md#session-details) for

@@ -221,7 +221,10 @@ The external lifecycle comparison constrains normalization:
 - Event registration and current phase mapping are canonical in
   [`src/events.rs`](../../src/events.rs).
 - [`src/normalize.rs`](../../src/normalize.rs) extracts `tool_name`,
-  `notification_type`, and whether `background_tasks[]` still names live child work; it does
+  `notification_type`, and whether `background_tasks[]` still names live child work; on a
+  Claude root `Stop`/`StopFailure` it also derives the live non-child count, the
+  `session_crons[]` length, and the two permitted ID kinds (live `shell` task and
+  `session_crons` entry IDs) for the activity fields; it does
   not combine them with the event name.
 - Child-agent phase arithmetic is canonical in [`src/children.rs`](../../src/children.rs);
   [`src/lifecycle.rs`](../../src/lifecycle.rs) classifies each event as a root or child claim,
