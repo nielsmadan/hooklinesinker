@@ -486,8 +486,18 @@ impl Installer {
         consumer.validate()?;
         let current_exe = std::env::current_exe()?;
         let candidate = Candidate::current(current_exe)?;
+        self.install_and_register(&candidate, consumers, consumer, executable)
+    }
+
+    fn install_and_register(
+        &self,
+        candidate: &Candidate,
+        consumers: &ConsumerStore,
+        consumer: &Consumer,
+        executable: &ExecutableChoice,
+    ) -> io::Result<InstalledVersion> {
         let _guard = self.lock()?;
-        let installed = self.select_executable_locked(&candidate, executable, Some(consumers))?;
+        let installed = self.select_executable_locked(candidate, executable, Some(consumers))?;
         consumers.register(consumer).map_err(|error| {
             if matches!(executable, ExecutableChoice::Declare(_))
                 && let Some(uid) = installed.owner_uid
@@ -2543,20 +2553,24 @@ mod tests {
         };
         let hooks = hook_manager_for(&install);
         hooks.install(Agent::Claude).unwrap();
+        let upgrade = candidate("1.0.0", crate::protocol::PROTOCOL_VERSION);
+        let expected_binary = fs::read(&upgrade.binary_path).unwrap();
         let registration_guard = LockGuard::acquire(&state_root.join("consumers.lock")).unwrap();
-        let current_binary_len = fs::metadata(std::env::current_exe().unwrap())
-            .unwrap()
-            .len();
         let open = reopen(&install);
         let registering_store = ConsumerStore::open(&state_root).unwrap();
         let installer = std::thread::spawn(move || {
-            open().install_current(&registering_store, &registering, &ExecutableChoice::Keep)
+            open().install_and_register(
+                &upgrade,
+                &registering_store,
+                &registering,
+                &ExecutableChoice::Keep,
+            )
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match fs::metadata(install.private_binary_path()) {
-                Ok(metadata) if metadata.len() == current_binary_len => break,
+            match fs::read(install.private_binary_path()) {
+                Ok(binary) if binary == expected_binary => break,
                 Ok(_) => {}
                 Err(e)
                     if matches!(
@@ -2591,10 +2605,7 @@ mod tests {
             (outcome, hooks)
         });
         drop(registration_guard);
-        assert_eq!(
-            installer.join().unwrap().unwrap().active_version,
-            env!("CARGO_PKG_VERSION")
-        );
+        assert_eq!(installer.join().unwrap().unwrap().active_version, "1.0.0");
         let (outcome, hooks) = uninstaller.join().unwrap();
         assert!(!outcome.unwrap().was_last_consumer);
         assert!(install.private_binary_path().exists());
