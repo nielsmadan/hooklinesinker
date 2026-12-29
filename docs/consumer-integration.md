@@ -149,7 +149,19 @@ legacy record. Do not compare sequences across ledger IDs.
 ### Optional details and compatibility
 
 Keys use camelCase; `agent` values use the [CLI selectors](../README.md#agents). When
-available, `session` adds `title`, `model`, `effort`, and
+available, top-level optional fields on `StatusEvent` add:
+
+- **`lastPromptAt`**: RFC 3339 UTC timestamp at second precision (e.g. `2026-12-29T12:15:00Z`)
+  for the most recent observed root prompt event. Scoped to Claude and Codex `UserPromptSubmit`
+  and Pi `agent_start` (compatible with existing Pi adapters); omitted when unknown, on legacy
+  stored records, and for other harnesses. Native hook captures and adapter payloads can lack a
+  reliable human-versus-automatic distinction, so indistinguishable automated turns also advance
+  `lastPromptAt` conservatively.
+- **`awaitingUser`**: boolean literal `true` when a Codex root has an open `request_user_input`
+  wait, and omitted when resolved or unknown. The question's `PreToolUse` event maps to `idle`,
+  though the current `phase` can change on an unrelated event while `awaitingUser` stays `true`.
+
+When available, `session` adds `title`, `model`, `effort`, and
 `permissionMode`. `activity` carries the current `tool`, failure `problem` (a snake_case token),
 `contextPercent` (0–100), `subagents`, and `turns`. Current records include the two counts,
 with zero when unknown or not yet counted; older records may omit `activity`. Turn counts cover

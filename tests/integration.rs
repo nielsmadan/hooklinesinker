@@ -172,6 +172,8 @@ fn status(session_id: &str, pid: u32, started_at: u64) -> StatusEvent {
         phase: Phase::Working,
         running: true,
         observed_at: "2026-09-04T00:00:00Z".into(),
+        last_prompt_at: None,
+        awaiting_user: false,
         revision: None,
         session: SessionIdentity {
             id: session_id.into(),

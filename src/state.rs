@@ -8,7 +8,10 @@ use crate::details::{
     DetailKind, Details, EventTraits, HookScope, Transition, child_activity, kept_session,
     merged_activity, merged_session, running_children, subagent_count,
 };
-use crate::lifecycle::{ChildClaim, OPENCODE_PLUGIN_UNLOADED, SessionContext};
+use crate::lifecycle::{
+    ChildClaim, OPENCODE_PLUGIN_UNLOADED, SessionContext, UserWaitResolution, is_prompt_event,
+    tracks_prompt_time,
+};
 use crate::persistence::{
     LockGuard, json_record_paths, read_json_file, read_json_records, write_json_private,
     write_private_atomic,
@@ -22,9 +25,11 @@ use crate::revisions::{
 };
 use crate::sinks::{SinkStates, claim_due_retries, next_sink_state};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
-use std::io;
+use std::fmt::Write as _;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -33,6 +38,24 @@ const MAX_HEALTH_PROBLEMS: usize = 50;
 const HEALTH_PROBLEM_TTL_SECS: u64 = 600;
 const UNVERIFIABLE_RECORD_TTL_SECS: u64 = 24 * 60 * 60;
 const SHARED_RECORD_TTL_SECS: u64 = 24 * 60 * 60;
+const MAX_PROMPT_TIMES: usize = 512;
+const PROMPT_TIME_TTL_SECS: u64 = 30 * 24 * 60 * 60;
+const MAX_PROMPT_TIMES_BYTES: u64 = 128 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptTimeEntry {
+    prompt_at: Timestamp,
+    updated_at: Timestamp,
+}
+
+impl PromptTimeEntry {
+    const fn is_fresh(self, now: Timestamp) -> bool {
+        now.seconds_since(self.updated_at) <= PROMPT_TIME_TTL_SECS
+    }
+}
+
+type PromptTimeMap = BTreeMap<String, PromptTimeEntry>;
 
 // Doctor recovers the last sink failure from the health log, so the failing subsystem is
 // part of the record rather than a prefix on its message.
@@ -120,6 +143,8 @@ struct StoredStatusWire {
     held: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retained: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    awaiting_user_tool_use_id: Option<String>,
 }
 
 // `parallel` and `own_phase` are resolved once, at the read boundary: a legacy record
@@ -138,6 +163,7 @@ struct StoredStatus {
     parallel: bool,
     retired: bool,
     retained: bool,
+    awaiting_user_tool_use_id: Option<String>,
 }
 
 impl From<StoredStatusWire> for StoredStatus {
@@ -154,6 +180,7 @@ impl From<StoredStatusWire> for StoredStatus {
             parallel,
             retired: wire.retired,
             retained: wire.retained,
+            awaiting_user_tool_use_id: wire.awaiting_user_tool_use_id,
         }
     }
 }
@@ -180,6 +207,7 @@ impl StoredStatus {
             children: self.children.clone(),
             held: self.held,
             retained: self.retained,
+            awaiting_user_tool_use_id: self.awaiting_user_tool_use_id.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&wire)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -216,6 +244,8 @@ pub(crate) struct IngestSignals<'a> {
     pub context: SessionContext,
     pub claim: ChildClaim,
     pub child: ChildEvent<'a>,
+    pub awaiting_user_tool_use_id: Option<String>,
+    pub resolves_user_wait: UserWaitResolution,
     pub clears_children: bool,
     pub details: &'a Details,
     pub traits: EventTraits,
@@ -258,6 +288,7 @@ pub(crate) struct StatusStore {
     health_path: PathBuf,
     sinks_path: PathBuf,
     revision_path: PathBuf,
+    prompt_times_path: PathBuf,
     deadline: Option<Instant>,
 }
 
@@ -272,6 +303,7 @@ impl StatusStore {
             health_path: root.join("health.json"),
             sinks_path: root.join("sinks.json"),
             revision_path: root.join("revisions.json"),
+            prompt_times_path: root.join("prompt-times.json"),
             bindings_dir,
             deadline: None,
         })
@@ -541,35 +573,12 @@ impl LockedLedger<'_> {
         };
         let rootless = rootless_child(event, &signals.claim, signals.child);
         let from_child = rootless.is_some();
-        let (own_phase, children) = if let Some(rootless) = rootless {
-            rootless
-        } else {
-            let own_phase = if signals.traits.preserve_permission
-                && event.running
-                && previous.is_some_and(|stored| stored.own_phase == Phase::Permission)
-            {
-                Phase::Permission
-            } else if matches!(
-                signals.context,
-                SessionContext::Selected
-                    | SessionContext::SelectedParallel
-                    | SessionContext::StartedParallel
-            ) && crate::agents::profile(event.agent).retains_phase_on_selection
-                && let Some(previous) = previous
-            {
-                previous.own_phase
-            } else if matches!(signals.context, SessionContext::Relocated(_))
-                && let Some(previous) = previous.filter(|stored| !stored.retired)
-            {
-                previous.own_phase
-            } else {
-                event.phase
-            };
+        let (own_phase, children) = rootless.unwrap_or_else(|| {
             (
-                own_phase,
+                resolve_root_own_phase(event, previous, signals),
                 root_children(event, previous, signals.clears_children),
             )
-        };
+        });
         event.phase = aggregate_phase(own_phase, &children, false);
         let earlier = earlier_session(event, previous, &snapshot.records, mode.is_parallel());
         (event.session, event.activity) = recorded_details(
@@ -581,28 +590,43 @@ impl LockedLedger<'_> {
             from_child,
             signals,
         );
+        let mut snapshot_problems = snapshot.problems;
+        event.last_prompt_at = self.resolve_last_prompt_at(
+            event,
+            previous,
+            &snapshot.records,
+            from_child,
+            signals,
+            &mut snapshot_problems,
+        );
+        let (awaiting_user, awaiting_user_tool_use_id) =
+            resolve_awaiting_user(event, previous, from_child, signals);
+        event.awaiting_user = awaiting_user;
         let move_seq = match signals.context {
             SessionContext::Relocated(seq) => Some(seq),
             _ => previous.and_then(|stored| stored.move_seq),
         };
         let retained = previous.is_some_and(StoredStatus::holds_retention) && event.running;
-        *event = self.persist_session(
-            event,
+        *event = self.persist_session(StoredStatus {
+            status: event.clone(),
             own_phase,
-            children,
-            mode.is_parallel(),
             move_seq,
+            children,
+            held: false,
+            parallel: mode.is_parallel(),
+            retired: !event.running,
             retained,
-        )?;
+            awaiting_user_tool_use_id,
+        })?;
         let withdraws = matches!(signals.claim, ChildClaim::Root)
             && event.running
             && !profile(event.agent)
                 .child_tracking
                 .is_child_event(&event.event);
         let (records, problems) = if withdraws {
-            withdraw_retention(event, snapshot.records, snapshot.problems)
+            withdraw_retention(event, snapshot.records, snapshot_problems)
         } else {
-            (snapshot.records, snapshot.problems)
+            (snapshot.records, snapshot_problems)
         };
         let retired = self.reconcile_existing_records(
             Some(event),
@@ -735,29 +759,11 @@ impl LockedLedger<'_> {
         })
     }
 
-    fn persist_session(
-        &mut self,
-        event: &StatusEvent,
-        own_phase: Phase,
-        children: Children,
-        parallel: bool,
-        move_seq: Option<u64>,
-        retained: bool,
-    ) -> io::Result<StatusEvent> {
-        let path = self.store.binding_path(&event.binding_id)?;
-        if !event.running && event.process.is_none() {
-            return self.remove_announced_status(&path, event.clone());
+    fn persist_session(&mut self, stored: StoredStatus) -> io::Result<StatusEvent> {
+        let path = self.store.binding_path(&stored.status.binding_id)?;
+        if !stored.status.running && stored.status.process.is_none() {
+            return self.remove_announced_status(&path, stored.status);
         }
-        let stored = StoredStatus {
-            status: event.clone(),
-            own_phase,
-            move_seq,
-            children,
-            held: false,
-            parallel,
-            retired: !event.running,
-            retained,
-        };
         Ok(self.write_status(&path, stored)?.status)
     }
 
@@ -771,8 +777,88 @@ impl LockedLedger<'_> {
         Ok(stored)
     }
 
+    fn resolve_last_prompt_at(
+        &self,
+        event: &StatusEvent,
+        previous: Option<&StoredStatus>,
+        records: &[(PathBuf, StoredStatus)],
+        from_child: bool,
+        signals: &IngestSignals<'_>,
+        problems: &mut Vec<String>,
+    ) -> Option<String> {
+        if !tracks_prompt_time(event.agent) || from_child {
+            return None;
+        }
+        let is_root_prompt = matches!(signals.claim, ChildClaim::Root)
+            && !signals.traits.subagent_origin
+            && event.running
+            && is_prompt_event(event.agent, &event.event);
+        if !event.running && previous.is_none() {
+            return None;
+        }
+        let existing_from_previous = previous
+            .and_then(|stored| stored.status.last_prompt_at.as_deref())
+            .and_then(Timestamp::parse);
+        if !is_root_prompt
+            && previous.is_some_and(|stored| !stored.retired)
+            && let Some(ts) = existing_from_previous
+        {
+            return Some(ts.to_string());
+        }
+        let now = Timestamp::now();
+        let key = prompt_time_key(event.agent, &event.session.id, event.remote_host.as_deref());
+        let from_snapshot = same_conversation_prompt_time(event, records);
+        let incoming = is_root_prompt
+            .then(|| Timestamp::parse(&event.observed_at))
+            .flatten();
+        let read_result = read_prompt_times(&self.store.prompt_times_path);
+        let stored_ts = match &read_result {
+            Ok(Some(map)) => map
+                .get(&key)
+                .copied()
+                .filter(|entry| entry.is_fresh(now))
+                .map(|entry| entry.prompt_at),
+            Ok(None) => None,
+            Err(e) => {
+                problems.push(e.to_string());
+                None
+            }
+        };
+        let best = [incoming, existing_from_previous, from_snapshot, stored_ts]
+            .into_iter()
+            .flatten()
+            .max();
+        if is_root_prompt
+            && let Some(best_ts) = best
+            && let Ok(maybe_map) = read_result
+        {
+            let had_existing = maybe_map.is_some();
+            let mut map = maybe_map.unwrap_or_default();
+            let current_entry = map.get(&key).copied().filter(|entry| entry.is_fresh(now));
+            if current_entry.is_none_or(|entry| entry.prompt_at < best_ts) {
+                map.insert(
+                    key,
+                    PromptTimeEntry {
+                        prompt_at: best_ts,
+                        updated_at: now,
+                    },
+                );
+                prune_prompt_times(&mut map, now);
+                persist_prompt_times_with(
+                    &self.store.prompt_times_path,
+                    &map,
+                    had_existing,
+                    write_json_private,
+                    problems,
+                );
+            }
+        }
+        best.map(|ts| ts.to_string())
+    }
+
     fn removal_event(&mut self, mut status: StatusEvent) -> io::Result<StatusEvent> {
         status.running = false;
+        status.awaiting_user = false;
         status.revision = Some(self.next_revision()?);
         Ok(status)
     }
@@ -854,6 +940,8 @@ impl LockedLedger<'_> {
                 && current.is_some_and(|event| is_superseded_record(event, &stored.status))
             {
                 stored.status.running = false;
+                stored.status.awaiting_user = false;
+                stored.awaiting_user_tool_use_id = None;
                 stored.retired = true;
                 stored.children = all_idle(&stored.children);
                 stored.held = false;
@@ -1087,6 +1175,12 @@ impl StatusStore {
                 Err(e) => outcome.problems.push(removal_problem(path, &e)),
             }
         }
+        if let Err(e) = remove_record(&self.prompt_times_path) {
+            outcome.problems.push(format!(
+                "failed to remove prompt-time metadata {}: {e}",
+                self.prompt_times_path.display()
+            ));
+        }
         Ok(outcome)
     }
 
@@ -1194,6 +1288,9 @@ impl StatusStore {
             }
         });
         if let Err(e) = check {
+            problems.push(e.to_string());
+        }
+        if let Err(e) = read_prompt_times(&self.prompt_times_path) {
             problems.push(e.to_string());
         }
         Ok(problems)
@@ -1422,6 +1519,7 @@ fn attach_child(
             parallel: root.parallel,
             retired: root.retired,
             retained: root.holds_retention(),
+            awaiting_user_tool_use_id: root.awaiting_user_tool_use_id.clone(),
         },
         visible,
     })
@@ -1615,6 +1713,34 @@ fn rootless_child(
         Phase::Idle,
         with_child(&Children::new(), child_key, phase, true)?,
     ))
+}
+
+fn resolve_root_own_phase(
+    event: &StatusEvent,
+    previous: Option<&StoredStatus>,
+    signals: &IngestSignals<'_>,
+) -> Phase {
+    if signals.traits.preserve_permission
+        && event.running
+        && previous.is_some_and(|stored| stored.own_phase == Phase::Permission)
+    {
+        Phase::Permission
+    } else if matches!(
+        signals.context,
+        SessionContext::Selected
+            | SessionContext::SelectedParallel
+            | SessionContext::StartedParallel
+    ) && crate::agents::profile(event.agent).retains_phase_on_selection
+        && let Some(previous) = previous
+    {
+        previous.own_phase
+    } else if matches!(signals.context, SessionContext::Relocated(_))
+        && let Some(previous) = previous.filter(|stored| !stored.retired)
+    {
+        previous.own_phase
+    } else {
+        event.phase
+    }
 }
 
 fn root_children(
@@ -1930,6 +2056,208 @@ fn retention_refusal(
     } else {
         None
     }
+}
+
+fn prompt_time_key(agent: Agent, session_id: &str, remote_host: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(agent.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session_id.as_bytes());
+    hasher.update(b"\0");
+    if let Some(remote) = remote_host {
+        hasher.update(remote.as_bytes());
+    }
+    let digest = hasher.finalize();
+    digest
+        .iter()
+        .fold(String::with_capacity(64), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        })
+}
+
+fn read_prompt_times(path: &Path) -> io::Result<Option<PromptTimeMap>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to read prompt-time metadata {}: {e}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    if !metadata.is_file() || metadata.len() > MAX_PROMPT_TIMES_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "failed to parse prompt-time metadata {}: expected a small regular file",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    let file = File::open(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "failed to read prompt-time metadata {}: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    let opened = file.metadata().map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "failed to read prompt-time metadata {}: {e}",
+                path.display()
+            ),
+        )
+    })?;
+    if !opened.is_file() || opened.len() > MAX_PROMPT_TIMES_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "failed to parse prompt-time metadata {}: expected a small regular file",
+                path.display()
+            ),
+        ));
+    }
+    file.take(MAX_PROMPT_TIMES_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "failed to read prompt-time metadata {}: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_PROMPT_TIMES_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "failed to parse prompt-time metadata {}: exceeds the size limit",
+                path.display()
+            ),
+        ));
+    }
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "failed to parse prompt-time metadata {}: {e}",
+                path.display()
+            ),
+        )
+    })
+}
+
+fn prune_prompt_times(map: &mut PromptTimeMap, now: Timestamp) {
+    map.retain(|_, entry| entry.is_fresh(now));
+    while map.len() > MAX_PROMPT_TIMES {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by(|(a_key, a), (b_key, b)| {
+                (a.updated_at, a.prompt_at, a_key.as_str()).cmp(&(
+                    b.updated_at,
+                    b.prompt_at,
+                    b_key.as_str(),
+                ))
+            })
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_key);
+    }
+}
+
+fn same_conversation_prompt_time(
+    event: &StatusEvent,
+    records: &[(PathBuf, StoredStatus)],
+) -> Option<Timestamp> {
+    records
+        .iter()
+        .filter(|(_, stored)| {
+            stored.status.agent == event.agent
+                && stored.status.session.id == event.session.id
+                && stored.status.remote_host == event.remote_host
+        })
+        .filter_map(|(_, stored)| stored.status.last_prompt_at.as_deref())
+        .filter_map(Timestamp::parse)
+        .max()
+}
+
+fn persist_prompt_times_with(
+    path: &Path,
+    map: &PromptTimeMap,
+    had_existing: bool,
+    write: impl FnOnce(&Path, &PromptTimeMap) -> io::Result<()>,
+    problems: &mut Vec<String>,
+) {
+    if let Err(e) = write(path, map) {
+        problems.push(format!(
+            "failed to write prompt-time metadata {}: {e}",
+            path.display()
+        ));
+        if had_existing && let Err(inv_err) = remove_record(path) {
+            problems.push(format!(
+                "failed to invalidate stale prompt-time metadata {}: {inv_err}",
+                path.display()
+            ));
+        }
+    }
+}
+
+fn resolve_awaiting_user(
+    event: &StatusEvent,
+    previous: Option<&StoredStatus>,
+    from_child: bool,
+    signals: &IngestSignals<'_>,
+) -> (bool, Option<String>) {
+    if event.agent != Agent::Codex || from_child || !event.running {
+        return (false, None);
+    }
+    if matches!(signals.claim, ChildClaim::Root) && signals.child.awaiting_user {
+        return (true, signals.awaiting_user_tool_use_id.clone());
+    }
+    let active_previous = previous.filter(|stored| !stored.retired && stored.status.awaiting_user);
+    if matches!(signals.claim, ChildClaim::Root) {
+        if signals.clears_children {
+            return (false, None);
+        }
+        match &signals.resolves_user_wait {
+            UserWaitResolution::Force => return (false, None),
+            UserWaitResolution::ToolUse { tool_use_id } => {
+                let Some(prev) = active_previous else {
+                    return (false, None);
+                };
+                let matches_open = match (
+                    prev.awaiting_user_tool_use_id.as_deref(),
+                    tool_use_id.as_deref(),
+                ) {
+                    (Some(open_id), Some(post_id)) => open_id == post_id,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                };
+                return if matches_open {
+                    (false, None)
+                } else {
+                    (true, prev.awaiting_user_tool_use_id.clone())
+                };
+            }
+            UserWaitResolution::None => {}
+        }
+    }
+    active_previous.map_or((false, None), |stored| {
+        (true, stored.awaiting_user_tool_use_id.clone())
+    })
 }
 
 fn shares_generation(stored: &StoredStatus, other: &StoredStatus) -> bool {
@@ -2487,6 +2815,8 @@ mod tests {
                 running: true,
                 awaiting_user: false,
             },
+            awaiting_user_tool_use_id: None,
+            resolves_user_wait: UserWaitResolution::None,
             clears_children: false,
             details,
             traits: EventTraits {
@@ -2641,6 +2971,7 @@ mod tests {
             parallel: false,
             retired: false,
             retained: false,
+            awaiting_user_tool_use_id: None,
             status: event,
         };
         let records = vec![
@@ -2716,6 +3047,7 @@ mod tests {
             parallel: false,
             retired: false,
             retained: false,
+            awaiting_user_tool_use_id: None,
         };
         old_stored
             .write(&store.binding_path(&old_binding).unwrap())
@@ -2736,6 +3068,8 @@ mod tests {
                 running: true,
                 awaiting_user: false,
             },
+            awaiting_user_tool_use_id: None,
+            resolves_user_wait: UserWaitResolution::None,
             clears_children: false,
             details: &details,
             traits: EventTraits::default(),
@@ -2829,6 +3163,7 @@ mod tests {
                 parallel: false,
                 retired,
                 retained: false,
+                awaiting_user_tool_use_id: None,
                 status: event,
             }
             .write(&store.binding_path(&binding_id).unwrap())
@@ -2893,5 +3228,222 @@ mod tests {
         assert!(prechecked.process_is_alive(&p1));
         assert!(prechecked.process_is_alive(&p2));
         assert_eq!(*truncated.single_calls.borrow(), vec![202]);
+    }
+
+    #[test]
+    fn prune_prompt_times_drops_expired_entries_and_caps_at_limit() {
+        let base = Timestamp::parse("2026-12-29T00:00:00Z").unwrap();
+        let now = base.after_seconds(PROMPT_TIME_TTL_SECS + 10);
+        let mut map = PromptTimeMap::new();
+        map.insert(
+            "expired".into(),
+            PromptTimeEntry {
+                prompt_at: base,
+                updated_at: base,
+            },
+        );
+        for index in 0..(MAX_PROMPT_TIMES + 5) {
+            let offset = u64::try_from(index).unwrap();
+            let updated_at = base.after_seconds(20 + offset);
+            map.insert(
+                format!("k-{index:04}"),
+                PromptTimeEntry {
+                    prompt_at: updated_at,
+                    updated_at,
+                },
+            );
+        }
+        prune_prompt_times(&mut map, now);
+        assert!(!map.contains_key("expired"));
+        assert_eq!(map.len(), MAX_PROMPT_TIMES);
+        for evicted in 0..5 {
+            assert!(!map.contains_key(&format!("k-{evicted:04}")));
+        }
+        assert!(map.contains_key("k-0005"));
+        assert!(map.contains_key(&format!("k-{:04}", MAX_PROMPT_TIMES + 4)));
+    }
+
+    #[test]
+    fn corrupt_and_oversized_prompt_times_report_problems_without_failing_ingest() {
+        let dir = TempDir::new("st-corrupt-prompt-times");
+        let store = StatusStore::open(&dir.0).unwrap();
+        fs::write(&store.prompt_times_path, b"not valid json").unwrap();
+
+        let problems = store.parse_problems().unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("failed to parse prompt-time metadata")),
+            "expected prompt-time parse problem, got {problems:?}"
+        );
+
+        let details = Details::default();
+        let mut event = root_event("sess-corrupt", 88);
+        event.agent = Agent::Claude;
+        event.event = "UserPromptSubmit".into();
+        event.phase = Phase::Working;
+        event.observed_at = "2026-12-29T12:15:00Z".into();
+        let signals = IngestSignals {
+            context: SessionContext::Foreground,
+            claim: ChildClaim::Root,
+            child: ChildEvent {
+                event: "UserPromptSubmit",
+                mapped: Phase::Working,
+                running: true,
+                awaiting_user: false,
+            },
+            awaiting_user_tool_use_id: None,
+            resolves_user_wait: UserWaitResolution::None,
+            clears_children: false,
+            details: &details,
+            traits: EventTraits {
+                turn_start: true,
+                ..EventTraits::default()
+            },
+        };
+        let outcome = store
+            .ingest_session(&mut event, &signals, &AlwaysAlive)
+            .unwrap();
+        assert!(outcome.forward);
+        assert_eq!(
+            event.last_prompt_at.as_deref(),
+            Some("2026-12-29T12:15:00Z")
+        );
+        assert!(
+            outcome
+                .retired
+                .problems
+                .iter()
+                .any(|p| p.contains("failed to parse prompt-time metadata")),
+            "expected problem to be surfaced: {:?}",
+            outcome.retired.problems
+        );
+
+        // Reset removes prompt-times.json so subsequent reads start clean.
+        let reset = store.reset(&AlwaysAlive).unwrap();
+        assert_eq!(reset.problems, Vec::<String>::new());
+        assert!(!store.prompt_times_path.exists());
+        assert_eq!(store.parse_problems().unwrap(), Vec::<String>::new());
+
+        // Oversized prompt-times.json is also rejected cleanly.
+        let oversized = vec![b' '; usize::try_from(MAX_PROMPT_TIMES_BYTES + 1).unwrap()];
+        fs::write(&store.prompt_times_path, oversized).unwrap();
+        assert!(read_prompt_times(&store.prompt_times_path).is_err());
+
+        // Symlinked prompt-times.json is rejected cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            fs::remove_file(&store.prompt_times_path).unwrap();
+            let target = dir.0.join("elsewhere.json");
+            fs::write(&target, b"{}").unwrap();
+            symlink(&target, &store.prompt_times_path).unwrap();
+            assert!(read_prompt_times(&store.prompt_times_path).is_err());
+        }
+    }
+
+    #[test]
+    fn prompt_times_write_failure_invalidates_stale_entry_and_reports_invalidation_failure() {
+        let dir = TempDir::new("st-prompt-write-fail");
+        let store = StatusStore::open(&dir.0).unwrap();
+        let old_ts = Timestamp::parse("2026-12-29T12:00:00Z").unwrap();
+        let new_ts = Timestamp::parse("2026-12-29T12:30:00Z").unwrap();
+        let key = prompt_time_key(Agent::Codex, "conv-fail", None);
+
+        let mut old_map = PromptTimeMap::new();
+        old_map.insert(
+            key.clone(),
+            PromptTimeEntry {
+                prompt_at: old_ts,
+                updated_at: Timestamp::now(),
+            },
+        );
+        write_json_private(&store.prompt_times_path, &old_map).unwrap();
+        assert!(store.prompt_times_path.exists());
+
+        // When persisting a newer map fails, stale prompt-times.json is removed so a cold rebind
+        // starts unknown rather than recovering the stale timestamp.
+        let mut new_map = PromptTimeMap::new();
+        new_map.insert(
+            key,
+            PromptTimeEntry {
+                prompt_at: new_ts,
+                updated_at: Timestamp::now(),
+            },
+        );
+        let mut problems = Vec::new();
+        persist_prompt_times_with(
+            &store.prompt_times_path,
+            &new_map,
+            true,
+            |_, _| Err(io::Error::other("simulated disk full")),
+            &mut problems,
+        );
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("failed to write prompt-time metadata"));
+        assert!(!store.prompt_times_path.exists());
+
+        // A cold rebind for the same conversation now sees unknown (None), not stale old_ts.
+        let details = Details::default();
+        let mut resumed = root_event("conv-fail", 91);
+        resumed.agent = Agent::Codex;
+        resumed.event = "SessionStart".into();
+        resumed.phase = Phase::Idle;
+        resumed.observed_at = "2026-12-29T12:35:00Z".into();
+        let resume_signals = IngestSignals {
+            context: SessionContext::Selected,
+            claim: ChildClaim::Root,
+            child: ChildEvent {
+                event: "SessionStart",
+                mapped: Phase::Idle,
+                running: true,
+                awaiting_user: false,
+            },
+            awaiting_user_tool_use_id: None,
+            resolves_user_wait: UserWaitResolution::None,
+            clears_children: false,
+            details: &details,
+            traits: EventTraits::default(),
+        };
+        let outcome = store
+            .ingest_session(&mut resumed, &resume_signals, &AlwaysAlive)
+            .unwrap();
+        assert!(outcome.forward);
+        assert_eq!(resumed.last_prompt_at, None);
+
+        // When invalidation itself also fails, both the write and invalidation failures are reported.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let locked_dir = dir.0.join("readonly");
+            fs::create_dir_all(&locked_dir).unwrap();
+            let locked_path = locked_dir.join("prompt-times.json");
+            write_json_private(&locked_path, &old_map).unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+            let mut both_problems = Vec::new();
+            persist_prompt_times_with(
+                &locked_path,
+                &new_map,
+                true,
+                write_json_private,
+                &mut both_problems,
+            );
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert!(
+                both_problems
+                    .iter()
+                    .any(|p| p.contains("failed to write prompt-time metadata")),
+                "expected write problem: {both_problems:?}"
+            );
+            assert!(
+                both_problems
+                    .iter()
+                    .any(|p| p.contains("failed to invalidate stale prompt-time metadata")),
+                "expected invalidation problem: {both_problems:?}"
+            );
+        }
     }
 }

@@ -102,8 +102,11 @@ prompt reports `working`. The hook installer registers `Interrupt` when it
 detects Claude Code 2.1.335 or later on `PATH`. Escape then settles the session
 to `idle`. Earlier versions settle on a later lifecycle event.
 For example, Codex `Interrupt` keeps the binding live and sets
-it idle; `request_user_input` also maps to idle for its own binding, though child tracking (see
-[child agents](status-lifecycle.md#child-agents)) treats it as that child waiting on the user.
+it idle; `request_user_input` also maps to idle for its own binding while latching
+`awaitingUser: true` on the root until resolved (see
+[session details](status-lifecycle.md#session-details)), though child tracking (see
+[child agents](status-lifecycle.md#child-agents)) treats it as that child waiting on the user
+without setting `awaitingUser`.
 Codex's `SubagentStart`/`SubagentStop` map to working/idle like any other event, but only ever
 have a visible effect through a root's tracked children — a subagent event with no known root
 starts a parallel binding that tracks that one child, so it still reports working, then idle. Claude's `Stop` stays `working` instead of

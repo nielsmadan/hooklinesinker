@@ -827,6 +827,8 @@ pub(crate) fn finish_normalize(
         phase: prepared.phase,
         running: prepared.running,
         observed_at: now_rfc3339(),
+        last_prompt_at: None,
+        awaiting_user: false,
         revision: None,
         session: SessionIdentity {
             id: prepared.session_id,

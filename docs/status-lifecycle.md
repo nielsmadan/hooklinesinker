@@ -339,6 +339,38 @@ ledger lock, using the merge rules in [`details.rs`](../src/details.rs), and eve
   changing phase; OpenCode 1.x, Kilo, and Antigravity do not increment the count. It starts at 0
   for a new binding, including after `/clear`. Held stops, child events, and annotations never
   count a turn. Records from older binaries read as 0.
+- **`lastPromptAt`** records the RFC 3339 UTC-second timestamp of the most recent observed root
+  prompt event for Claude (`UserPromptSubmit`), Codex (`UserPromptSubmit`), and Pi (`agent_start`,
+  compatible with existing Pi adapters). Other harnesses and legacy records omit it. Non-prompt
+  events, child events, and turn counters never fabricate a timestamp, and a new or forked native
+  session ID starts unknown. Because native captures and adapter payloads can lack a reliable
+  human-versus-automatic distinction, indistinguishable automated turns also update `lastPromptAt`
+  conservatively. When updates race or arrive out of order, the newest timestamp wins. To survive
+  unrelated hooks, daemon restarts (new process generation / `bindingId`), and sweeps between the
+  old and resumed binding, Hooklinesinker persists a bounded private (`0600`) index at
+  `prompt-times.json` under the state root, keyed by a SHA-256 digest of
+  `(agent, session.id, remote_host)` with a 512-entry cap and 30-day TTL. Unrelated events on an
+  already-prompted live binding perform no extra reads or writes to `prompt-times.json`. Corrupt,
+  oversized, symlinked, or unreadable metadata degrades to unknown (`lastPromptAt` omitted) while
+  recording a health/parse problem without failing ingest; if persisting a newer prompt fails, the
+  stale `prompt-times.json` file is removed (and any failure to remove it is reported) so a later
+  cold rebind falls back to unknown rather than a known-stale time. Consumers that treat an unknown
+  `lastPromptAt` as ineligible stay safe across upgrades, resets, expiry, and unreadable metadata;
+  because a failed invalidation is reported as a metadata health problem, consumers should treat
+  reported `problems` as a reason to defer consequential action.
+- **`awaitingUser`** latches `true` on a root Codex `PreToolUse` with
+  `tool_name="request_user_input"`. That `PreToolUse` event maps to `idle`, though the current
+  `phase` can change on an unrelated event while `awaitingUser` stays `true`. Child
+  `request_user_input` events continue to map to `permission` on the root without setting
+  `awaitingUser`. The marker persists across unrelated root or child events (including `Stop`,
+  unrelated tool callbacks, and mid-turn `compact` `SessionStart`) and polling. It clears (and is
+  omitted on the wire) on a matching root `PostToolUse` with `tool_name="request_user_input"`
+  (matched by native `tool_use_id` when available, so an older, different, or missing-ID
+  `PostToolUse` cannot clear a newer ID-tracked wait), root `Interrupt`, root `UserPromptSubmit`,
+  non-compact `SessionStart`, or an ended, retired, or swept binding. Limitation: if Codex cancels
+  or abandons a question without emitting a matching `PostToolUse`, `Interrupt`,
+  `UserPromptSubmit`, or `SessionEnd`, `awaitingUser` remains conservatively latched until one of
+  those events or process exit.
 
 Some events only annotate a session. They are recorded but not forwarded, so a model switch or similar refresh adds no delivery and cannot change a phase: the stored record
 takes their details and keeps its phase, hold, children and retirement state, and the values
@@ -353,7 +385,7 @@ refresh with nothing to change, or for a binding with no live record, sends noth
 
 ## Reset
 
-`sessions reset` removes status records under the ledger lock. On success it clears live,
+`sessions reset` removes status records and `prompt-times.json` under the ledger lock. On success it clears live,
 dead, retired and unreadable records, while keeping the revision clock, consumer registrations,
 the health log, hooks and installed binaries. If reset can’t assign a revision to a dead
 binding it needs to announce, it leaves that record for a later retry. The result reports the
