@@ -1,7 +1,6 @@
-// Executes the bundled agent adapters (adapters/*.ts) against a stubbed host and a fake
-// hooklinesinker binary, then prints what each adapter tried to ingest.
+// Runs copies of the installed TypeScript adapters against stub hosts and a recording executable.
 //
-//   node --experimental-strip-types adapters_harness.mjs <repo-root> <workdir>
+//   HLS_TEST_BINARY=<binary> node --experimental-strip-types adapters_harness.mjs <repo-root> <workdir>
 //
 // Every scenario runs in this one process, sequentially. That is deliberate: the adapters kill
 // a hook that outlives HOOK_TIMEOUT_MS, so a scenario racing a dozen sibling node boots would
@@ -17,8 +16,9 @@ import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const [repoRoot, workdir] = process.argv.slice(2);
-if (!repoRoot || !workdir) {
-  throw new Error("usage: adapters_harness.mjs <repo-root> <workdir>");
+const testBinary = process.env.HLS_TEST_BINARY;
+if (!repoRoot || !workdir || !testBinary) {
+  throw new Error("usage: HLS_TEST_BINARY=<binary> adapters_harness.mjs <repo-root> <workdir>");
 }
 
 const PI_ADAPTER = join(repoRoot, "adapters/pi-hooklinesinker.ts");
@@ -27,7 +27,6 @@ const OPENCODE_ADAPTER = join(repoRoot, "adapters/opencode-hooklinesinker.ts");
 // The shipped budget stays pinned by a Rust test; scenarios that are not timing the budget
 // only need it to be far larger than any spawn.
 const RELAXED_HOOK_TIMEOUT_MS = 60000;
-const BIN_EXPRESSION = 'join(homedir(), "__HOOKLINESINKER_BIN__")';
 const HOME_RELATIVE_SUFFIX = ":home-relative";
 
 // Keep every pi scenario's session_start scan off the developer's real pi-subagents temp root.
@@ -49,6 +48,47 @@ function recorderTail(scenario) {
   return "exit 0";
 }
 
+function fixtureCli(env, ...args) {
+  const result = spawnSync(testBinary, args, { env, encoding: "utf8" });
+  if (result.status !== 0) {
+    throw new Error(`hooklinesinker ${args.join(" ")}: ${result.error ?? result.stderr}`);
+  }
+  return result.stdout;
+}
+
+function installAdapters(dir, agents) {
+  const config = join(dir, "config");
+  const data = join(dir, "data");
+  const env = {
+    PATH: process.env.PATH,
+    HOME: dir,
+    XDG_CONFIG_HOME: config,
+    XDG_DATA_HOME: data,
+    XDG_STATE_HOME: join(dir, "state"),
+  };
+  const binary = join(data, "hooklinesinker", "bin", "hooklinesinker");
+  const declaration = `const HOOKLINESINKER_BIN: string = ${JSON.stringify(binary)};`;
+  const paths = {
+    pi: join(dir, ".pi", "agent", "extensions", "hooklinesinker-pi.ts"),
+    opencode: join(config, "opencode", "plugins", "hooklinesinker-opencode.ts"),
+    kilo: join(config, "kilo", "plugins", "hooklinesinker-kilo.ts"),
+  };
+
+  fixtureCli(env, "install", "--consumer", "adapter-test");
+  const adapters = Object.fromEntries(agents.map((agent) => {
+    fixtureCli(env, "hooks", "install", "--agent", agent);
+    const path = paths[agent];
+    const source = readFileSync(path, "utf8");
+    if (!source.includes(declaration)) {
+      throw new Error(`${path} does not name the fixture executable`);
+    }
+    return [agent, { path, source }];
+  }));
+  return { adapters, binary, declaration, env };
+}
+
+const sharedInstallation = installAdapters(join(workdir, "installed adapters"), ["pi", "opencode", "kilo"]);
+
 /// Stages a scenario: a fake binary that records its argv and stdin, and a copy of the adapter
 /// pointed at it. A scenario suffixed with ":hang" gets a binary that records and then blocks,
 /// so the adapter's own timeout and kill are what have to end the call; ":stubborn" also ignores
@@ -58,7 +98,6 @@ function stage(assetPath, scenario) {
   mkdirSync(dir, { recursive: true });
   const recordLog = join(dir, "invocations.jsonl");
   const pidLog = join(dir, "pids.txt");
-  const binPath = join(dir, "fake-hooklinesinker");
   const gate = scenario === "opencode2:burst" ? join(dir, "release") : undefined;
   const block = gate && `if [[ "$*" == *session.status.busy* ]]; then
   touch ${JSON.stringify(gate + ".ready")}
@@ -75,44 +114,32 @@ for arg in "$@"; do args="$args\${args:+,}\\"$arg\\""; done
 printf '{"args":[%s],"stdin":%s}\\n' "$args" "\${stdin:-null}" >> ${JSON.stringify(recordLog)}
 ${block ?? recorderTail(scenario)}
 `;
-  writeFileSync(binPath, recorder);
-  chmodSync(binPath, 0o755);
-
-  // The adapters carry an expression the installer rewrites; do the same substitution here so
-  // the shipped asset is exercised verbatim apart from the binary expression. A home-relative
-  // scenario resolves the binary through `homedir()` with HOME pointed at the scenario dir.
-  let source = readFileSync(assetPath, "utf8");
-  if (assetPath === OPENCODE_ADAPTER) {
-    const agent = scenario.startsWith("kilo:") ? "kilo" : "opencode";
-    const env = { ...process.env, HOME: dir, XDG_CONFIG_HOME: join(dir, "config"),
-      XDG_DATA_HOME: join(dir, "data"), XDG_STATE_HOME: join(dir, "state"),
-      OPENCODE_CONFIG_DIR: join(dir, "config", "opencode"), KILO_CONFIG_DIR: join(dir, "config", "kilo") };
-    for (const key of ["CLAUDE_CONFIG_DIR", "CODEX_HOME", "PI_CODING_AGENT_DIR", "QWEN_HOME", "KIMI_CODE_HOME", "GOOSE_PATH_ROOT", "COPILOT_HOME"]) delete env[key];
-    const installed = spawnSync(process.env.HLS_TEST_BINARY, ["install", "--consumer", "adapter-test"], { env, encoding: "utf8" });
-    if (installed.status !== 0) throw new Error(installed.stderr);
-    const hooks = spawnSync(process.env.HLS_TEST_BINARY, ["hooks", "install", "--agent", agent], { env, encoding: "utf8" });
-    if (hooks.status !== 0) throw new Error(hooks.stderr);
-    const installedPath = join(dir, "config", agent, "plugins", `hooklinesinker-${agent}.ts`);
-    source = readFileSync(installedPath, "utf8");
-    const installedBinary = JSON.parse(source.match(/^const HOOKLINESINKER_BIN: string = (.+);$/m)[1]);
-    if (scenario.endsWith(HOME_RELATIVE_SUFFIX)) {
-      source = source.replace(JSON.stringify(installedBinary), `join(homedir(), ${JSON.stringify(relative(dir, installedBinary))})`);
-      source = source.replace('import { spawn } from "node:child_process";', 'import { spawn } from "node:child_process";\nimport { homedir } from "node:os";\nimport { join } from "node:path";');
-      writeFileSync(installedPath, source);
-      const status = spawnSync(process.env.HLS_TEST_BINARY, ["hooks", "status", "--agent", agent, "--json"], { env, encoding: "utf8" });
-      if (status.status !== 0 || JSON.parse(status.stdout).state !== "installed") throw new Error(`home-relative status: ${status.stdout} ${status.stderr}`);
-    }
-    writeFileSync(installedBinary, recorder);
-    chmodSync(installedBinary, 0o755);
-  } else if (!source.includes(BIN_EXPRESSION)) {
-    throw new Error(`${assetPath} has no ${BIN_EXPRESSION} expression`);
-  }
+  const agent = assetPath === PI_ADAPTER ? "pi" : scenario.startsWith("kilo:") ? "kilo" : "opencode";
   const home = scenario.endsWith(HOME_RELATIVE_SUFFIX) ? dir : undefined;
+  const installation = home === undefined ? sharedInstallation : installAdapters(home, [agent]);
+  const { path, source } = installation.adapters[agent];
+  const binPath = home === undefined ? join(dir, "fake-hooklinesinker") : installation.binary;
   const binExpression =
     home === undefined
       ? JSON.stringify(binPath)
       : `join(homedir(), ${JSON.stringify(relative(home, binPath))})`;
-  let staged = source.replaceAll(BIN_EXPRESSION, binExpression);
+  let staged = source.replace(
+    installation.declaration,
+    () => `const HOOKLINESINKER_BIN: string = ${binExpression};`,
+  );
+
+  if (home !== undefined) {
+    if (agent === "pi") {
+      staged = staged.replace('import { tmpdir } from "node:os";', 'import { homedir, tmpdir } from "node:os";');
+    } else {
+      staged = staged.replace('import { spawn } from "node:child_process";', 'import { spawn } from "node:child_process";\nimport { homedir } from "node:os";\nimport { join } from "node:path";');
+    }
+    writeFileSync(path, staged);
+    const status = fixtureCli(installation.env, "hooks", "status", "--agent", agent, "--json");
+    if (JSON.parse(status).state !== "installed") throw new Error(`home-relative status: ${status}`);
+  }
+  writeFileSync(binPath, recorder);
+  chmodSync(binPath, 0o755);
 
   // Other lifecycle fixtures relax deadlines to avoid load-dependent dropped spawns.
   if (!usesProductionBudget(scenario)) {
