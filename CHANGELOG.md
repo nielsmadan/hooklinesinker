@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.10.0 - 2026-12-29
+
+### Features
+
+- Report lastPromptAt and Codex root awaitingUser on status events (#58)
+- Report Claude background work and scheduled wakeups on status events (#59)
+
+### Fixes
+
+- Honor CLAUDE_CONFIG_DIR for Claude hooks (#52)
+- Preserve symlinked agent configuration and adapter files (#55)
+- Bound the OpenCode burst test recorder wait (#56)
+- Budget ingest environment probes and narrow process lookups (#57)
+- Remember the declared executable owner (#51)
+
 ## 1.9.1 - 2026-12-28
 
 ### Fixes
