@@ -890,38 +890,55 @@ fn stdin_one_byte_over_the_cap_is_rejected() {
 
 #[test]
 fn concurrent_record_writes_all_land() {
-    let store = std::sync::Arc::new(store());
+    let store = Arc::new(store());
+    let workers = 16usize;
+    let barrier = Arc::new(std::sync::Barrier::new(workers));
     let mut handles = Vec::new();
-    for i in 0..16u32 {
-        let store = store.clone();
+    for i in 0..workers {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let pid = 100 + u32::try_from(i).unwrap();
         handles.push(std::thread::spawn(move || {
-            for _ in 0..10 {
-                store.record(&status("same-session", 100 + i, 10)).unwrap();
+            let mut result = Ok(());
+            for _ in 0..4 {
+                barrier.wait();
+                if result.is_ok() {
+                    result = store.record(&status("same-session", pid, 10));
+                }
             }
+            result
         }));
     }
     for handle in handles {
-        handle.join().unwrap();
+        handle.join().unwrap().unwrap();
     }
     assert_eq!(store.running(&all_alive()).unwrap().len(), 16);
 }
 
 #[test]
 fn concurrent_writes_to_the_same_binding_never_produce_a_torn_file() {
-    let store = std::sync::Arc::new(store());
+    let store = Arc::new(store());
+    let workers = 8usize;
+    let barrier = Arc::new(std::sync::Barrier::new(workers));
     let mut handles = Vec::new();
-    for i in 0..8u32 {
-        let store = store.clone();
+    for i in 0..workers {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
-            for _ in 0..25 {
-                let mut event = status(&format!("session-{i}"), 900, 90);
-                event.binding_id = test_binding_id("shared-binding");
-                store.record(&event).unwrap();
+            let mut result = Ok(());
+            for _ in 0..8 {
+                barrier.wait();
+                if result.is_ok() {
+                    let mut event = status(&format!("session-{i}"), 900, 90);
+                    event.binding_id = test_binding_id("shared-binding");
+                    result = store.record(&event);
+                }
             }
+            result
         }));
     }
     for handle in handles {
-        handle.join().unwrap();
+        handle.join().unwrap().unwrap();
     }
     assert_eq!(store.running(&all_alive()).unwrap().len(), 1);
 }
