@@ -2,7 +2,7 @@ use crate::agents::{HookTarget, profile};
 #[cfg(test)]
 use crate::events::native_event_specs;
 use crate::events::{EventSpec, subscribed_event_specs};
-use crate::install::SemVer;
+use crate::install::{MAX_SYMLINK_HOPS, SemVer};
 use crate::persistence::{LockGuard, write_preserving_atomic_if_unchanged, write_private_atomic};
 use crate::processes::wait_with_deadline;
 use crate::protocol::{Agent, Capability};
@@ -219,6 +219,39 @@ impl HookManager {
 
     pub(crate) fn install(&self, agent: Agent) -> io::Result<HookStatus> {
         let backend = self.backend(agent);
+        if let Some(info) = inspect_symlink(backend.path())? {
+            if info.dangling {
+                return Err(symlink_install_error(backend.path(), &info));
+            }
+            let current = self.status(agent)?;
+            return match current.state {
+                HookState::Unsupported => Ok(current),
+                HookState::Installed => {
+                    check_existing_parent_dir_safe(backend.path())?;
+                    if let HookBackend::TypeScript { path, .. } = &backend
+                        && is_group_or_world_writable(path)?
+                    {
+                        return Err(symlink_install_error(path, &info));
+                    }
+                    if let HookBackend::Json { path, location } = &backend
+                        && json_has_legacy_handlers(path, *location)?
+                    {
+                        return Err(symlink_install_error(path, &info));
+                    }
+                    cleanup_legacy_adapter_if_needed(&backend)?;
+                    Ok(current)
+                }
+                HookState::Drifted => {
+                    if let HookBackend::TypeScript { path, .. } = &backend
+                        && let Some(status) = unsupported_typescript_protocol(agent, path)?
+                    {
+                        return Ok(status);
+                    }
+                    Err(symlink_install_error(backend.path(), &info))
+                }
+                HookState::Missing => Err(symlink_install_error(backend.path(), &info)),
+            };
+        }
         ensure_safe_parent_dir(backend.path())?;
         let _guard = LockGuard::acquire_for(backend.path())?;
         let events = subscribed_event_specs(agent, Capability::ALL);
@@ -275,14 +308,31 @@ impl HookManager {
 
     pub(crate) fn uninstall(&self, agent: Agent) -> io::Result<HookStatus> {
         let backend = self.backend(agent);
-        let has_target = path_exists_lstat(backend.path())?
-            || backend
-                .legacy_path()
-                .map(path_exists_lstat)
-                .transpose()?
-                .unwrap_or(false);
-        if !has_target {
+        if !path_exists_lstat(backend.path())? {
+            cleanup_legacy_adapter_if_needed(&backend)?;
             return self.status(agent);
+        }
+        if let Some(info) = inspect_symlink(backend.path())? {
+            if info.dangling {
+                cleanup_legacy_adapter_if_needed(&backend)?;
+                return self.status(agent);
+            }
+            let current = self.status(agent)?;
+            return match current.state {
+                HookState::Unsupported => Ok(current),
+                HookState::Installed | HookState::Drifted => {
+                    Err(symlink_uninstall_error(backend.path(), &info))
+                }
+                HookState::Missing => {
+                    if let HookBackend::Json { path, location } = &backend
+                        && json_has_legacy_handlers(path, *location)?
+                    {
+                        return Err(symlink_uninstall_error(path, &info));
+                    }
+                    cleanup_legacy_adapter_if_needed(&backend)?;
+                    Ok(current)
+                }
+            };
         }
         let _guard = LockGuard::acquire_for(backend.path())?;
         let events = subscribed_event_specs(agent, Capability::ALL);
@@ -487,6 +537,201 @@ fn path_exists_lstat(path: &Path) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+struct SymlinkInfo {
+    target: PathBuf,
+    dangling: bool,
+}
+
+fn inspect_symlink(path: &Path) -> io::Result<Option<SymlinkInfo>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_symlink() {
+        return Ok(None);
+    }
+    let target = resolve_symlink_target(path)?;
+    let dangling = match fs::metadata(path) {
+        Ok(_) => false,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+        Err(e) => return Err(e),
+    };
+    Ok(Some(SymlinkInfo { target, dangling }))
+}
+
+fn resolve_symlink_target(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    let mut visited = HashSet::new();
+    visited.insert(current.clone());
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let target = fs::read_link(&current)?;
+        let next = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map_or_else(|| target.clone(), |parent| parent.join(&target))
+        };
+        match fs::symlink_metadata(&next) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if !visited.insert(next.clone()) {
+                    return Err(symlink_loop_error(path));
+                }
+                current = next;
+            }
+            _ => return Ok(next),
+        }
+    }
+    Err(symlink_loop_error(path))
+}
+
+fn symlink_loop_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{} is a symlink loop or exceeds {MAX_SYMLINK_HOPS} hops; refusing to modify it",
+            path.display()
+        ),
+    )
+}
+
+fn symlink_install_error(path: &Path, info: &SymlinkInfo) -> io::Error {
+    let message = if info.dangling {
+        format!(
+            "{} is a dangling symlink to {}; refusing to replace it — update or repair the managed source and reapply through your dotfile manager",
+            path.display(),
+            info.target.display()
+        )
+    } else {
+        format!(
+            "{} is a symlink to {}; refusing to modify it — update the managed source and reapply through your dotfile manager",
+            path.display(),
+            info.target.display()
+        )
+    };
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
+fn symlink_write_error(path: &Path, info: &SymlinkInfo) -> io::Error {
+    let message = if info.dangling {
+        format!(
+            "{} is a dangling symlink to {}; refusing to replace it — update or repair the managed source and reapply through your dotfile manager",
+            path.display(),
+            info.target.display()
+        )
+    } else {
+        format!(
+            "{} is a symlink to {}; refusing to modify it — update the managed source and reapply through your dotfile manager",
+            path.display(),
+            info.target.display()
+        )
+    };
+    io::Error::new(io::ErrorKind::Unsupported, message)
+}
+
+fn symlink_uninstall_error(path: &Path, info: &SymlinkInfo) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{} is a symlink to {}; refusing to modify it while hooks remain — remove the hooks in the managed source and reapply through your dotfile manager",
+            path.display(),
+            info.target.display()
+        ),
+    )
+}
+
+fn symlink_legacy_error(path: &Path, info: &SymlinkInfo) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "{} is a symlink to {}; refusing to remove legacy adapter — remove it in the managed source and reapply through your dotfile manager",
+            path.display(),
+            info.target.display()
+        ),
+    )
+}
+
+fn cleanup_legacy_adapter_if_needed(backend: &HookBackend) -> io::Result<()> {
+    let Some(legacy_path) = backend.legacy_path() else {
+        return Ok(());
+    };
+    if let Some(info) = inspect_symlink(legacy_path)? {
+        if !info.dangling && is_recognized_legacy_adapter(legacy_path)? {
+            return Err(symlink_legacy_error(legacy_path, &info));
+        }
+        return Ok(());
+    }
+    if is_recognized_legacy_adapter(legacy_path)? {
+        let _guard = LockGuard::acquire_for(backend.path())?;
+        remove_legacy_generated_file(legacy_path)?;
+    }
+    Ok(())
+}
+
+fn check_legacy_symlink_blocker(legacy_path: Option<&Path>) -> io::Result<()> {
+    let Some(legacy_path) = legacy_path else {
+        return Ok(());
+    };
+    if let Some(info) = inspect_symlink(legacy_path)?
+        && !info.dangling
+        && is_recognized_legacy_adapter(legacy_path)?
+    {
+        return Err(symlink_legacy_error(legacy_path, &info));
+    }
+    Ok(())
+}
+
+fn unsupported_typescript_protocol(agent: Agent, path: &Path) -> io::Result<Option<HookStatus>> {
+    let bytes = fs::read(path)?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(Some(empty_status(
+            agent,
+            HookState::Unsupported,
+            path,
+            Some("the file is not valid UTF-8"),
+        )));
+    };
+    if file_protocol(&text) != Some(crate::protocol::PROTOCOL_VERSION) {
+        return Ok(Some(empty_status(
+            agent,
+            HookState::Unsupported,
+            path,
+            Some("the file was generated for a different protocol version"),
+        )));
+    }
+    Ok(None)
+}
+
+fn json_has_legacy_handlers(path: &Path, location: HooksLocation) -> io::Result<bool> {
+    let Some(root) = read_json_root(path)? else {
+        return Ok(false);
+    };
+    let hooks = match location {
+        HooksLocation::Nested(key) => match root.get(key) {
+            Some(Value::Object(map)) => map,
+            _ => return Ok(false),
+        },
+        HooksLocation::TopLevel => &root,
+    };
+    Ok(hooks.values().any(|value| {
+        value.as_array().is_some_and(|groups| {
+            groups.iter().any(|group| {
+                group
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_some_and(|handlers| {
+                        handlers
+                            .iter()
+                            .filter_map(handler_command)
+                            .any(is_legacy_command)
+                    })
+            })
+        })
+    }))
 }
 
 // A home-relative spelling of the active binary is as installed as the absolute one where
@@ -945,26 +1190,13 @@ impl TypeScriptHooks<'_> {
                 return Ok(current);
             }
             HookState::Drifted => {
-                let bytes = fs::read(path)?;
-                let Ok(text) = String::from_utf8(bytes) else {
-                    return Ok(empty_status(
-                        agent,
-                        HookState::Unsupported,
-                        path,
-                        Some("the file is not valid UTF-8"),
-                    ));
-                };
-                if file_protocol(&text) != Some(crate::protocol::PROTOCOL_VERSION) {
-                    return Ok(empty_status(
-                        agent,
-                        HookState::Unsupported,
-                        path,
-                        Some("the file was generated for a different protocol version"),
-                    ));
+                if let Some(status) = unsupported_typescript_protocol(agent, path)? {
+                    return Ok(status);
                 }
             }
             _ => {}
         }
+        check_legacy_symlink_blocker(legacy_path)?;
         let contents = self.generated_content(template);
         write_generated_file(path, &contents)?;
         if let Some(legacy_path) = legacy_path {
@@ -1000,6 +1232,9 @@ impl TypeScriptHooks<'_> {
                     ));
                 };
                 if file_protocol(&text) == Some(crate::protocol::PROTOCOL_VERSION) {
+                    if let Some(info) = inspect_symlink(path)? {
+                        return Err(symlink_uninstall_error(path, &info));
+                    }
                     fs::remove_file(path)?;
                     if let Some(legacy_path) = legacy_path {
                         remove_legacy_generated_file(legacy_path)?;
@@ -1377,11 +1612,17 @@ fn parse_json_root(path: &Path, bytes: &[u8]) -> io::Result<Map<String, Value>> 
 }
 
 fn write_agent_config(path: &Path, expected: Option<&[u8]>, bytes: &[u8]) -> io::Result<()> {
+    if let Some(info) = inspect_symlink(path)? {
+        return Err(symlink_write_error(path, &info));
+    }
     ensure_safe_parent_dir(path)?;
     write_preserving_atomic_if_unchanged(path, expected, bytes)
 }
 
 fn write_generated_file(path: &Path, contents: &str) -> io::Result<()> {
+    if let Some(info) = inspect_symlink(path)? {
+        return Err(symlink_install_error(path, &info));
+    }
     ensure_safe_parent_dir(path)?;
     write_private_atomic(path, contents.as_bytes())
 }
@@ -1390,6 +1631,33 @@ fn ensure_safe_parent_dir(path: &Path) -> io::Result<()> {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .map_or(Ok(()), ensure_safe_config_dir)
+}
+
+fn check_existing_parent_dir_safe(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let mode = fs::metadata(parent)?.permissions().mode();
+            if mode & 0o022 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing to write hooks in writable directory {}",
+                        parent.display()
+                    ),
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
 }
 
 fn is_group_or_world_writable(path: &Path) -> io::Result<bool> {
@@ -1451,18 +1719,27 @@ fn ensure_safe_config_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_legacy_generated_file(path: &Path) -> io::Result<()> {
+fn is_recognized_legacy_adapter(path: &Path) -> io::Result<bool> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
     let Ok(text) = String::from_utf8(bytes) else {
-        return Ok(());
+        return Ok(false);
     };
-    let recognized = text.starts_with("// Juggler plugin for OpenCode\n")
-        || text.starts_with("// Juggler extension for Pi ");
-    if recognized {
+    Ok(text.starts_with("// Juggler plugin for OpenCode\n")
+        || text.starts_with("// Juggler extension for Pi "))
+}
+
+fn remove_legacy_generated_file(path: &Path) -> io::Result<()> {
+    if let Some(info) = inspect_symlink(path)? {
+        if !info.dangling && is_recognized_legacy_adapter(path)? {
+            return Err(symlink_legacy_error(path, &info));
+        }
+        return Ok(());
+    }
+    if is_recognized_legacy_adapter(path)? {
         fs::remove_file(path)?;
     }
     Ok(())
@@ -3673,6 +3950,515 @@ mod tests {
             );
             assert_eq!(stop[1]["hooks"][0]["command"], canonical);
         }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_symlinks_needing_changes_refuse_and_preserve_links() {
+        use std::os::unix::fs::symlink;
+
+        let (hooks, base) = manager();
+        let source_dir = base.join("managed");
+        fs::create_dir_all(&source_dir).unwrap();
+
+        let claude_source = source_dir.join("claude-settings.json");
+        let claude_initial = r#"{"theme":"dark"}"#;
+        fs::write(&claude_source, claude_initial).unwrap();
+        let claude_link = config_path(&hooks, Agent::Claude);
+        fs::create_dir_all(claude_link.parent().unwrap()).unwrap();
+        symlink(&claude_source, &claude_link).unwrap();
+
+        let kimi_source = source_dir.join("kimi-config.toml");
+        let kimi_initial = "model = \"k2\"\n";
+        fs::write(&kimi_source, kimi_initial).unwrap();
+        let kimi_link = config_path(&hooks, Agent::Kimi);
+        fs::create_dir_all(kimi_link.parent().unwrap()).unwrap();
+        symlink(&kimi_source, &kimi_link).unwrap();
+
+        let pi_source = source_dir.join("hooklinesinker-pi.ts");
+        let pi_drifted = format!("{MARKER_PREFIX}1\n// stale adapter\n");
+        fs::write(&pi_source, &pi_drifted).unwrap();
+        let pi_link = config_path(&hooks, Agent::Pi);
+        fs::create_dir_all(pi_link.parent().unwrap()).unwrap();
+        symlink(&pi_source, &pi_link).unwrap();
+
+        assert_eq!(
+            hooks.status(Agent::Claude).unwrap().state,
+            HookState::Missing
+        );
+        assert_eq!(hooks.status(Agent::Kimi).unwrap().state, HookState::Missing);
+        assert_eq!(hooks.status(Agent::Pi).unwrap().state, HookState::Drifted);
+
+        for (agent, link, source, expected_content) in [
+            (Agent::Claude, &claude_link, &claude_source, claude_initial),
+            (Agent::Kimi, &kimi_link, &kimi_source, kimi_initial),
+            (Agent::Pi, &pi_link, &pi_source, pi_drifted.as_str()),
+        ] {
+            let err = hooks.install(agent).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{agent:?}: {err}");
+            assert!(
+                err.to_string().contains(&source.display().to_string()),
+                "{agent:?} error should name target {}: {err}",
+                source.display()
+            );
+            assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_to_string(source).unwrap(), expected_content);
+        }
+
+        // Uninstall on hook-free live symlinks succeeds without replacing them.
+        assert_eq!(
+            hooks.uninstall(Agent::Claude).unwrap().state,
+            HookState::Missing
+        );
+        assert!(
+            fs::symlink_metadata(&claude_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&claude_source).unwrap(), claude_initial);
+
+        assert_eq!(
+            hooks.uninstall(Agent::Kimi).unwrap().state,
+            HookState::Missing
+        );
+        assert!(
+            fs::symlink_metadata(&kimi_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&kimi_source).unwrap(), kimi_initial);
+
+        // Uninstall on drifted Pi symlink refuses and preserves link + target.
+        let pi_uninstall_err = hooks.uninstall(Agent::Pi).unwrap_err();
+        assert_eq!(pi_uninstall_err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            pi_uninstall_err
+                .to_string()
+                .contains(&pi_source.display().to_string())
+        );
+        assert!(
+            fs::symlink_metadata(&pi_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&pi_source).unwrap(), pi_drifted);
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_live_symlinks_accept_install_from_readonly_parent_and_refuse_uninstall() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (hooks, base) = manager();
+        let (seed_manager, seed_base) = manager();
+        let seed_roots = HookRoots {
+            binary_path: hooks.roots.binary_path.clone(),
+            home: hooks.roots.home.clone(),
+            ..seed_manager.roots
+        };
+        let seed = HookManager::new(seed_roots);
+        let source_dir = base.join("managed");
+        fs::create_dir_all(&source_dir).unwrap();
+
+        let mut cases = Vec::new();
+        for (agent, filename) in [
+            (Agent::Claude, "claude-settings.json"),
+            (Agent::Kimi, "kimi-config.toml"),
+            (Agent::Pi, "hooklinesinker-pi.ts"),
+        ] {
+            seed.install(agent).unwrap();
+            let canonical = fs::read_to_string(config_path(&seed, agent)).unwrap();
+            let source = source_dir.join(filename);
+            fs::write(&source, &canonical).unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o444)).unwrap();
+
+            let link = config_path(&hooks, agent);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&source, &link).unwrap();
+            fs::set_permissions(link.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
+            cases.push((agent, link, source, canonical));
+        }
+
+        for (agent, link, source, expected) in &cases {
+            assert_eq!(hooks.status(*agent).unwrap().state, HookState::Installed);
+            assert_eq!(hooks.install(*agent).unwrap().state, HookState::Installed);
+            assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_to_string(source).unwrap(), *expected);
+
+            let uninstall_err = hooks.uninstall(*agent).unwrap_err();
+            assert_eq!(uninstall_err.kind(), io::ErrorKind::Unsupported);
+            assert!(
+                uninstall_err
+                    .to_string()
+                    .contains(&source.display().to_string()),
+                "{agent:?} uninstall error should name target {}: {uninstall_err}",
+                source.display()
+            );
+            assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_to_string(source).unwrap(), *expected);
+        }
+
+        for (_, link, source, _) in &cases {
+            fs::set_permissions(link.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(source, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        fs::remove_dir_all(seed_base).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinks_are_preserved_across_install_status_and_uninstall() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (manager, base) = manager();
+        let missing_dir = base.join("missing-targets");
+
+        for agent in [Agent::Claude, Agent::Kimi, Agent::Pi, Agent::Cursor] {
+            let link = config_path(&manager, agent);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let target = missing_dir.join(format!("{}.cfg", agent.as_str()));
+            symlink(&target, &link).unwrap();
+            fs::set_permissions(link.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
+
+            assert_eq!(manager.status(agent).unwrap().state, HookState::Missing);
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!target.exists());
+
+            let install_err = manager.install(agent).unwrap_err();
+            assert_eq!(install_err.kind(), io::ErrorKind::Unsupported);
+            assert!(
+                install_err
+                    .to_string()
+                    .contains(&target.display().to_string()),
+                "{agent:?} install error should name dangling target {}: {install_err}",
+                target.display()
+            );
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!target.exists());
+
+            assert_eq!(manager.uninstall(agent).unwrap().state, HookState::Missing);
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(!target.exists());
+
+            fs::set_permissions(link.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_legacy_adapters_and_json_legacy_handlers_are_preserved() {
+        use std::os::unix::fs::symlink;
+
+        let (hooks, base) = manager();
+        let source_dir = base.join("managed");
+        fs::create_dir_all(&source_dir).unwrap();
+
+        // Recognized legacy Pi adapter symlink blocks both install and uninstall before writing.
+        let pi_legacy_target = source_dir.join("juggler-pi.ts");
+        let pi_legacy_body = "// Juggler extension for Pi v1\n";
+        fs::write(&pi_legacy_target, pi_legacy_body).unwrap();
+        let pi_legacy_link = hooks.pi_legacy_path();
+        fs::create_dir_all(pi_legacy_link.parent().unwrap()).unwrap();
+        symlink(&pi_legacy_target, &pi_legacy_link).unwrap();
+
+        let install_err = hooks.install(Agent::Pi).unwrap_err();
+        assert_eq!(install_err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            install_err
+                .to_string()
+                .contains(&pi_legacy_target.display().to_string())
+        );
+        assert!(!hooks.pi_extension_path().exists());
+        assert!(
+            fs::symlink_metadata(&pi_legacy_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&pi_legacy_target).unwrap(),
+            pi_legacy_body
+        );
+
+        let uninstall_err = hooks.uninstall(Agent::Pi).unwrap_err();
+        assert_eq!(uninstall_err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            uninstall_err
+                .to_string()
+                .contains(&pi_legacy_target.display().to_string())
+        );
+        assert!(
+            fs::symlink_metadata(&pi_legacy_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&pi_legacy_target).unwrap(),
+            pi_legacy_body
+        );
+
+        // Dangling legacy OpenCode adapter symlink is left untouched.
+        let oc_legacy_link = hooks.opencode_legacy_path();
+        fs::create_dir_all(oc_legacy_link.parent().unwrap()).unwrap();
+        let oc_missing_target = source_dir.join("missing-juggler-opencode.ts");
+        symlink(&oc_missing_target, &oc_legacy_link).unwrap();
+
+        assert_eq!(
+            hooks.install(Agent::Opencode).unwrap().state,
+            HookState::Installed
+        );
+        assert!(
+            fs::symlink_metadata(&oc_legacy_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            hooks.uninstall(Agent::Opencode).unwrap().state,
+            HookState::Missing
+        );
+        assert!(
+            fs::symlink_metadata(&oc_legacy_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Chained relative symlink with legacy JSON handler refuses uninstall and names final target.
+        let claude_real = source_dir.join("real-claude.json");
+        let legacy_json = serde_json::json!({
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "~/.claude/hooks/juggler/notify.sh Stop"}]}]
+            }
+        });
+        fs::write(&claude_real, legacy_json.to_string()).unwrap();
+        let claude_hop = source_dir.join("hop-claude.json");
+        symlink("real-claude.json", &claude_hop).unwrap();
+        let claude_link = config_path(&hooks, Agent::Claude);
+        fs::create_dir_all(claude_link.parent().unwrap()).unwrap();
+        symlink(&claude_hop, &claude_link).unwrap();
+
+        let err = hooks.uninstall(Agent::Claude).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            err.to_string().contains(&claude_real.display().to_string()),
+            "expected final target {} in error: {err}",
+            claude_real.display()
+        );
+        assert!(
+            fs::symlink_metadata(&claude_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_edge_cases_cover_direct_antigravity_loops_modes_protocol_and_mixed_legacy() {
+        use std::os::unix::fs::symlink;
+
+        let (hooks, base) = manager();
+        let source_dir = base.join("managed");
+        fs::create_dir_all(&source_dir).unwrap();
+
+        // Live symlinks for Direct (Cursor) and Antigravity refuse writes and preserve targets.
+        for (agent, initial) in [
+            (Agent::Cursor, r#"{"version":1,"hooks":{}}"#),
+            (Agent::Antigravity, r#"{"foreign":{"Stop":[]}}"#),
+        ] {
+            let source = source_dir.join(format!("{}.json", agent.as_str()));
+            fs::write(&source, initial).unwrap();
+            let link = config_path(&hooks, agent);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&source, &link).unwrap();
+
+            let err = hooks.install(agent).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+            assert!(err.to_string().contains(&source.display().to_string()));
+            assert!(
+                fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), initial);
+        }
+
+        // Symlink loop refuses cleanly with Unsupported rather than raw ELOOP.
+        let loop_a = source_dir.join("loop-a.json");
+        let loop_b = source_dir.join("loop-b.json");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        let codex_link = config_path(&hooks, Agent::Codex);
+        fs::create_dir_all(codex_link.parent().unwrap()).unwrap();
+        symlink(&loop_a, &codex_link).unwrap();
+        let loop_err = hooks.install(Agent::Codex).unwrap_err();
+        assert_eq!(loop_err.kind(), io::ErrorKind::Unsupported);
+        assert!(loop_err.to_string().contains("symlink loop"));
+
+        // Different-protocol TypeScript symlink returns Unsupported on install without modifying.
+        let kilo_source = source_dir.join("kilo-v99.ts");
+        fs::write(
+            &kilo_source,
+            format!("{MARKER_PREFIX}99\nexport default {{}};\n"),
+        )
+        .unwrap();
+        let kilo_link = config_path(&hooks, Agent::Kilo);
+        fs::create_dir_all(kilo_link.parent().unwrap()).unwrap();
+        symlink(&kilo_source, &kilo_link).unwrap();
+        let proto_status = hooks.install(Agent::Kilo).unwrap();
+        assert_eq!(proto_status.state, HookState::Unsupported);
+        assert_eq!(
+            proto_status.reason,
+            Some("the file was generated for a different protocol version")
+        );
+        assert!(
+            fs::symlink_metadata(&kilo_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_mode_checks_legacy_mixing_and_canonical_json_legacy_refusals() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let (hooks, base) = manager();
+        let source_dir = base.join("managed");
+        fs::create_dir_all(&source_dir).unwrap();
+
+        // Matching TypeScript symlink with 0o666 target is refused on install; 0o777 parent is refused.
+        let (seed_manager, seed_base) = manager();
+        let seed = HookManager::new(HookRoots {
+            binary_path: hooks.roots.binary_path.clone(),
+            home: hooks.roots.home.clone(),
+            ..seed_manager.roots
+        });
+        seed.install(Agent::Pi).unwrap();
+        let pi_canonical = fs::read_to_string(config_path(&seed, Agent::Pi)).unwrap();
+        let pi_source = source_dir.join("pi-writable.ts");
+        fs::write(&pi_source, &pi_canonical).unwrap();
+        fs::set_permissions(&pi_source, fs::Permissions::from_mode(0o666)).unwrap();
+        let pi_link = config_path(&hooks, Agent::Pi);
+        fs::create_dir_all(pi_link.parent().unwrap()).unwrap();
+        symlink(&pi_source, &pi_link).unwrap();
+        let writable_target_err = hooks.install(Agent::Pi).unwrap_err();
+        assert_eq!(writable_target_err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            writable_target_err
+                .to_string()
+                .contains(&pi_source.display().to_string())
+        );
+
+        fs::set_permissions(&pi_source, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(pi_link.parent().unwrap(), fs::Permissions::from_mode(0o777)).unwrap();
+        let writable_dir_err = hooks.install(Agent::Pi).unwrap_err();
+        assert_eq!(writable_dir_err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            !pi_link
+                .parent()
+                .unwrap()
+                .join(".hooklinesinker-pi.ts.hooklinesinker.lock")
+                .exists()
+        );
+        fs::set_permissions(pi_link.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&pi_source, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Regular removable OpenCode adapter + recognized legacy symlink: uninstall removes the
+        // regular adapter and then refuses on the legacy symlink; foreign legacy symlink stays untouched.
+        hooks.install(Agent::Opencode).unwrap();
+        let oc_legacy_target = source_dir.join("legacy-oc.ts");
+        fs::write(&oc_legacy_target, "// Juggler plugin for OpenCode\n").unwrap();
+        let oc_legacy_link = hooks.opencode_legacy_path();
+        symlink(&oc_legacy_target, &oc_legacy_link).unwrap();
+        let oc_un_err = hooks.uninstall(Agent::Opencode).unwrap_err();
+        assert_eq!(oc_un_err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            oc_un_err
+                .to_string()
+                .contains(&oc_legacy_target.display().to_string())
+        );
+        assert!(!hooks.opencode_plugin_path().exists());
+        assert!(
+            fs::symlink_metadata(&oc_legacy_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Replace legacy target with foreign content: install and uninstall succeed, keeping symlink.
+        fs::write(&oc_legacy_target, "// unrelated foreign plugin\n").unwrap();
+        assert_eq!(
+            hooks.install(Agent::Opencode).unwrap().state,
+            HookState::Installed
+        );
+        assert_eq!(
+            hooks.uninstall(Agent::Opencode).unwrap().state,
+            HookState::Missing
+        );
+        assert!(
+            fs::symlink_metadata(&oc_legacy_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Live canonical JSON symlink with an extra legacy Juggler handler refuses install.
+        seed.install(Agent::Claude).unwrap();
+        let mut claude_doc: Value =
+            serde_json::from_slice(&fs::read(config_path(&seed, Agent::Claude)).unwrap()).unwrap();
+        claude_doc["hooks"]["Stop"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "hooks": [{"type": "command", "command": "~/.claude/hooks/juggler/notify.sh Stop"}]
+            }));
+        let claude_source = source_dir.join("claude-with-legacy.json");
+        fs::write(&claude_source, claude_doc.to_string()).unwrap();
+        let claude_link = config_path(&hooks, Agent::Claude);
+        fs::create_dir_all(claude_link.parent().unwrap()).unwrap();
+        symlink(&claude_source, &claude_link).unwrap();
+        let claude_err = hooks.install(Agent::Claude).unwrap_err();
+        assert_eq!(claude_err.kind(), io::ErrorKind::Unsupported);
+        assert!(
+            claude_err
+                .to_string()
+                .contains(&claude_source.display().to_string())
+        );
+
+        fs::remove_dir_all(seed_base).unwrap();
         fs::remove_dir_all(base).unwrap();
     }
 }
