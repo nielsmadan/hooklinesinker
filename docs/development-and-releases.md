@@ -50,8 +50,8 @@ adapters, whose host interfaces cover the methods they use and validate dynamic 
 
 [`tests/ts_adapters.rs`](../tests/ts_adapters.rs) drives the
 [Node harness](../tests/adapters_harness.mjs) against stub hosts and a recording executable.
-Those tests emit `SKIP` and pass if Node is missing or older than 22.6. A green Cargo run on
-such a machine does not verify adapter behavior; the development-tool requirement is higher.
+A normal Cargo run prints one `SKIP` notice if Node is missing or older than 22.6. Source-level
+checks still run in that case. Use Node 22.6 or newer to exercise the installed adapters.
 
 ## Codebase layout and adding an agent
 
