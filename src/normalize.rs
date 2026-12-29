@@ -363,15 +363,21 @@ fn invalid_native_event(detail: &str) -> io::Error {
     )
 }
 
-pub(crate) fn canonical_native_input(agent: Agent, event: &str, input: &str) -> io::Result<String> {
-    if !matches!(
+const fn needs_canonical_native(agent: Agent) -> bool {
+    matches!(
         agent,
         Agent::Devin | Agent::Goose | Agent::Copilot | Agent::Antigravity | Agent::Cursor
-    ) {
-        return Ok(input.to_string());
+    )
+}
+
+pub(crate) fn canonical_native_value(
+    agent: Agent,
+    event: &str,
+    mut native: serde_json::Value,
+) -> io::Result<serde_json::Value> {
+    if !needs_canonical_native(agent) {
+        return Ok(native);
     }
-    let mut native: serde_json::Value =
-        serde_json::from_str(input).map_err(|_| invalid_native_event(": expected an object"))?;
     if agent == Agent::Cursor {
         let id = native
             .get("conversation_id")
@@ -450,23 +456,35 @@ pub(crate) fn canonical_native_input(agent: Agent, event: &str, input: &str) -> 
             Some(cwd @ serde_json::Value::String(_)) => native["cwd"] = cwd,
             Some(_) => return Err(invalid_native_event(": working_dir must be a string")),
         }
-        return serde_json::to_string(&native).map_err(io::Error::other);
     }
-    if matches!(agent, Agent::Copilot | Agent::Antigravity | Agent::Cursor) {
-        serde_json::to_string(&native).map_err(io::Error::other)
+    Ok(native)
+}
+
+#[cfg(test)]
+pub(crate) fn canonical_native_input(agent: Agent, event: &str, input: &str) -> io::Result<String> {
+    if !needs_canonical_native(agent) {
+        return Ok(input.to_string());
+    }
+    let native: serde_json::Value =
+        serde_json::from_str(input).map_err(|_| invalid_native_event(": expected an object"))?;
+    let canonical = canonical_native_value(agent, event, native)?;
+    if matches!(
+        agent,
+        Agent::Goose | Agent::Copilot | Agent::Antigravity | Agent::Cursor
+    ) {
+        serde_json::to_string(&canonical).map_err(io::Error::other)
     } else {
         Ok(input.to_string())
     }
 }
 
-pub(crate) fn effective_hook_cwd(
+pub(crate) fn effective_hook_cwd_value(
     agent: Agent,
-    input: &str,
+    native: &serde_json::Value,
     launch_cwd: String,
     project_dir: Option<&str>,
 ) -> String {
     if agent == Agent::Cursor {
-        let native: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
         return native
             .get("cwd")
             .and_then(serde_json::Value::as_str)
@@ -484,7 +502,6 @@ pub(crate) fn effective_hook_cwd(
             .map_or(launch_cwd, str::to_string);
     }
     if agent == Agent::Antigravity {
-        let native: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
         let workspaces: Vec<_> = native
             .get("workspacePaths")
             .and_then(serde_json::Value::as_array)
@@ -504,7 +521,6 @@ pub(crate) fn effective_hook_cwd(
             .map_or(launch_cwd, |path| (*path).to_string());
     }
     if agent == Agent::Goose {
-        let native: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
         return native
             .get("working_dir")
             .and_then(serde_json::Value::as_str)
@@ -514,7 +530,6 @@ pub(crate) fn effective_hook_cwd(
     if !matches!(agent, Agent::Devin | Agent::Copilot) {
         return launch_cwd;
     }
-    let native: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
     native
         .get("cwd")
         .and_then(serde_json::Value::as_str)
@@ -524,6 +539,23 @@ pub(crate) fn effective_hook_cwd(
                 .filter(|cwd| agent == Agent::Devin && std::path::Path::new(cwd).is_absolute())
         })
         .map_or(launch_cwd, str::to_string)
+}
+
+#[cfg(test)]
+pub(crate) fn effective_hook_cwd(
+    agent: Agent,
+    input: &str,
+    launch_cwd: String,
+    project_dir: Option<&str>,
+) -> String {
+    if !matches!(
+        agent,
+        Agent::Cursor | Agent::Antigravity | Agent::Goose | Agent::Devin | Agent::Copilot
+    ) {
+        return launch_cwd;
+    }
+    let native: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    effective_hook_cwd_value(agent, &native, launch_cwd, project_dir)
 }
 
 fn server_directory(input: &serde_json::Value) -> Option<&str> {
@@ -540,12 +572,22 @@ fn server_directory(input: &serde_json::Value) -> Option<&str> {
     })
 }
 
+pub(crate) fn opencode_server_cwd_value(
+    agent: Agent,
+    native: &serde_json::Value,
+) -> Option<String> {
+    (agent == Agent::Opencode)
+        .then(|| server_directory(native).map(str::to_string))
+        .flatten()
+}
+
+#[cfg(test)]
 pub(crate) fn opencode_server_cwd(agent: Agent, input: &str) -> Option<String> {
     if agent != Agent::Opencode {
         return None;
     }
-    let input = serde_json::from_str(input).ok()?;
-    server_directory(&input).map(str::to_string)
+    let native: serde_json::Value = serde_json::from_str(input).ok()?;
+    opencode_server_cwd_value(agent, &native)
 }
 
 // OpenCode server hook events, shared with the diagnostic vocabulary check.
@@ -595,15 +637,13 @@ fn session_cwd(
     capped(server_cwd.map_or_else(
         || {
             match agent {
-                Agent::Cursor => effective_hook_cwd(
+                Agent::Cursor => effective_hook_cwd_value(
                     agent,
-                    &input.to_string(),
+                    input,
                     env.cwd.clone(),
                     env.project_dir.as_deref(),
                 ),
-                Agent::Antigravity => {
-                    effective_hook_cwd(agent, &input.to_string(), env.cwd.clone(), None)
-                }
+                Agent::Antigravity => effective_hook_cwd_value(agent, input, env.cwd.clone(), None),
                 _ => native_cwd
                     .filter(|cwd| !cwd.is_empty())
                     .unwrap_or_else(|| env.cwd.clone()),
@@ -620,23 +660,49 @@ fn session_id(value: Option<String>) -> String {
         .unwrap_or_default()
 }
 
-pub(crate) fn normalize(
+pub(crate) struct PreparedEvent {
+    native: serde_json::Value,
+    session_id: String,
+    transcript_path: Option<String>,
+    native_cwd: Option<String>,
+    phase: Phase,
+    running: bool,
+    details: Details,
+    traits: EventTraits,
+}
+
+impl PreparedEvent {
+    pub(crate) const fn native(&self) -> &serde_json::Value {
+        &self.native
+    }
+
+    pub(crate) const fn session_id(&self) -> &str {
+        self.session_id.as_str()
+    }
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "immediately unpacked in ingest without heap allocation"
+)]
+pub(crate) enum PreNormalize {
+    Ready(PreparedEvent),
+    Ignored,
+    Unrecognized,
+}
+
+fn prepare_canonical_value(
     agent: Agent,
     event: &str,
-    input: &str,
-    env: &HookEnvironment,
-    process: Option<ProcessIdentity>,
-) -> io::Result<Normalized> {
-    let input: serde_json::Value = serde_json::from_str(input).map_err(|e| {
-        invalid_native_event(&format!(" at line {} column {}", e.line(), e.column()))
-    })?;
+    input: serde_json::Value,
+) -> io::Result<PreNormalize> {
     if agent == Agent::Cursor
         && input
             .get("parent_tool_call_id")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|id| !id.trim().is_empty())
     {
-        return Ok(Normalized::Ignored);
+        return Ok(PreNormalize::Ignored);
     }
     if agent == Agent::Copilot
         && ["parent_agent_id", "agent_type"].iter().any(|key| {
@@ -646,7 +712,7 @@ pub(crate) fn normalize(
                 .is_some_and(|text| !text.trim().is_empty())
         })
     {
-        return Ok(Normalized::Ignored);
+        return Ok(PreNormalize::Ignored);
     }
     let native = NativeEvent::deserialize(&input)
         .map_err(|_| invalid_native_event(": a known field has the wrong type"))?;
@@ -673,23 +739,75 @@ pub(crate) fn normalize(
         action = MappedAction::Update(if idle { Phase::Idle } else { Phase::Working });
     }
     let (phase, running, kind) = match action {
-        MappedAction::Ignore => return Ok(Normalized::Ignored),
-        MappedAction::Unrecognized => return Ok(Normalized::Unrecognized),
+        MappedAction::Ignore => return Ok(PreNormalize::Ignored),
+        MappedAction::Unrecognized => return Ok(PreNormalize::Unrecognized),
         MappedAction::Update(phase) => (phase, true, DetailKind::Status),
         MappedAction::Annotate => (Phase::Unknown, true, DetailKind::Annotation),
         MappedAction::Refresh => (Phase::Unknown, true, DetailKind::Refresh),
         MappedAction::RefreshOrCreate(phase) => (phase, true, DetailKind::RefreshOrCreate),
         MappedAction::Remove => (Phase::Idle, false, DetailKind::Status),
     };
+    let session_id = session_id(native.session_id);
+    if session_id.trim().is_empty() && kind != DetailKind::Status {
+        return Ok(PreNormalize::Ignored);
+    }
     let details = read_details(agent, event, &input, phase, role);
     let traits = read_traits(agent, &input, kind, role);
+    Ok(PreNormalize::Ready(PreparedEvent {
+        native: input,
+        session_id,
+        transcript_path: native.transcript_path,
+        native_cwd: native.cwd,
+        phase,
+        running,
+        details,
+        traits,
+    }))
+}
 
-    let session_id = session_id(native.session_id);
-    let cwd = session_cwd(agent, &input, native.cwd, server_cwd, env);
+pub(crate) fn prepare_native_value(
+    agent: Agent,
+    event: &str,
+    value: serde_json::Value,
+) -> io::Result<PreNormalize> {
+    let canonical = canonical_native_value(agent, event, value)?;
+    prepare_canonical_value(agent, event, canonical)
+}
+
+pub(crate) fn prepare_native_input(
+    agent: Agent,
+    event: &str,
+    input: &str,
+) -> io::Result<PreNormalize> {
+    let value: serde_json::Value = serde_json::from_str(input).map_err(|e| {
+        if needs_canonical_native(agent) {
+            invalid_native_event(": expected an object")
+        } else {
+            invalid_native_event(&format!(" at line {} column {}", e.line(), e.column()))
+        }
+    })?;
+    prepare_native_value(agent, event, value)
+}
+
+pub(crate) fn finish_normalize(
+    prepared: PreparedEvent,
+    agent: Agent,
+    event: &str,
+    env: &HookEnvironment,
+    process: Option<ProcessIdentity>,
+) -> Normalized {
+    let server_cwd = server_directory(&prepared.native).filter(|_| agent == Agent::Opencode);
+    let cwd = session_cwd(
+        agent,
+        &prepared.native,
+        prepared.native_cwd,
+        server_cwd,
+        env,
+    );
     let host = process
         .as_ref()
         .map_or_else(|| env.host.clone(), |p| p.host.clone());
-    let binding_id = binding_id(agent, &session_id, &host, process.as_ref());
+    let binding_id = binding_id(agent, &prepared.session_id, &host, process.as_ref());
     let (terminal, tmux) = if server_cwd.is_some() {
         (None, None)
     } else {
@@ -706,14 +824,14 @@ pub(crate) fn normalize(
         binding_id,
         agent,
         event: event.to_string(),
-        phase,
-        running,
+        phase: prepared.phase,
+        running: prepared.running,
         observed_at: now_rfc3339(),
         revision: None,
         session: SessionIdentity {
-            id: session_id,
+            id: prepared.session_id,
             cwd,
-            transcript_path: native.transcript_path.map(capped),
+            transcript_path: prepared.transcript_path.map(capped),
             title: None,
             model: None,
             effort: None,
@@ -726,7 +844,25 @@ pub(crate) fn normalize(
         remote_host: env.remote_host.clone(),
         activity: Activity::default(),
     };
-    Ok(classified(status, details, traits))
+    classified(status, prepared.details, prepared.traits)
+}
+
+#[cfg(test)]
+pub(crate) fn normalize(
+    agent: Agent,
+    event: &str,
+    input: &str,
+    env: &HookEnvironment,
+    process: Option<ProcessIdentity>,
+) -> io::Result<Normalized> {
+    let value: serde_json::Value = serde_json::from_str(input).map_err(|e| {
+        invalid_native_event(&format!(" at line {} column {}", e.line(), e.column()))
+    })?;
+    match prepare_canonical_value(agent, event, value)? {
+        PreNormalize::Ready(prepared) => Ok(finish_normalize(prepared, agent, event, env, process)),
+        PreNormalize::Ignored => Ok(Normalized::Ignored),
+        PreNormalize::Unrecognized => Ok(Normalized::Unrecognized),
+    }
 }
 
 fn classified(status: StatusEvent, details: Details, traits: EventTraits) -> Normalized {
@@ -1729,5 +1865,24 @@ mod tests {
             let details = details_of(Agent::Cursor, "sessionStart", &payload);
             assert_eq!(details.model, expected, "{payload}");
         }
+    }
+
+    #[test]
+    fn opencode_server_cwd_matches_value_and_sessionless_annotations_ignore_before_env() {
+        let server = r#"{"server_managed":true,"cwd":"/work/repo"}"#;
+        let value: serde_json::Value = serde_json::from_str(server).unwrap();
+        assert_eq!(
+            opencode_server_cwd(Agent::Opencode, server),
+            Some("/work/repo".into())
+        );
+        assert_eq!(
+            opencode_server_cwd_value(Agent::Opencode, &value),
+            Some("/work/repo".into())
+        );
+        assert_eq!(opencode_server_cwd(Agent::Claude, server), None);
+        assert!(matches!(
+            prepare_native_input(Agent::Pi, "model_select", r#"{"session_id":"  "}"#).unwrap(),
+            PreNormalize::Ignored
+        ));
     }
 }

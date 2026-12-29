@@ -70,7 +70,7 @@ internals directly.
 | `ingest.rs`, `normalize.rs`, `codex.rs` | Capped stdin read, ingest/refresh/reset orchestration, payload canonicalization & normalization, Codex title lookup |
 | `lifecycle.rs`, `details.rs`, `children.rs` | Session-role hints, tri-state detail merging/sanitization, tracked child aggregation |
 | `state.rs`, `revisions.rs`, `persistence.rs` | Status ledger, sweeps, retention, health log, monotonic revision clock, private atomic I/O & locks |
-| `processes.rs`, `environment.rs` | Ancestor/process-table discovery, liveness, tmux/terminal/Git/SSH environment probes |
+| `processes.rs`, `environment.rs` | Targeted ancestor discovery, batched liveness, budgeted tmux/terminal/Git/SSH probes |
 | `install.rs`, `consumers.rs`, `sinks.rs`, `paths.rs` | Shared versioned activation, declared executables, consumer registry, HTTP sink fan-out/backoff, XDG roots |
 
 When adding a new agent:

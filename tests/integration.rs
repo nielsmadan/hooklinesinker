@@ -6011,3 +6011,563 @@ fn refresh_tmux_bounds_sequential_show_environment_fallbacks_by_deadline() {
         "second show-environment fallback must not run after the deadline"
     );
 }
+
+#[derive(Clone)]
+struct TimedCommand {
+    delay: std::time::Duration,
+    output: Option<String>,
+    abort_at_deadline: bool,
+    rendezvous: Option<Arc<(Mutex<usize>, std::sync::Condvar)>>,
+}
+
+struct TimedEnvSource {
+    vars: HashMap<String, String>,
+    commands: HashMap<(String, Vec<String>), TimedCommand>,
+    calls: Mutex<Vec<(String, Vec<String>)>>,
+    hostname: String,
+}
+
+impl TimedEnvSource {
+    fn new() -> Self {
+        Self {
+            vars: HashMap::new(),
+            commands: HashMap::new(),
+            calls: Mutex::new(Vec::new()),
+            hostname: "test-host".into(),
+        }
+    }
+
+    fn with_var(mut self, key: &str, value: &str) -> Self {
+        self.vars.insert(key.to_string(), value.to_string());
+        self
+    }
+
+    fn with_command(mut self, program: &str, args: &[&str], command: TimedCommand) -> Self {
+        self.commands.insert(
+            (
+                program.to_string(),
+                args.iter().map(ToString::to_string).collect(),
+            ),
+            command,
+        );
+        self
+    }
+
+    fn calls_to(&self, program: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(called, _)| called == program)
+            .count()
+    }
+
+    fn total_calls(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl EnvSource for TimedEnvSource {
+    fn var(&self, name: &str) -> Option<String> {
+        self.vars.get(name).cloned()
+    }
+
+    fn command_output(&self, program: &str, args: &[&str]) -> Option<String> {
+        self.command_output_until(
+            program,
+            args,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+    }
+
+    fn command_output_until(
+        &self,
+        program: &str,
+        args: &[&str],
+        deadline: std::time::Instant,
+    ) -> Option<String> {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        let key = (
+            program.to_string(),
+            args.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        );
+        self.calls.lock().unwrap().push(key.clone());
+        let command = self.commands.get(&key)?;
+        if let Some(pair) = &command.rendezvous {
+            let (lock, cvar) = &**pair;
+            let wait_for = deadline.saturating_duration_since(std::time::Instant::now());
+            let (guard, _) = {
+                let mut arrived = lock.lock().unwrap();
+                *arrived += 1;
+                cvar.notify_all();
+                cvar.wait_timeout_while(arrived, wait_for, |count| *count < 2)
+                    .unwrap()
+            };
+            let reached = *guard >= 2;
+            drop(guard);
+            if !reached {
+                return None;
+            }
+        }
+        if !command.delay.is_zero() {
+            let sleep_for = if command.abort_at_deadline {
+                command
+                    .delay
+                    .min(deadline.saturating_duration_since(std::time::Instant::now()))
+            } else {
+                command.delay
+            };
+            if !sleep_for.is_zero() {
+                std::thread::sleep(sleep_for);
+            }
+        }
+        if command.abort_at_deadline && std::time::Instant::now() >= deadline {
+            return None;
+        }
+        command.output.clone()
+    }
+
+    fn local_hostname(&self) -> String {
+        self.hostname.clone()
+    }
+}
+
+const fn tmux_list_args(socket: &'static str) -> [&'static str; 10] {
+    [
+        "-S",
+        socket,
+        "list-panes",
+        "-a",
+        "-F",
+        environment::TMUX_PANES_FORMAT,
+        ";",
+        "list-clients",
+        "-F",
+        environment::TMUX_CLIENTS_FORMAT,
+    ]
+}
+
+#[test]
+fn gather_environment_until_expired_deadline_skips_commands_and_preserves_inherited_state() {
+    use std::time::{Duration, Instant};
+
+    let list_args = tmux_list_args(TMUX_SOCKET);
+    let env = TimedEnvSource::new()
+        .with_var("TMUX_PANE", "%5")
+        .with_var("TMUX", TMUX_VAR)
+        .with_var("ITERM_SESSION_ID", "iterm-inherited")
+        .with_var("SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 54321")
+        .with_var("USER", "alice")
+        .with_var("CODEX_HOME", "/custom/codex")
+        .with_command(
+            "tmux",
+            &list_args,
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("%5,1,,$0,work".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        )
+        .with_command(
+            "git",
+            &["-C", "/tmp/project", "rev-parse", "--show-toplevel"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("/tmp/project".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        )
+        .with_command(
+            "hostname",
+            &["-s"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("remote-box".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        );
+
+    let expired = Instant::now()
+        .checked_sub(Duration::from_millis(1))
+        .unwrap();
+    let gathered =
+        environment::gather_environment_until(&env, "/tmp/project".into(), Some(expired));
+
+    assert_eq!(env.total_calls(), 0);
+    assert_eq!(
+        gathered.terminal,
+        Some(TerminalIdentity {
+            session_id: Some("iterm-inherited".into()),
+            terminal_type: Some("iterm2".into()),
+            kitty_listen_on: None,
+            kitty_pid: None,
+        })
+    );
+    assert_eq!(
+        gathered.tmux,
+        Some(TmuxIdentity {
+            pane: Some("%5".into()),
+            session_name: None,
+            socket: Some(TMUX_SOCKET.into()),
+        })
+    );
+    assert_eq!(gathered.git, None);
+    assert_eq!(gathered.remote_host.as_deref(), Some("alice@test-host"));
+    assert_eq!(gathered.host, "test-host");
+    assert_eq!(gathered.cwd, "/tmp/project");
+    assert_eq!(gathered.codex_home, Some(PathBuf::from("/custom/codex")));
+
+    let server_gathered =
+        environment::gather_server_environment_until(&env, "/tmp/project".into(), Some(expired));
+    assert_eq!(env.total_calls(), 0);
+    assert_eq!(server_gathered.git, None);
+    assert_eq!(
+        server_gathered.remote_host.as_deref(),
+        Some("alice@test-host")
+    );
+}
+
+#[test]
+fn gather_environment_until_partial_deadline_bounds_sequential_git_and_tmux_calls() {
+    use std::time::{Duration, Instant};
+
+    let git_env = TimedEnvSource::new()
+        .with_var("SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 54321")
+        .with_var("USER", "alice")
+        .with_command(
+            "git",
+            &["-C", "/tmp/project", "rev-parse", "--show-toplevel"],
+            TimedCommand {
+                delay: Duration::from_millis(200),
+                output: Some("/tmp/project".into()),
+                abort_at_deadline: false,
+                rendezvous: None,
+            },
+        )
+        .with_command(
+            "git",
+            &["-C", "/tmp/project", "rev-parse", "--abbrev-ref", "HEAD"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("main".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        )
+        .with_command(
+            "hostname",
+            &["-s"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("remote-box".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        );
+
+    let git_gathered = environment::gather_environment_until(
+        &git_env,
+        "/tmp/project".into(),
+        Some(Instant::now() + Duration::from_millis(100)),
+    );
+    assert_eq!(git_env.calls_to("git"), 1);
+    assert_eq!(git_env.calls_to("hostname"), 0);
+    assert_eq!(
+        git_gathered.git,
+        Some(crate::protocol::GitIdentity {
+            branch: None,
+            repo: Some("project".into()),
+        })
+    );
+    assert_eq!(git_gathered.remote_host.as_deref(), Some("alice@test-host"));
+
+    let list_args = tmux_list_args(TMUX_SOCKET);
+    let tmux_env = TimedEnvSource::new()
+        .with_var("TMUX_PANE", "%5")
+        .with_var("TMUX", TMUX_VAR)
+        .with_var("ITERM_SESSION_ID", "iterm-inherited")
+        .with_command(
+            "tmux",
+            &list_args,
+            TimedCommand {
+                delay: Duration::from_millis(200),
+                output: Some("%5,1,,$0,work".into()),
+                abort_at_deadline: false,
+                rendezvous: None,
+            },
+        )
+        .with_command(
+            "tmux",
+            &["-S", TMUX_SOCKET, "show-environment", "-t", "$0"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("KITTY_WINDOW_ID=9".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        );
+
+    let tmux_gathered = environment::gather_environment_until(
+        &tmux_env,
+        String::new(),
+        Some(Instant::now() + Duration::from_millis(100)),
+    );
+    assert_eq!(tmux_env.calls_to("tmux"), 1);
+    assert_eq!(tmux_env.calls_to("git"), 0);
+    assert_eq!(
+        tmux_gathered
+            .tmux
+            .as_ref()
+            .and_then(|t| t.session_name.as_deref()),
+        Some("work")
+    );
+    assert_eq!(
+        tmux_gathered
+            .terminal
+            .as_ref()
+            .and_then(|t| t.session_id.as_deref()),
+        Some("iterm-inherited")
+    );
+}
+
+#[test]
+fn gather_environment_until_runs_tmux_and_git_in_parallel_within_tight_budget() {
+    use std::time::{Duration, Instant};
+
+    let rendezvous = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let list_args = tmux_list_args(TMUX_SOCKET);
+    let env = TimedEnvSource::new()
+        .with_var("TMUX_PANE", "%5")
+        .with_var("TMUX", TMUX_VAR)
+        .with_var("ITERM_SESSION_ID", "iterm-inherited")
+        .with_command(
+            "tmux",
+            &list_args,
+            TimedCommand {
+                delay: Duration::from_millis(20),
+                output: Some("%5,1,,$0,work\n$0,200,100,,,iterm-tmux,,".into()),
+                abort_at_deadline: true,
+                rendezvous: Some(Arc::clone(&rendezvous)),
+            },
+        )
+        .with_command(
+            "git",
+            &["-C", "/tmp/project", "rev-parse", "--show-toplevel"],
+            TimedCommand {
+                delay: Duration::from_millis(20),
+                output: Some("/tmp/project".into()),
+                abort_at_deadline: true,
+                rendezvous: Some(rendezvous),
+            },
+        )
+        .with_command(
+            "git",
+            &["-C", "/tmp/project", "rev-parse", "--abbrev-ref", "HEAD"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("main".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        );
+
+    let gathered = environment::gather_environment_until(
+        &env,
+        "/tmp/project".into(),
+        Some(Instant::now() + Duration::from_millis(250)),
+    );
+    assert_eq!(
+        gathered.tmux,
+        Some(TmuxIdentity {
+            pane: Some("%5".into()),
+            session_name: Some("work".into()),
+            socket: Some(TMUX_SOCKET.into()),
+        })
+    );
+    assert_eq!(
+        gathered
+            .terminal
+            .as_ref()
+            .and_then(|t| t.session_id.as_deref()),
+        Some("iterm-tmux")
+    );
+    assert_eq!(
+        gathered.git,
+        Some(crate::protocol::GitIdentity {
+            branch: Some("main".into()),
+            repo: Some("project".into()),
+        })
+    );
+}
+
+#[test]
+fn gather_environment_until_slow_git_does_not_block_fast_tmux() {
+    use std::time::{Duration, Instant};
+
+    let list_args = tmux_list_args(TMUX_SOCKET);
+    let env = TimedEnvSource::new()
+        .with_var("TMUX_PANE", "%5")
+        .with_var("TMUX", TMUX_VAR)
+        .with_var("ITERM_SESSION_ID", "iterm-inherited")
+        .with_command(
+            "tmux",
+            &list_args,
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("%5,1,,$0,work\n$0,200,100,,,iterm-tmux,,".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        )
+        .with_command(
+            "git",
+            &["-C", "/tmp/project", "rev-parse", "--show-toplevel"],
+            TimedCommand {
+                delay: Duration::from_millis(400),
+                output: Some("/tmp/project".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        );
+
+    let gathered = environment::gather_environment_until(
+        &env,
+        "/tmp/project".into(),
+        Some(Instant::now() + Duration::from_millis(150)),
+    );
+    assert_eq!(
+        gathered
+            .tmux
+            .as_ref()
+            .and_then(|t| t.session_name.as_deref()),
+        Some("work")
+    );
+    assert_eq!(
+        gathered
+            .terminal
+            .as_ref()
+            .and_then(|t| t.session_id.as_deref()),
+        Some("iterm-tmux")
+    );
+    assert_eq!(gathered.git, None);
+}
+
+#[test]
+fn gather_environment_until_slow_tmux_does_not_block_fast_git() {
+    use std::time::{Duration, Instant};
+
+    let list_args = tmux_list_args(TMUX_SOCKET);
+    let env = TimedEnvSource::new()
+        .with_var("TMUX_PANE", "%5")
+        .with_var("TMUX", TMUX_VAR)
+        .with_var("ITERM_SESSION_ID", "iterm-inherited")
+        .with_command(
+            "tmux",
+            &list_args,
+            TimedCommand {
+                delay: Duration::from_millis(400),
+                output: Some("%5,1,,$0,work\n$0,200,100,,,iterm-tmux,,".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        )
+        .with_command(
+            "git",
+            &["-C", "/tmp/project", "rev-parse", "--show-toplevel"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("/tmp/project".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        )
+        .with_command(
+            "git",
+            &["-C", "/tmp/project", "rev-parse", "--abbrev-ref", "HEAD"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("main".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        );
+
+    let gathered = environment::gather_environment_until(
+        &env,
+        "/tmp/project".into(),
+        Some(Instant::now() + Duration::from_millis(150)),
+    );
+    assert_eq!(
+        gathered.git,
+        Some(crate::protocol::GitIdentity {
+            branch: Some("main".into()),
+            repo: Some("project".into()),
+        })
+    );
+    assert_eq!(
+        gathered.tmux,
+        Some(TmuxIdentity {
+            pane: Some("%5".into()),
+            session_name: None,
+            socket: Some(TMUX_SOCKET.into()),
+        })
+    );
+    assert_eq!(
+        gathered
+            .terminal
+            .as_ref()
+            .and_then(|t| t.session_id.as_deref()),
+        Some("iterm-inherited")
+    );
+}
+
+#[test]
+fn gather_environment_until_ssh_hostname_respects_deadline_and_falls_back_to_local_hostname() {
+    use std::time::{Duration, Instant};
+
+    let fast_env = TimedEnvSource::new()
+        .with_var("SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 54321")
+        .with_var("USER", "alice")
+        .with_command(
+            "hostname",
+            &["-s"],
+            TimedCommand {
+                delay: Duration::ZERO,
+                output: Some("remote-box.example.com".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        );
+    let fast = environment::gather_environment_until(
+        &fast_env,
+        String::new(),
+        Some(Instant::now() + Duration::from_millis(100)),
+    );
+    assert_eq!(fast.remote_host.as_deref(), Some("alice@remote-box"));
+
+    let slow_env = TimedEnvSource::new()
+        .with_var("SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 54321")
+        .with_var("USER", "alice")
+        .with_command(
+            "hostname",
+            &["-s"],
+            TimedCommand {
+                delay: Duration::from_millis(200),
+                output: Some("remote-box.example.com".into()),
+                abort_at_deadline: true,
+                rendezvous: None,
+            },
+        );
+    let slow = environment::gather_environment_until(
+        &slow_env,
+        String::new(),
+        Some(Instant::now() + Duration::from_millis(100)),
+    );
+    assert_eq!(slow.remote_host.as_deref(), Some("alice@test-host"));
+    assert_eq!(slow_env.calls_to("hostname"), 1);
+}

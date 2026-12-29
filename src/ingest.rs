@@ -3,8 +3,11 @@ use crate::children::ChildEvent;
 use crate::consumers::{ConsumerRegistration, ConsumerSnapshot, ConsumerStore};
 use crate::details::{Details, EventTraits, HookScope};
 use crate::environment::{self, EnvSource};
-use crate::lifecycle::{ChildClaim, SessionContext, awaits_user, clears_children};
-use crate::normalize::{HookEnvironment, Normalized, canonical_native_input, normalize};
+use crate::lifecycle::{ChildClaim, SessionContext, awaits_user_value, clears_children_value};
+use crate::normalize::{
+    HookEnvironment, Normalized, PreNormalize, finish_normalize, prepare_native_input,
+    prepare_native_value,
+};
 use crate::processes::{ProcessLiveness, ProcessLookup, Timestamp};
 use crate::protocol::{Agent, StatusEvent};
 use crate::sinks::{HttpClient, SinkFanout, SinkStates, sink_backing_off, status_sink};
@@ -21,6 +24,8 @@ use std::time::{Duration, Instant};
 // Codex caps a hook at 3s. Deliver what fits and record the rest as a health problem.
 const SINK_FANOUT_BUDGET: Duration = Duration::from_millis(1_000);
 pub(crate) const INGEST_BUDGET: Duration = Duration::from_millis(1_500);
+const ENV_PROBE_BUDGET: Duration = Duration::from_millis(350);
+const ENV_PROBE_RESERVE: Duration = Duration::from_millis(1_000);
 const STATE_WRITE_RESERVE: Duration = Duration::from_millis(100);
 const HEALTH_WRITE_RESERVE: Duration = Duration::from_millis(50);
 
@@ -94,10 +99,7 @@ impl<'a> From<&RefreshContext<'a>> for FanOutContext<'a> {
     }
 }
 
-fn antigravity_cli_root(input: &str) -> bool {
-    let Ok(native) = serde_json::from_str::<serde_json::Value>(input) else {
-        return false;
-    };
+fn antigravity_cli_root_value(native: &serde_json::Value) -> bool {
     let Some(id) = native
         .get("conversationId")
         .and_then(serde_json::Value::as_str)
@@ -132,6 +134,130 @@ fn antigravity_cli_root(input: &str) -> bool {
         && path.parent().is_some_and(|dir| dir.ends_with(logs_dir))
 }
 
+struct RecordLifecycle {
+    context: SessionContext,
+    claim: ChildClaim,
+    awaiting_user: bool,
+    clears_children: bool,
+}
+
+impl RecordLifecycle {
+    fn from_value(
+        agent: Agent,
+        event: &str,
+        native: &serde_json::Value,
+        session_id: &str,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            context: SessionContext::from_value(agent, event, native)?,
+            claim: ChildClaim::from_value(agent, event, native, session_id),
+            awaiting_user: awaits_user_value(agent, event, native),
+            clears_children: clears_children_value(event, native),
+        })
+    }
+
+    #[cfg(test)]
+    fn from_str(agent: Agent, event: &str, input: &str, session_id: &str) -> io::Result<Self> {
+        Ok(Self {
+            context: SessionContext::parse(agent, event, input)?,
+            claim: ChildClaim::parse(agent, event, input, session_id)?,
+            awaiting_user: crate::lifecycle::awaits_user(agent, event, input),
+            clears_children: crate::lifecycle::clears_children(event, input),
+        })
+    }
+}
+
+pub(crate) fn handle_ingest_with_env(
+    ctx: &IngestContext,
+    agent: Agent,
+    event: &str,
+    input: &str,
+    hook_pid: u32,
+    resolve_env: impl FnOnce(&serde_json::Value, Option<Instant>) -> HookEnvironment,
+) -> IngestOutcome {
+    let mut known_process = None;
+    let mut antigravity_value = None;
+
+    match agent {
+        Agent::Goose => {
+            if ctx.liveness.goose_non_cli_host(hook_pid) {
+                return IngestOutcome { problem: None };
+            }
+        }
+        Agent::Claude => match ctx.liveness.nearest_agent(hook_pid) {
+            Some((Agent::Devin | Agent::Copilot | Agent::Cursor, _)) => {
+                return IngestOutcome { problem: None };
+            }
+            Some((Agent::Claude, identity)) => {
+                known_process = Some(identity);
+            }
+            _ => {}
+        },
+        Agent::Antigravity => {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(input) else {
+                return IngestOutcome { problem: None };
+            };
+            if !antigravity_cli_root_value(&value) {
+                return IngestOutcome { problem: None };
+            }
+            let Some((Agent::Antigravity, identity)) = ctx.liveness.nearest_agent(hook_pid) else {
+                return IngestOutcome { problem: None };
+            };
+            known_process = Some(identity);
+            antigravity_value = Some(value);
+        }
+        Agent::Cursor => {
+            let Some((Agent::Cursor, identity)) = ctx.liveness.nearest_agent(hook_pid) else {
+                return IngestOutcome { problem: None };
+            };
+            known_process = Some(identity);
+        }
+        _ => {}
+    }
+
+    let prepared = antigravity_value.map_or_else(
+        || prepare_native_input(agent, event, input),
+        |value| prepare_native_value(agent, event, value),
+    );
+    let prepared = match prepared {
+        Ok(PreNormalize::Ready(prepared)) => prepared,
+        Ok(PreNormalize::Ignored) => {
+            return handle_normalized_with(ctx, agent, event, Ok(Normalized::Ignored), None);
+        }
+        Ok(PreNormalize::Unrecognized) => {
+            return handle_normalized_with(ctx, agent, event, Ok(Normalized::Unrecognized), None);
+        }
+        Err(error) => {
+            return handle_normalized_with(ctx, agent, event, Err(error), None);
+        }
+    };
+
+    let lifecycle = if prepared.session_id().is_empty() {
+        None
+    } else {
+        match RecordLifecycle::from_value(agent, event, prepared.native(), prepared.session_id()) {
+            Ok(lifecycle) => Some(lifecycle),
+            Err(error) => return handle_normalized_with(ctx, agent, event, Err(error), None),
+        }
+    };
+
+    let process = known_process.or_else(|| ctx.liveness.owner_of(hook_pid, agent));
+    let probe_deadline = probe_deadline_from(Instant::now(), ctx.store.deadline());
+    let env = resolve_env(prepared.native(), probe_deadline);
+    let mut normalized = finish_normalize(prepared, agent, event, &env, process);
+    if agent == Agent::Codex
+        && let Normalized::Recordable(status, details, traits) = &mut normalized
+        && status.running
+        && !traits.subagent_origin
+        && let Some(home) = &env.codex_home
+        && let Some(title) = crate::codex::session_title(home, &status.session.id)
+    {
+        details.title = crate::details::Field::Set(title);
+    }
+    handle_normalized_with(ctx, agent, event, Ok(normalized), lifecycle)
+}
+
+#[cfg(test)]
 pub(crate) fn handle_ingest(
     ctx: &IngestContext,
     agent: Agent,
@@ -140,67 +266,47 @@ pub(crate) fn handle_ingest(
     env: &HookEnvironment,
     hook_pid: u32,
 ) -> IngestOutcome {
-    if agent == Agent::Goose && ctx.liveness.goose_non_cli_host(hook_pid) {
-        return IngestOutcome { problem: None };
-    }
-    if agent == Agent::Claude
-        && ctx
-            .liveness
-            .nearest_agent(hook_pid)
-            .is_some_and(|(host, _)| matches!(host, Agent::Devin | Agent::Copilot | Agent::Cursor))
-    {
-        return IngestOutcome { problem: None };
-    }
-    if agent == Agent::Antigravity
-        && (!ctx
-            .liveness
-            .nearest_agent(hook_pid)
-            .is_some_and(|(host, _)| host == agent)
-            || !antigravity_cli_root(input))
-    {
-        return IngestOutcome { problem: None };
-    }
-    if agent == Agent::Cursor
-        && !ctx
-            .liveness
-            .nearest_agent(hook_pid)
-            .is_some_and(|(host, _)| host == agent)
-    {
-        return IngestOutcome { problem: None };
-    }
-    let process = ctx.liveness.owner_of(hook_pid, agent);
-    if matches!(agent, Agent::Antigravity | Agent::Cursor) && process.is_none() {
-        return IngestOutcome { problem: None };
-    }
-    match canonical_native_input(agent, event, input) {
-        Ok(input) => handle_normalized(
-            ctx,
-            agent,
-            event,
-            &input,
-            normalize(agent, event, &input, env, process).map(|mut normalized| {
-                if agent == Agent::Codex
-                    && let Normalized::Recordable(status, details, traits) = &mut normalized
-                    && status.running
-                    && !traits.subagent_origin
-                    && let Some(home) = &env.codex_home
-                    && let Some(title) = crate::codex::session_title(home, &status.session.id)
-                {
-                    details.title = crate::details::Field::Set(title);
-                }
-                normalized
-            }),
-        ),
-        Err(error) => handle_normalized(ctx, agent, event, input, Err(error)),
-    }
+    handle_ingest_with_env(ctx, agent, event, input, hook_pid, |_, _| env.clone())
 }
 
+#[cfg(test)]
 pub(crate) fn handle_normalized(
     ctx: &IngestContext,
     agent: Agent,
     event: &str,
     input: &str,
     normalized: io::Result<Normalized>,
+) -> IngestOutcome {
+    let (normalized, lifecycle) = match normalized {
+        Ok(Normalized::Recordable(status, details, traits)) => {
+            match RecordLifecycle::from_str(agent, event, input, &status.session.id) {
+                Ok(lifecycle) => (
+                    Ok(Normalized::Recordable(status, details, traits)),
+                    Some(lifecycle),
+                ),
+                Err(error) => (Err(error), None),
+            }
+        }
+        other => (other, None),
+    };
+    handle_normalized_with(ctx, agent, event, normalized, lifecycle)
+}
+
+fn require_lifecycle(lifecycle: Option<RecordLifecycle>) -> io::Result<RecordLifecycle> {
+    lifecycle.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing lifecycle metadata for recordable session",
+        )
+    })
+}
+
+fn handle_normalized_with(
+    ctx: &IngestContext,
+    agent: Agent,
+    event: &str,
+    normalized: io::Result<Normalized>,
+    lifecycle: Option<RecordLifecycle>,
 ) -> IngestOutcome {
     let store = ctx.store;
     let mut forwarded: Option<StatusEvent> = None;
@@ -226,14 +332,15 @@ pub(crate) fn handle_normalized(
             Ok(())
         }
         Normalized::Recordable(mut status_event, details, traits) => {
-            let session_outcome = record_session(
+            let lifecycle = require_lifecycle(lifecycle)?;
+            let session_outcome = record_session_value(
                 ctx,
                 agent,
                 event,
-                input,
                 &mut status_event,
                 &details,
                 traits,
+                lifecycle,
             )?;
             if session_outcome.forward {
                 forwarded = Some(status_event);
@@ -521,6 +628,12 @@ fn delivery_deadline(store: &StatusStore) -> Instant {
     delivery_deadline_from(Instant::now(), store.deadline())
 }
 
+fn probe_deadline_from(now: Instant, store_deadline: Option<Instant>) -> Option<Instant> {
+    let limit = store_deadline?;
+    let reserved = limit.checked_sub(ENV_PROBE_RESERVE).unwrap_or(now);
+    Some((now + ENV_PROBE_BUDGET).min(reserved))
+}
+
 // The sink state and health writes after delivery share the store deadline, so delivery leaves
 // them a slice of it.
 fn delivery_deadline_from(now: Instant, store_deadline: Option<Instant>) -> Instant {
@@ -530,33 +643,32 @@ fn delivery_deadline_from(now: Instant, store_deadline: Option<Instant>) -> Inst
     })
 }
 
-fn record_session(
+fn record_session_value(
     ctx: &IngestContext,
     agent: Agent,
     event: &str,
-    input: &str,
     status_event: &mut StatusEvent,
     details: &Details,
     traits: EventTraits,
+    mut lifecycle: RecordLifecycle,
 ) -> io::Result<IngestSessionOutcome> {
-    let mut context = SessionContext::parse(agent, event, input)?;
     if status_event
         .process
         .as_ref()
         .is_some_and(|process| !ctx.liveness.has_exclusive_session(process, agent))
     {
-        context = context.in_shared_process();
+        lifecycle.context = lifecycle.context.in_shared_process();
     }
     let signals = IngestSignals {
-        context,
-        claim: ChildClaim::parse(agent, event, input, &status_event.session.id)?,
+        context: lifecycle.context,
+        claim: lifecycle.claim,
         child: ChildEvent {
             event,
             mapped: status_event.phase,
             running: status_event.running,
-            awaiting_user: awaits_user(agent, event, input),
+            awaiting_user: lifecycle.awaiting_user,
         },
-        clears_children: clears_children(event, input),
+        clears_children: lifecycle.clears_children,
         details,
         traits,
     };
@@ -1313,5 +1425,421 @@ mod tests {
         assert_eq!(bodies[0]["bindingId"], sent.binding_id);
         // The already-failed sink was skipped, so its backoff state remains failing.
         assert!(store.sink_states().unwrap()["recovering"].is_failing());
+    }
+
+    #[test]
+    fn probe_deadline_respects_budget_reserve_underflow_and_none() {
+        let now = Instant::now();
+        assert_eq!(probe_deadline_from(now, None), None);
+        assert_eq!(
+            probe_deadline_from(now, Some(now + Duration::from_millis(1_500))),
+            Some(now + ENV_PROBE_BUDGET)
+        );
+        assert_eq!(
+            probe_deadline_from(now, Some(now + Duration::from_millis(1_200))),
+            Some(now + Duration::from_millis(200))
+        );
+        assert_eq!(
+            probe_deadline_from(now, Some(now + ENV_PROBE_RESERVE)),
+            Some(now)
+        );
+        let tight = probe_deadline_from(now, Some(now + Duration::from_millis(400))).unwrap();
+        assert!(tight <= now);
+        let past = probe_deadline_from(now, Some(now)).unwrap();
+        assert!(past <= now);
+    }
+
+    struct ConfigurableLookup {
+        goose_non_cli: bool,
+        nearest: Option<(Agent, crate::protocol::ProcessIdentity)>,
+        owner: Option<crate::protocol::ProcessIdentity>,
+        owner_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ConfigurableLookup {
+        fn new() -> Self {
+            Self {
+                goose_non_cli: false,
+                nearest: None,
+                owner: None,
+                owner_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl ProcessLiveness for ConfigurableLookup {
+        fn process_is_alive(&self, _identity: &crate::protocol::ProcessIdentity) -> bool {
+            false
+        }
+    }
+
+    impl ProcessLookup for ConfigurableLookup {
+        fn owner_of(
+            &self,
+            _hook_pid: u32,
+            _agent: Agent,
+        ) -> Option<crate::protocol::ProcessIdentity> {
+            self.owner_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.owner.clone()
+        }
+
+        fn goose_non_cli_host(&self, _hook_pid: u32) -> bool {
+            self.goose_non_cli
+        }
+
+        fn nearest_agent(
+            &self,
+            _hook_pid: u32,
+        ) -> Option<(Agent, crate::protocol::ProcessIdentity)> {
+            self.nearest.clone()
+        }
+    }
+
+    fn seed_dead_session(root: &Path, label: &str) {
+        let status_dir = root.join("status");
+        std::fs::create_dir_all(&status_dir).unwrap();
+        let binding_id = format!("{:064x}", 0xAB);
+        std::fs::write(
+            status_dir.join(format!("{binding_id}.json")),
+            serde_json::to_vec(&serde_json::json!({
+                "protocol": 1,
+                "bindingId": binding_id,
+                "agent": "claude",
+                "event": "SessionStart",
+                "phase": "idle",
+                "running": true,
+                "observedAt": "2026-10-30T00:00:00Z",
+                "session": {"id": label, "cwd": "/tmp", "transcriptPath": null},
+                "process": {"pid": 999_999, "startedAt": "2026-10-30T00:00:00Z", "host": "host"},
+                "terminal": null,
+                "tmux": null,
+                "git": null,
+                "remoteHost": null
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn process_id(pid: u32) -> crate::protocol::ProcessIdentity {
+        crate::protocol::ProcessIdentity {
+            pid,
+            started_at: "2026-10-30T00:00:00Z".into(),
+            host: "host".into(),
+        }
+    }
+
+    fn run_skipped_env_case(
+        label: &str,
+        lookup: &ConfigurableLookup,
+        agent: Agent,
+        event: &str,
+        input: &str,
+        seed_dead: bool,
+    ) -> (Option<String>, usize, Vec<HealthProblem>) {
+        let now = Timestamp::parse("2026-10-30T00:00:00Z").unwrap();
+        let dir = TempDir::new(label);
+        if seed_dead {
+            seed_dead_session(&dir.0, "dead-session");
+        }
+        let store = StatusStore::open(&dir.0).unwrap();
+        let consumers = ConsumerStore::open(&dir.0).unwrap();
+        consumers
+            .register(&crate::protocol::Consumer {
+                name: "sink".into(),
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                capabilities: vec![crate::protocol::Capability::Status],
+                sink: Some("http://127.0.0.1:7483/hook".into()),
+            })
+            .unwrap();
+        let client = RecordingClient::default();
+        let ctx = IngestContext {
+            store: &store,
+            liveness: lookup,
+            consumers: Some(&consumers),
+            http_client: &client,
+            now,
+        };
+        let env_called = std::sync::atomic::AtomicBool::new(false);
+        let outcome = handle_ingest_with_env(&ctx, agent, event, input, 42, |_, _| {
+            env_called.store(true, std::sync::atomic::Ordering::Relaxed);
+            HookEnvironment::default()
+        });
+        assert!(
+            !env_called.load(std::sync::atomic::Ordering::Relaxed),
+            "{label}: resolve_env should not have been called"
+        );
+        let swept = client
+            .bodies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|body| body["event"] == "swept")
+            .count();
+        let health = store.health_problems().unwrap();
+        (outcome.problem, swept, health)
+    }
+
+    #[test]
+    fn handle_ingest_with_env_skips_env_for_host_ancestry_ignores() {
+        let mut goose_lookup = ConfigurableLookup::new();
+        goose_lookup.goose_non_cli = true;
+        let (problem, swept, health) = run_skipped_env_case(
+            "skip-goose-non-cli",
+            &goose_lookup,
+            Agent::Goose,
+            "PreToolUse",
+            r#"{"session_id":"g"}"#,
+            true,
+        );
+        assert_eq!(problem, None);
+        assert_eq!(swept, 0);
+        assert!(health.is_empty());
+
+        for host in [Agent::Copilot, Agent::Devin, Agent::Cursor] {
+            let mut lookup = ConfigurableLookup::new();
+            lookup.nearest = Some((host, process_id(10)));
+            let (problem, swept, health) = run_skipped_env_case(
+                &format!("skip-claude-under-{}", host.as_str()),
+                &lookup,
+                Agent::Claude,
+                "SessionStart",
+                r#"{"session_id":"c"}"#,
+                true,
+            );
+            assert_eq!(problem, None);
+            assert_eq!(swept, 0);
+            assert!(health.is_empty());
+        }
+
+        let valid_ag = include_str!("../tests/fixtures/antigravity-stop.json");
+        let subagent_ag = valid_ag.replace(
+            r#""rootConversationId": "antigravity-conversation""#,
+            r#""rootConversationId": "other-root""#,
+        );
+        for (label, nearest, payload) in [
+            (
+                "skip-ag-non-root",
+                Some((Agent::Antigravity, process_id(11))),
+                subagent_ag.as_str(),
+            ),
+            ("skip-ag-non-cli", None, valid_ag),
+            (
+                "skip-ag-malformed",
+                Some((Agent::Antigravity, process_id(11))),
+                "{not-json",
+            ),
+        ] {
+            let mut lookup = ConfigurableLookup::new();
+            lookup.nearest = nearest;
+            let (problem, swept, health) =
+                run_skipped_env_case(label, &lookup, Agent::Antigravity, "Stop", payload, true);
+            assert_eq!(problem, None, "{label}");
+            assert_eq!(swept, 0, "{label}");
+            assert!(health.is_empty(), "{label}");
+        }
+
+        let (problem, swept, health) = run_skipped_env_case(
+            "skip-cursor-non-cli",
+            &ConfigurableLookup::new(),
+            Agent::Cursor,
+            "sessionStart",
+            r#"{"conversation_id":"c1"}"#,
+            true,
+        );
+        assert_eq!(problem, None);
+        assert_eq!(swept, 0);
+        assert!(health.is_empty());
+    }
+
+    #[test]
+    fn handle_ingest_with_env_skips_env_for_ignored_unrecognized_and_invalid_payloads() {
+        for (label, payload) in [
+            (
+                "skip-copilot-agent-type",
+                r#"{"sessionId":"s","agentType":"explore"}"#,
+            ),
+            (
+                "skip-copilot-parent-agent",
+                r#"{"sessionId":"s","parentAgentId":"root"}"#,
+            ),
+        ] {
+            let (problem, swept, health) = run_skipped_env_case(
+                label,
+                &ConfigurableLookup::new(),
+                Agent::Copilot,
+                "PreToolUse",
+                payload,
+                true,
+            );
+            assert_eq!(problem, None, "{label}");
+            assert_eq!(swept, 1, "{label}");
+            assert!(health.is_empty(), "{label}");
+        }
+
+        let mut cursor_lookup = ConfigurableLookup::new();
+        cursor_lookup.nearest = Some((Agent::Cursor, process_id(12)));
+        let (problem, swept, health) = run_skipped_env_case(
+            "skip-cursor-subagent",
+            &cursor_lookup,
+            Agent::Cursor,
+            "preToolUse",
+            r#"{"conversation_id":"c1","parent_tool_call_id":"tc-1"}"#,
+            true,
+        );
+        assert_eq!(problem, None);
+        assert_eq!(swept, 1);
+        assert!(health.is_empty());
+
+        let (problem, swept, health) = run_skipped_env_case(
+            "skip-sessionless-annotation",
+            &ConfigurableLookup::new(),
+            Agent::Pi,
+            "model_select",
+            r#"{"session_id":"  "}"#,
+            true,
+        );
+        assert_eq!(problem, None);
+        assert_eq!(swept, 1);
+        assert!(health.is_empty());
+
+        let (problem, swept, health) = run_skipped_env_case(
+            "skip-unmapped-notification",
+            &ConfigurableLookup::new(),
+            Agent::Droid,
+            "Notification",
+            r#"{"session_id":"s","notification_type":"auth_success"}"#,
+            true,
+        );
+        assert_eq!(problem, None);
+        assert_eq!(swept, 1);
+        assert!(health.is_empty());
+
+        let (problem, swept, health) = run_skipped_env_case(
+            "skip-unrecognized-event",
+            &ConfigurableLookup::new(),
+            Agent::Claude,
+            "FutureEvent",
+            r#"{"session_id":"s"}"#,
+            true,
+        );
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|msg| msg.contains("unrecognized claude event \"FutureEvent\""))
+        );
+        assert_eq!(swept, 1);
+        assert_eq!(health.len(), 1);
+
+        let (problem, swept, health) = run_skipped_env_case(
+            "skip-malformed-json",
+            &ConfigurableLookup::new(),
+            Agent::Claude,
+            "SessionStart",
+            "{not-json",
+            true,
+        );
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|msg| msg.contains("invalid native event JSON at line 1"))
+        );
+        assert_eq!(swept, 0);
+        assert_eq!(health.len(), 1);
+    }
+
+    #[test]
+    fn handle_ingest_with_env_skips_owner_and_env_for_invalid_opencode_move() {
+        let lookup = ConfigurableLookup::new();
+        let (problem, swept, health) = run_skipped_env_case(
+            "skip-invalid-opencode-move",
+            &lookup,
+            Agent::Opencode,
+            "session.moved",
+            r#"{"server_managed":true,"phase":"working","session_id":"s","cwd":"/tmp"}"#,
+            true,
+        );
+        assert_eq!(
+            lookup
+                .owner_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(
+            problem
+                .as_deref()
+                .is_some_and(|msg| msg.contains("OpenCode move requires a sequence"))
+        );
+        assert_eq!(swept, 0);
+        assert_eq!(health.len(), 1);
+        assert!(health[0].is_ingest_failure());
+        assert!(
+            health[0]
+                .message
+                .contains("OpenCode move requires a sequence")
+        );
+    }
+
+    #[test]
+    fn handle_ingest_with_env_reuses_nearest_agent_without_calling_owner_of() {
+        struct AlwaysLive;
+        impl ProcessLiveness for AlwaysLive {
+            fn process_is_alive(&self, _identity: &crate::protocol::ProcessIdentity) -> bool {
+                true
+            }
+        }
+        let now = Timestamp::parse("2026-10-30T00:00:00Z").unwrap();
+        let ag_payload = include_str!("../tests/fixtures/antigravity-stop.json");
+        for (agent, event, payload) in [
+            (Agent::Claude, "SessionStart", r#"{"session_id":"c1"}"#),
+            (
+                Agent::Cursor,
+                "sessionStart",
+                r#"{"conversation_id":"cur1"}"#,
+            ),
+            (Agent::Antigravity, "Stop", ag_payload),
+        ] {
+            let dir = TempDir::new(&format!("reuse-nearest-{}", agent.as_str()));
+            let store = StatusStore::open(&dir.0)
+                .unwrap()
+                .with_deadline(Instant::now() + INGEST_BUDGET);
+            let mut lookup = ConfigurableLookup::new();
+            lookup.nearest = Some((agent, process_id(77)));
+            let client = RecordingClient::default();
+            let ctx = IngestContext {
+                store: &store,
+                liveness: &lookup,
+                consumers: None,
+                http_client: &client,
+                now,
+            };
+            let mut saw_deadline = false;
+            let outcome =
+                handle_ingest_with_env(&ctx, agent, event, payload, 42, |_, probe_deadline| {
+                    saw_deadline = probe_deadline.is_some();
+                    HookEnvironment {
+                        cwd: "/tmp".into(),
+                        host: "host".into(),
+                        ..HookEnvironment::default()
+                    }
+                });
+            assert_eq!(outcome.problem, None, "{agent:?}");
+            assert!(saw_deadline, "{agent:?}");
+            assert_eq!(
+                lookup
+                    .owner_calls
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "{agent:?} should reuse nearest_agent without re-walking owner_of"
+            );
+            let running = store.running(&AlwaysLive).unwrap();
+            assert_eq!(running.len(), 1, "{agent:?}");
+            assert_eq!(
+                running[0].process.as_ref(),
+                Some(&process_id(77)),
+                "{agent:?}"
+            );
+        }
     }
 }

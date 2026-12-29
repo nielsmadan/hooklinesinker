@@ -6,11 +6,16 @@ registered sinks. It has no daemon, event history, delivery queue, or retry work
 ## Ingest and identity
 
 The flow starts in [`run_ingest`](../src/app.rs), which delegates to
-[`handle_ingest`](../src/ingest.rs). That application layer normalizes the event and updates
-[`StatusStore`](../src/state.rs):
+[`handle_ingest_with_env`](../src/ingest.rs). That application layer normalizes the event and
+updates [`StatusStore`](../src/state.rs):
 
-1. Read at most 1 MiB of native JSON; gather terminal, tmux, Git, and remote-host
-   context, then discover the owning agent by walking the hook process's ancestors. A bounded tmux
+1. Read at most 1 MiB of native JSON, check host ancestry and root identity where applicable, and
+   parse and classify the event before spawning environment probes so ignored, unrecognized, and
+   invalid hooks run zero tmux, Git, or hostname subprocesses. For recordable or forward-only
+   events, gather terminal, tmux, Git, and remote-host context bounded against the ingest deadline
+   (at most 350 ms for probes, reserving 1,000 ms for commit, sweep, sink delivery, and
+   post-delivery state writes; tmux and Git probes run concurrently when both apply), and discover
+   the owning agent by walking only the hook process's ancestors. A bounded tmux
    invocation lists panes and clients for the pane's socket. Among clients of sessions containing
    the pane, the most recently active client with an identifiable terminal is preferred (tmux 3.8
    and later). If client metadata is unavailable, the selected session's environment supplies the
@@ -45,10 +50,12 @@ carrying the live session's terminal and session ID would remove its row in cons
 on the terminal. `process.startedAt` is the operating system's process start time from sysinfo,
 formatted as RFC 3339 in UTC to whole seconds. [`SystemProcessLookup`](../src/processes.rs)
 checks both PID and that start time. A different start second distinguishes a reused PID.
-Reuse within the same reported second produces the same process identity. Liveness checks
-reuse the ancestor-discovery snapshot during one ingest transaction, avoiding a second full
-process-table scan. `sessions` and `doctor` use `SystemProcessLiveness`, which refreshes only
-the requested PID and holds no process table.
+Reuse within the same reported second produces the same process identity. `SystemProcessLookup` walks only the hook process's ancestors on demand via `sysinfo`'s targeted
+PID refreshes (`ProcessesToUpdate::Some`), caching visited ancestors across one ingest without
+reading full-table `argv`. Multi-record ledger liveness checks during `ingest` sweeps, `sessions`,
+`sessions reset`, `sessions refresh-tmux`, and `doctor` batch their distinct PIDs into targeted
+`ProcessesToUpdate::Some` refreshes without reading `argv`, while single-PID checks on
+`SystemProcessLiveness` and `SystemProcessLookup` refresh only the requested PID.
 
 Ancestor detection accepts executable names and script paths under Node, Bun,
 or Deno. An unrecognized launcher can leave `process` null. A nonempty-session
@@ -143,12 +150,13 @@ for OpenCode and Kilo, whose legacy records remain independent. Existing `claude
 `claudeRetired` markers are accepted on upgrade. Lifecycle markers remain private and do
 not change the consumer wire protocol.
 
-[`gather_environment`](../src/environment.rs) supplies optional navigation metadata.
-Environment and Git probes use the effective hook directory (`effective_hook_cwd`, resolving
-native `cwd`, Goose `working_dir`, or Cursor/Devin project/workspace directories before falling
-back to the hook process's directory), or for OpenCode 2.x server events, the server session
-directory (`opencode_server_cwd`) without probing local terminal or tmux state. Missing metadata
-does not prevent a status update.
+[`gather_environment_until`](../src/environment.rs) supplies optional navigation metadata within
+the remaining probe budget. Environment and Git probes use the effective hook directory
+(`effective_hook_cwd_value`, resolving native `cwd`, Goose `working_dir`, or Cursor/Devin
+project/workspace directories before falling back to the hook process's directory), or for
+OpenCode 2.x server events, the server session directory (`opencode_server_cwd_value`) without
+probing local terminal or tmux state. Missing or timed-out metadata does not prevent a status
+update.
 
 ## Liveness and phase
 
@@ -522,9 +530,12 @@ waits, consumer lookup, delivery, convergence and health recording all use its r
 time, and delivery stops 100 ms before it so the sink state and health writes still fit.
 Error reporting cannot restart a wait after the budget expires. Deliveries skipped for
 lack of budget are reported as health problems when the remaining time permits persistence.
-Initial environment gathering (`gather_environment`) and process-table discovery
-(`SystemProcessLookup::new()`) run before the ledger/delivery stages outside that cooperative
-deadline; stalled stdin, probes, or filesystem operations rely on the host's outer timeout.
+Environment probes (`gather_environment_until` / `gather_server_environment_until`) share that
+cooperative deadline: they are capped at 350 ms and stop whenever 1,000 ms or less remains,
+skipping probes entirely if stdin or earlier work already consumed that slice. Ignored,
+unrecognized, and invalid hooks bypass environment probes altogether. Targeted ancestor discovery
+queries only the hook's parent chain on demand. Stalled stdin or blocking filesystem operations
+still rely on the host's outer timeout.
 The OpenCode 1.x, Kilo and Pi adapters retain at most 32 pending ingest calls. OpenCode 2.x
 waits for the hooks from one event to finish before consuming the next event, so a busy
 queue does not drop a turn increment or a deletion.
@@ -617,7 +628,7 @@ an actual inner Claude process and callbacks with unknown provenance retain Clau
 
 The provisional hooks require a positive CLI ancestor, a path in the CLI transcript subtree,
 and an explicit self-root ID (`rootConversationId == conversationId`). Child, unclassified,
-or malformed-JSON callbacks are dropped silently by the CLI-root prefilter (`antigravity_cli_root`)
+or malformed-JSON callbacks are dropped silently by the CLI-root prefilter (`antigravity_cli_root_value`)
 without recording health and cannot create their own rows or update the root. Separate roots on
 one CLI process remain independent. A shared backend cannot keep a closed CLI session alive.
 

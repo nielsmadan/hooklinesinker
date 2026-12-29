@@ -169,35 +169,108 @@ fn spawn_with_fallback(program: &str, args: &[&str]) -> io::Result<Child> {
     }
 }
 
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|limit| Instant::now() >= limit)
+}
+
+fn command_output(
+    env: &dyn EnvSource,
+    program: &str,
+    args: &[&str],
+    deadline: Option<Instant>,
+) -> Option<String> {
+    if deadline_expired(deadline) {
+        return None;
+    }
+    deadline.map_or_else(
+        || env.command_output(program, args),
+        |limit| env.command_output_until(program, args, limit),
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn gather_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment {
-    let (tmux, terminal) = detect_tmux(env, detect_terminal(|name| env.var(name)));
-    let git = detect_git(env, &cwd);
+    let inherited = detect_terminal(|name| env.var(name));
+    let (tmux, terminal) = detect_tmux_until(env, inherited, None);
+    let git = detect_git_until(env, &cwd, None);
     HookEnvironment {
         terminal,
         tmux,
         git,
-        ..gather_host_environment(env, cwd)
+        ..gather_host_environment_until(env, cwd, None)
     }
 }
 
-pub(crate) fn gather_server_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment {
-    let git = if cwd.is_empty() {
-        None
+pub(crate) fn gather_environment_until(
+    env: &(dyn EnvSource + Sync),
+    cwd: String,
+    deadline: Option<Instant>,
+) -> HookEnvironment {
+    let inherited = detect_terminal(|name| env.var(name));
+    if deadline_expired(deadline) {
+        return HookEnvironment {
+            terminal: inherited,
+            tmux: tmux_env_identity(env),
+            git: None,
+            ..gather_host_environment_until(env, cwd, deadline)
+        };
+    }
+    let (tmux, terminal, git) = if nonempty(env.var("TMUX_PANE")).is_some() && !cwd.is_empty() {
+        std::thread::scope(|scope| {
+            let git_handle = std::thread::Builder::new()
+                .spawn_scoped(scope, || detect_git_until(env, &cwd, deadline))
+                .ok();
+            let (tmux, terminal) = detect_tmux_until(env, inherited, deadline);
+            let git = git_handle.map_or_else(
+                || detect_git_until(env, &cwd, deadline),
+                |handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|err| std::panic::resume_unwind(err))
+                },
+            );
+            (tmux, terminal, git)
+        })
     } else {
-        detect_git(env, &cwd)
+        let (tmux, terminal) = detect_tmux_until(env, inherited, deadline);
+        let git = detect_git_until(env, &cwd, deadline);
+        (tmux, terminal, git)
     };
     HookEnvironment {
+        terminal,
+        tmux,
         git,
-        ..gather_host_environment(env, cwd)
+        ..gather_host_environment_until(env, cwd, deadline)
     }
 }
 
-fn gather_host_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment {
+#[cfg(test)]
+pub(crate) fn gather_server_environment(env: &dyn EnvSource, cwd: String) -> HookEnvironment {
+    gather_server_environment_until(env, cwd, None)
+}
+
+pub(crate) fn gather_server_environment_until(
+    env: &dyn EnvSource,
+    cwd: String,
+    deadline: Option<Instant>,
+) -> HookEnvironment {
+    let git = detect_git_until(env, &cwd, deadline);
+    HookEnvironment {
+        git,
+        ..gather_host_environment_until(env, cwd, deadline)
+    }
+}
+
+fn gather_host_environment_until(
+    env: &dyn EnvSource,
+    cwd: String,
+    deadline: Option<Instant>,
+) -> HookEnvironment {
     HookEnvironment {
         codex_home: nonempty(env.var("CODEX_HOME"))
             .map(std::path::PathBuf::from)
             .or_else(|| nonempty(env.var("HOME")).map(|home| Path::new(&home).join(".codex"))),
-        remote_host: detect_remote_host(env),
+        remote_host: detect_remote_host_until(env, deadline),
         host: env.local_hostname(),
         cwd,
         ..HookEnvironment::default()
@@ -232,35 +305,47 @@ fn detect_terminal(var: impl Fn(&str) -> Option<String>) -> Option<TerminalIdent
     None
 }
 
-fn detect_tmux(
+fn tmux_env_identity(env: &dyn EnvSource) -> Option<TmuxIdentity> {
+    let pane = nonempty(env.var("TMUX_PANE"))?;
+    let socket = env
+        .var("TMUX")
+        .as_deref()
+        .and_then(tmux_socket)
+        .map(str::to_string);
+    Some(TmuxIdentity {
+        pane: Some(pane),
+        session_name: None,
+        socket,
+    })
+}
+
+fn detect_tmux_until(
     env: &dyn EnvSource,
     inherited: Option<TerminalIdentity>,
+    deadline: Option<Instant>,
 ) -> (Option<TmuxIdentity>, Option<TerminalIdentity>) {
-    let Some(pane) = nonempty(env.var("TMUX_PANE")) else {
+    let Some(mut identity) = tmux_env_identity(env) else {
         return (None, inherited);
     };
-    let tmux_var = env.var("TMUX");
-    let socket = tmux_var.as_deref().and_then(tmux_socket);
-    let reports = list_tmux(env, socket);
+    if deadline_expired(deadline) {
+        return (Some(identity), inherited);
+    }
+    let socket = identity.socket.as_deref();
+    let pane = identity.pane.as_deref().unwrap_or_default();
+    let reports = try_list_tmux(env, socket, deadline).unwrap_or_default();
     let report = reports
         .panes
-        .get(&pane)
+        .get(pane)
         .and_then(|panes| reports.select_pane(panes));
     // Pane ids are per server, so without $TMUX the default server may not own this pane.
     let terminal = match (socket, report) {
         (Some(socket), Some(report)) => reports.displayed_terminal(report, inherited, |id| {
-            session_terminal(env, Some(socket), id, None)
+            session_terminal(env, Some(socket), id, deadline)
         }),
         _ => inherited,
     };
-    (
-        Some(TmuxIdentity {
-            pane: Some(pane),
-            session_name: report.and_then(|report| report.session_name.clone()),
-            socket: socket.map(str::to_string),
-        }),
-        terminal,
-    )
+    identity.session_name = report.and_then(|report| report.session_name.clone());
+    (Some(identity), terminal)
 }
 
 fn tmux_output(
@@ -274,10 +359,7 @@ fn tmux_output(
         args.extend(["-S", socket]);
     }
     args.extend(command);
-    deadline.map_or_else(
-        || env.command_output("tmux", &args),
-        |limit| env.command_output_until("tmux", &args, limit),
-    )
+    command_output(env, "tmux", &args, deadline)
 }
 
 fn session_terminal(
@@ -539,21 +621,38 @@ fn parse_client_report(output: &str) -> Option<(String, ClientReport)> {
     ))
 }
 
-fn detect_git(env: &dyn EnvSource, cwd: &str) -> Option<GitIdentity> {
-    let toplevel = env.command_output("git", &["-C", cwd, "rev-parse", "--show-toplevel"])?;
+fn detect_git_until(
+    env: &dyn EnvSource,
+    cwd: &str,
+    deadline: Option<Instant>,
+) -> Option<GitIdentity> {
+    if cwd.is_empty() || deadline_expired(deadline) {
+        return None;
+    }
+    let toplevel = command_output(
+        env,
+        "git",
+        &["-C", cwd, "rev-parse", "--show-toplevel"],
+        deadline,
+    )?;
     let repo = Path::new(&toplevel)
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string);
-    let branch = env.command_output("git", &["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"]);
+    let branch = command_output(
+        env,
+        "git",
+        &["-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+        deadline,
+    );
     Some(GitIdentity { branch, repo })
 }
 
-fn detect_remote_host(env: &dyn EnvSource) -> Option<String> {
+fn detect_remote_host_until(env: &dyn EnvSource, deadline: Option<Instant>) -> Option<String> {
     nonempty(env.var("SSH_CONNECTION"))?;
     let user = nonempty(env.var("USER")).or_else(|| nonempty(env.var("LOGNAME")))?;
     let hostname = nonempty(env.var("HOSTNAME"))
-        .or_else(|| env.command_output("hostname", &["-s"]))
+        .or_else(|| command_output(env, "hostname", &["-s"], deadline))
         .unwrap_or_else(|| env.local_hostname());
     let short = hostname.split('.').next().unwrap_or(&hostname);
     Some(format!("{user}@{short}"))

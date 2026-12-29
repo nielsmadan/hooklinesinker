@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 mod loopback;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -1609,7 +1609,7 @@ fn doctor_last_sink_error(temp: &std::path::Path) -> String {
     check_detail(&checks, "last_sink_error")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn install_loopback_sink(temp: &std::path::Path) -> std::net::TcpListener {
     let listener = loopback::listen();
     hooklinesinker_isolated(temp)
@@ -4262,6 +4262,304 @@ fn cli_last_consumer_uninstall_reports_remaining_symlinked_hooks_and_cleans_regu
     let codex_after: Value = serde_json::from_slice(&std::fs::read(&codex_path).unwrap()).unwrap();
     assert_eq!(codex_after["unrelated"], Value::Bool(true));
     assert_eq!(codex_after["hooks"], serde_json::json!({}));
+
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[cfg(unix)]
+struct FakeProbeEnv {
+    path_env: String,
+    git_log: PathBuf,
+    tmux_log: PathBuf,
+}
+
+#[cfg(unix)]
+fn setup_slow_probes(temp: &std::path::Path, sleep_secs: &str) -> FakeProbeEnv {
+    let bin_dir = temp.join("slow-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let git_log = temp.join("git-calls.log");
+    let tmux_log = temp.join("tmux-calls.log");
+    for (name, log) in [("git", &git_log), ("tmux", &tmux_log)] {
+        let script = bin_dir.join(name);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '{name}\\n' >> \"{}\"\nsleep {sleep_secs}\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    FakeProbeEnv {
+        path_env,
+        git_log,
+        tmux_log,
+    }
+}
+
+#[cfg(unix)]
+fn probe_call_count(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
+#[cfg(unix)]
+fn assert_clean_ingest_health(temp: &std::path::Path) {
+    let doctor: Value = serde_json::from_slice(
+        &hooklinesinker_isolated(temp)
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let checks = doctor["checks"].as_array().unwrap();
+    for name in ["ingest_problems", "last_sink_error"] {
+        assert!(
+            checks.iter().any(|c| c["name"] == name && c["ok"] == true),
+            "expected {name} ok in {checks:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn slow_git_and_tmux_probes_still_commit_and_deliver_within_ingest_budget() {
+    let temp = unique_temp_dir("slow-probes-loopback");
+    let listener = install_loopback_sink(&temp);
+    let probes = setup_slow_probes(&temp, "0.3");
+    let work_dir = temp.join("repo");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let started = std::time::Instant::now();
+    let (output, delivered) = std::thread::scope(|scope| {
+        let ingest = scope.spawn(|| {
+            hooklinesinker_isolated(&temp)
+                .current_dir(&work_dir)
+                .env("PATH", &probes.path_env)
+                .env("TMUX_PANE", "%0")
+                .env("TMUX", "/tmp/fake-tmux,123,0")
+                .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+                .write_stdin(r#"{"session_id":"slow-probe-session"}"#)
+                .output()
+                .unwrap()
+        });
+        let (stream, event) = loopback::accept_sink_request(&listener);
+        loopback::accept_sink_ok(stream);
+        (ingest.join().unwrap(), event)
+    });
+    let elapsed = started.elapsed();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_500),
+        "ingest took {elapsed:?}, exceeding 1.5s budget"
+    );
+    assert_eq!(delivered["session"]["id"], "slow-probe-session");
+    assert_eq!(delivered["tmux"]["pane"], "%0");
+    assert!(probe_call_count(&probes.git_log) >= 1);
+    assert!(probe_call_count(&probes.tmux_log) >= 1);
+
+    let records: Vec<_> = std::fs::read_dir(temp.join("hooklinesinker/status"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(records.len(), 1);
+    let record: Value = serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    assert_eq!(record["agent"], "claude");
+    assert_eq!(record["session"]["id"], "slow-probe-session");
+    assert_eq!(record["tmux"]["pane"], "%0");
+    assert_clean_ingest_health(&temp);
+
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn ignored_hooks_skip_all_git_and_tmux_probes_and_preserve_neutral_responses() {
+    let temp = unique_temp_dir("ignored-zero-probes");
+    install_isolated(&temp);
+    let probes = setup_slow_probes(&temp, "0.3");
+    let work_dir = temp.join("repo");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // 1. Copilot-child Claude hook (spawned under a `node .../copilot` parent process)
+    let fake_copilot = temp.join("copilot");
+    std::fs::write(
+        &fake_copilot,
+        "const { spawnSync } = require('child_process');\n\
+         const res = spawnSync(process.argv[2], process.argv.slice(3), { stdio: 'inherit' });\n\
+         process.exit(res.status ?? 1);\n",
+    )
+    .unwrap();
+    let mut copilot_child = std::process::Command::new("node");
+    copilot_child
+        .arg(&fake_copilot)
+        .arg(assert_cmd::cargo::cargo_bin("hooklinesinker"))
+        .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+        .current_dir(&work_dir)
+        .env("XDG_STATE_HOME", &temp)
+        .env("HOME", temp.join("home"))
+        .env("XDG_DATA_HOME", temp.join("data"))
+        .env("PATH", &probes.path_env)
+        .env("TMUX_PANE", "%0")
+        .env("TMUX", "/tmp/fake-tmux,123,0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = copilot_child.spawn().unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"session_id":"copilot-child-claude"}"#)
+            .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+
+    // 2. Ignored Copilot subagent (parentAgentId and agentType)
+    for payload in [
+        r#"{"sessionId":"sub-1","parentAgentId":"root-1","toolName":"Bash"}"#,
+        r#"{"sessionId":"sub-2","agentType":"explore","toolName":"Bash"}"#,
+    ] {
+        let output = hooklinesinker_isolated(&temp)
+            .current_dir(&work_dir)
+            .env("PATH", &probes.path_env)
+            .env("TMUX_PANE", "%0")
+            .env("TMUX", "/tmp/fake-tmux,123,0")
+            .args(["ingest", "--agent", "copilot", "--event", "PreToolUse"])
+            .write_stdin(payload)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    }
+
+    // 3. Ignored Antigravity subagent — preserves neutral allow JSON
+    let ag_subagent = include_str!("fixtures/antigravity-stop.json").replace(
+        r#""rootConversationId": "antigravity-conversation""#,
+        r#""rootConversationId": "parent-conversation""#,
+    );
+    let ag_output = hooklinesinker_isolated(&temp)
+        .current_dir(&work_dir)
+        .env("PATH", &probes.path_env)
+        .env("TMUX_PANE", "%0")
+        .env("TMUX", "/tmp/fake-tmux,123,0")
+        .args(["ingest", "--agent", "antigravity", "--event", "Stop"])
+        .write_stdin(ag_subagent)
+        .output()
+        .unwrap();
+    assert!(ag_output.status.success());
+    assert_eq!(
+        String::from_utf8(ag_output.stdout).unwrap(),
+        "{\"decision\":\"allow\"}\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&ag_output.stderr), "");
+
+    assert_eq!(probe_call_count(&probes.git_log), 0);
+    assert_eq!(probe_call_count(&probes.tmux_log), 0);
+
+    let status_dir = temp.join("hooklinesinker/status");
+    let record_count = std::fs::read_dir(&status_dir).map_or(0, Iterator::count);
+    assert_eq!(record_count, 0);
+    assert_clean_ingest_health(&temp);
+
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn delayed_stdin_past_probe_reserve_skips_probes_and_still_delivers_within_budget() {
+    let temp = unique_temp_dir("delayed-stdin-skip-probes");
+    let listener = install_loopback_sink(&temp);
+    let probes = setup_slow_probes(&temp, "0.3");
+    let work_dir = temp.join("repo");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let started = std::time::Instant::now();
+    let (output, delivered) = std::thread::scope(|scope| {
+        let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("hooklinesinker"))
+            .current_dir(&work_dir)
+            .env("XDG_STATE_HOME", &temp)
+            .env("HOME", temp.join("home"))
+            .env("XDG_DATA_HOME", temp.join("data"))
+            .env("PATH", &probes.path_env)
+            .env("TMUX_PANE", "%0")
+            .env("TMUX", "/tmp/fake-tmux,123,0")
+            .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = scope.spawn(move || {
+            use std::io::Write;
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            stdin
+                .write_all(br#"{"session_id":"delayed-stdin-session"}"#)
+                .unwrap();
+        });
+        let (stream, event) = loopback::accept_sink_request(&listener);
+        loopback::accept_sink_ok(stream);
+        writer.join().unwrap();
+        (child.wait_with_output().unwrap(), event)
+    });
+    let elapsed = started.elapsed();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_500),
+        "ingest took {elapsed:?}, exceeding 1.5s budget"
+    );
+    assert_eq!(delivered["session"]["id"], "delayed-stdin-session");
+    assert_eq!(delivered["tmux"]["pane"], "%0");
+    assert_eq!(probe_call_count(&probes.git_log), 0);
+    assert_eq!(probe_call_count(&probes.tmux_log), 0);
+
+    let records: Vec<_> = std::fs::read_dir(temp.join("hooklinesinker/status"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(records.len(), 1);
+    let record: Value = serde_json::from_slice(&std::fs::read(&records[0]).unwrap()).unwrap();
+    assert_eq!(record["agent"], "claude");
+    assert_eq!(record["session"]["id"], "delayed-stdin-session");
+    assert_eq!(record["tmux"]["pane"], "%0");
+    assert_clean_ingest_health(&temp);
 
     std::fs::remove_dir_all(temp).unwrap();
 }

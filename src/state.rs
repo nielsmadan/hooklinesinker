@@ -22,7 +22,7 @@ use crate::revisions::{
 };
 use crate::sinks::{SinkStates, claim_due_retries, next_sink_state};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -824,6 +824,18 @@ impl LockedLedger<'_> {
             problems,
         };
         let now = Timestamp::now();
+        let prechecked = PrecheckedLiveness::new(
+            liveness,
+            records
+                .iter()
+                .filter(|(_, stored)| {
+                    !current.is_some_and(|event| {
+                        event.binding_id == stored.status.binding_id
+                            || is_same_session_in_process(event, &stored.status)
+                    })
+                })
+                .filter_map(|(_, stored)| stored.status.process.as_ref()),
+        );
         for (path, mut stored) in records {
             if current.is_some_and(|event| event.binding_id == stored.status.binding_id) {
                 continue;
@@ -866,7 +878,7 @@ impl LockedLedger<'_> {
                     }
                 }
             }
-            if is_sweepable(&stored, liveness, now) {
+            if is_sweepable(&stored, &prechecked, now) {
                 match self.remove_status(&path, Some(stored), true) {
                     Ok(removal) => outcome.events.extend(removal),
                     Err(e) => outcome.problems.push(removal_problem(&path, &e)),
@@ -1001,10 +1013,18 @@ impl StatusStore {
             ));
         }
         let now = Timestamp::now();
+        let prechecked = PrecheckedLiveness::new(
+            liveness,
+            snapshot
+                .records
+                .iter()
+                .filter(|(_, stored)| !stored.retired)
+                .filter_map(|(_, stored)| stored.status.process.as_ref()),
+        );
         Ok(snapshot
             .records
             .iter()
-            .filter(|(_, stored)| !stored.retired && is_sweepable(stored, liveness, now))
+            .filter(|(_, stored)| !stored.retired && is_sweepable(stored, &prechecked, now))
             .count())
     }
 
@@ -1042,11 +1062,23 @@ impl StatusStore {
             ended: Vec::new(),
             problems: listed.problems,
         };
-        for path in &listed.paths {
-            let stored = read_stored(path);
+        let entries: Vec<_> = listed
+            .paths
+            .iter()
+            .map(|path| (path, read_stored(path)))
+            .collect();
+        let prechecked = PrecheckedLiveness::new(
+            liveness,
+            entries
+                .iter()
+                .filter_map(|(_, stored)| stored.as_ref())
+                .filter(|stored| !stored.retired)
+                .filter_map(|stored| stored.status.process.as_ref()),
+        );
+        for (path, stored) in entries {
             let sweepable = stored
                 .as_ref()
-                .is_some_and(|stored| is_sweepable(stored, liveness, now));
+                .is_some_and(|stored| !stored.retired && is_sweepable(stored, &prechecked, now));
             match ledger.remove_status(path, stored, sweepable) {
                 Ok(removal) => {
                     outcome.removed += 1;
@@ -1174,13 +1206,23 @@ impl StatusStore {
     ) -> io::Result<LiveSessionsSnapshot> {
         let _guard = self.lock()?;
         let snapshot = self.read_all()?;
+        let prechecked = PrecheckedLiveness::new(
+            liveness,
+            snapshot
+                .records
+                .iter()
+                .filter(|(_, stored)| !stored.retired)
+                .map(|(_, stored)| &stored.status)
+                .filter(|event| crate::environment::matches_tmux_socket(event, socket))
+                .filter_map(|event| event.process.as_ref()),
+        );
         let mut sessions: Vec<_> = snapshot
             .records
             .into_iter()
             .filter(|(_, stored)| !stored.retired)
             .map(|(_, stored)| stored.status)
             .filter(|event| crate::environment::matches_tmux_socket(event, socket))
-            .filter(|event| is_live(event, liveness))
+            .filter(|event| is_live(event, &prechecked))
             .collect();
         sessions.sort_by(|a, b| recency_key(a).cmp(&recency_key(b)));
         Ok(LiveSessionsSnapshot {
@@ -1213,12 +1255,20 @@ impl StatusStore {
     ) -> io::Result<SessionsEnvelope> {
         let _guard = self.lock()?;
         let snapshot = self.read_all()?;
+        let prechecked = PrecheckedLiveness::new(
+            liveness,
+            snapshot
+                .records
+                .iter()
+                .filter(|(_, stored)| !stored.retired)
+                .filter_map(|(_, stored)| stored.status.process.as_ref()),
+        );
         let mut sessions: Vec<_> = snapshot
             .records
             .into_iter()
             .filter(|(_, stored)| !stored.retired)
             .map(|(path, stored)| (path, stored.status))
-            .filter(|(_, event)| is_live(event, liveness))
+            .filter(|(_, event)| is_live(event, &prechecked))
             .map(|(_, event)| event)
             .collect();
         // Consumers replay these in order, so the newest record for a terminal lands last.
@@ -1672,6 +1722,52 @@ fn cap_health_problems(problems: &mut Vec<HealthProblem>) {
 pub(crate) struct SessionsEnvelope {
     pub sessions: Vec<StatusEvent>,
     pub problems: Vec<HealthProblem>,
+}
+
+struct PrecheckedLiveness<'a, L: ProcessLiveness + ?Sized> {
+    inner: &'a L,
+    checked: HashMap<u32, Vec<(String, String, bool)>>,
+}
+
+impl<'a, L: ProcessLiveness + ?Sized> PrecheckedLiveness<'a, L> {
+    fn new<'b>(inner: &'a L, identities: impl IntoIterator<Item = &'b ProcessIdentity>) -> Self {
+        let identities: Vec<&'b ProcessIdentity> = identities.into_iter().collect();
+        if identities.is_empty() {
+            return Self {
+                inner,
+                checked: HashMap::new(),
+            };
+        }
+        let results = inner.processes_alive(&identities);
+        let mut checked: HashMap<u32, Vec<(String, String, bool)>> =
+            HashMap::with_capacity(identities.len());
+        for (identity, alive) in identities.into_iter().zip(results) {
+            let entries = checked.entry(identity.pid).or_default();
+            if let Some((_, _, existing)) = entries.iter_mut().find(|(started_at, host, _)| {
+                started_at == &identity.started_at && host == &identity.host
+            }) {
+                *existing = alive;
+            } else {
+                entries.push((identity.started_at.clone(), identity.host.clone(), alive));
+            }
+        }
+        Self { inner, checked }
+    }
+}
+
+impl<L: ProcessLiveness + ?Sized> ProcessLiveness for PrecheckedLiveness<'_, L> {
+    fn process_is_alive(&self, identity: &ProcessIdentity) -> bool {
+        self.checked
+            .get(&identity.pid)
+            .and_then(|entries| {
+                entries.iter().find_map(|(started_at, host, alive)| {
+                    (started_at.as_str() == identity.started_at.as_str()
+                        && host.as_str() == identity.host.as_str())
+                    .then_some(*alive)
+                })
+            })
+            .unwrap_or_else(|| self.inner.process_is_alive(identity))
+    }
 }
 
 fn is_live(event: &StatusEvent, liveness: &(impl ProcessLiveness + ?Sized)) -> bool {
@@ -2664,5 +2760,138 @@ mod tests {
         assert_eq!(on_disk.status.phase, Phase::Idle);
         assert_eq!(on_disk.status.activity.subagents, 0);
         assert_eq!(on_disk.status.activity.tool, None);
+    }
+
+    struct CountingLiveness {
+        live_pids: Vec<u32>,
+        truncate_batch: bool,
+        single_calls: std::cell::RefCell<Vec<u32>>,
+        batch_calls: std::cell::RefCell<Vec<Vec<u32>>>,
+    }
+
+    impl CountingLiveness {
+        fn new(live_pids: Vec<u32>, truncate_batch: bool) -> Self {
+            Self {
+                live_pids,
+                truncate_batch,
+                single_calls: std::cell::RefCell::new(Vec::new()),
+                batch_calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.single_calls.borrow_mut().clear();
+            self.batch_calls.borrow_mut().clear();
+        }
+    }
+
+    impl ProcessLiveness for CountingLiveness {
+        fn process_is_alive(&self, identity: &ProcessIdentity) -> bool {
+            self.single_calls.borrow_mut().push(identity.pid);
+            self.live_pids.contains(&identity.pid)
+        }
+
+        fn processes_alive(&self, identities: &[&ProcessIdentity]) -> Vec<bool> {
+            let mut pids: Vec<u32> = identities.iter().map(|id| id.pid).collect();
+            pids.sort_unstable();
+            self.batch_calls.borrow_mut().push(pids);
+            let mut results: Vec<bool> = identities
+                .iter()
+                .map(|id| self.live_pids.contains(&id.pid))
+                .collect();
+            if self.truncate_batch {
+                results.truncate(1);
+            }
+            results
+        }
+    }
+
+    #[test]
+    fn ledger_queries_batch_liveness() {
+        let dir = TempDir::new("st-batch-liveness");
+        let store = StatusStore::open(&dir.0).unwrap();
+        let socket_a = "/tmp/tmux-1000/socket-a";
+        let socket_b = "/tmp/tmux-1000/socket-b";
+        let write_record = |binding_id: String, pid: u32, socket: &str, retired: bool| {
+            let mut value = legacy_record();
+            value["bindingId"] = json!(binding_id);
+            value["session"]["id"] = json!(format!("sess-{pid}"));
+            value["process"] =
+                json!({"pid": pid, "startedAt": "2026-10-08T00:00:00Z", "host": "h"});
+            value["tmux"] =
+                json!({"pane": format!("%{pid}"), "sessionName": "dev", "socket": socket});
+            let event: StatusEvent = serde_json::from_value(value).unwrap();
+            StoredStatus {
+                own_phase: event.phase,
+                move_seq: None,
+                children: Children::new(),
+                held: false,
+                parallel: false,
+                retired,
+                retained: false,
+                status: event,
+            }
+            .write(&store.binding_path(&binding_id).unwrap())
+            .unwrap();
+        };
+
+        write_record("1".repeat(64), 101, socket_a, false);
+        write_record("2".repeat(64), 102, socket_a, false);
+        write_record("3".repeat(64), 103, socket_b, false);
+        write_record("4".repeat(64), 104, socket_a, true);
+
+        let liveness = CountingLiveness::new(vec![101, 103], false);
+
+        assert_eq!(store.dead_records(&liveness).unwrap(), 1);
+        assert_eq!(*liveness.batch_calls.borrow(), vec![vec![101, 102, 103]]);
+        assert_eq!(*liveness.single_calls.borrow(), [] as [u32; 0]);
+
+        liveness.reset_counts();
+        let envelope = store.read_sessions_envelope(&liveness).unwrap();
+        assert_eq!(envelope.sessions.len(), 2);
+        assert_eq!(*liveness.batch_calls.borrow(), vec![vec![101, 102, 103]]);
+        assert_eq!(*liveness.single_calls.borrow(), [] as [u32; 0]);
+
+        liveness.reset_counts();
+        let tmux = store.live_tmux_sessions(socket_a, &liveness).unwrap();
+        assert_eq!(tmux.sessions.len(), 1);
+        assert_eq!(tmux.sessions[0].session.id, "sess-101");
+        assert_eq!(*liveness.batch_calls.borrow(), vec![vec![101, 102]]);
+        assert_eq!(*liveness.single_calls.borrow(), [] as [u32; 0]);
+
+        liveness.reset_counts();
+        let swept = store.sweep(&liveness).unwrap();
+        assert_eq!(swept.events.len(), 1);
+        assert_eq!(
+            *liveness.batch_calls.borrow(),
+            vec![vec![101, 102, 103, 104]]
+        );
+        assert_eq!(*liveness.single_calls.borrow(), [] as [u32; 0]);
+
+        write_record("5".repeat(64), 105, socket_a, true);
+        liveness.reset_counts();
+        let reset = store.reset(&liveness).unwrap();
+        assert_eq!(reset.removed, 3);
+        assert_eq!(*liveness.batch_calls.borrow(), vec![vec![101, 103]]);
+        assert_eq!(*liveness.single_calls.borrow(), [] as [u32; 0]);
+    }
+
+    #[test]
+    fn prechecked_liveness_falls_back_when_batch_is_short() {
+        let p1 = ProcessIdentity {
+            pid: 201,
+            started_at: "2026-10-08T00:00:00Z".into(),
+            host: "h".into(),
+        };
+        let p2 = ProcessIdentity {
+            pid: 202,
+            started_at: "2026-10-08T00:00:00Z".into(),
+            host: "h".into(),
+        };
+        let truncated = CountingLiveness::new(vec![201, 202], true);
+        let prechecked = PrecheckedLiveness::new(&truncated, [&p1, &p2]);
+        assert!(prechecked.process_is_alive(&p1));
+        assert!(prechecked.process_is_alive(&p2));
+        assert_eq!(*truncated.single_calls.borrow(), vec![202]);
     }
 }

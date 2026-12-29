@@ -126,7 +126,7 @@ TypeScript adapters, and 5 Rust integration suites (`Cargo.toml` sets `autotests
 | `src/ingest.rs`, `normalize.rs`, `codex.rs` | Capped stdin read, ingest/refresh/reset flows, canonicalization/normalization, Codex title index |
 | `src/lifecycle.rs`, `details.rs`, `children.rs` | Session-role hints, tri-state detail merging/sanitization, tracked child aggregation |
 | `src/state.rs`, `revisions.rs`, `persistence.rs` | Status ledger, sweeps, retention, health log, monotonic revision clock, private atomic I/O & locks |
-| `src/processes.rs`, `environment.rs` | Ancestor/process-table discovery, liveness, tmux/terminal/Git/SSH probes |
+| `src/processes.rs`, `environment.rs` | Targeted ancestor discovery, batched liveness, budgeted tmux/terminal/Git/SSH probes |
 | `src/install.rs`, `consumers.rs`, `sinks.rs`, `paths.rs` | Versioned activation, `--executable` declarations, consumer registry, HTTP sink fan-out/backoff, XDG roots |
 | `adapters/opencode-hooklinesinker.ts` | Embedded TypeScript plugin shared by OpenCode (1.x & 2.x) and Kilo |
 | `adapters/pi-hooklinesinker.ts` | Embedded TypeScript extension for Pi |
