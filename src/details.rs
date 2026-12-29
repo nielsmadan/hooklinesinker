@@ -47,7 +47,7 @@ pub(crate) enum HookScope {
     OpenCodeServer,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EventTraits {
     pub kind: DetailKind,
     pub turn_start: bool,
@@ -55,6 +55,22 @@ pub(crate) struct EventTraits {
     pub preserve_permission: bool,
     pub subagent_origin: bool,
     pub live_background_children: Option<u32>,
+    pub stop_activity: Option<StopActivity>,
+}
+
+// What a Claude root Stop or StopFailure reported about non-child background work and
+// scheduled wakeups. None counts mean the native payload carried no usable array, so the
+// wire fields read as unknown rather than zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StopActivity {
+    pub background_tasks: Option<u32>,
+    pub scheduled_wakeups: Option<u32>,
+    pub background_task_ids: Vec<String>,
+    pub scheduled_wakeup_ids: Vec<String>,
+}
+
+fn published_ids(ids: &[String]) -> Option<Vec<String>> {
+    (!ids.is_empty()).then(|| ids.to_vec())
 }
 
 const MAX_DETAIL_SCALARS: usize = 120;
@@ -272,6 +288,22 @@ pub(crate) fn merged_activity(
     } else {
         (earlier.tool, earlier.problem)
     };
+    let (background_tasks, scheduled_wakeups, background_task_ids, scheduled_wakeup_ids) =
+        match &traits.stop_activity {
+            Some(report) => (
+                report.background_tasks,
+                report.scheduled_wakeups,
+                published_ids(&report.background_task_ids),
+                published_ids(&report.scheduled_wakeup_ids),
+            ),
+            None if traits.turn_start && !traits.subagent_origin => (None, None, None, None),
+            None => (
+                earlier.background_tasks,
+                earlier.scheduled_wakeups,
+                earlier.background_task_ids,
+                earlier.scheduled_wakeup_ids,
+            ),
+        };
     Activity {
         tool: if !is_active(aggregate.after) || own.leaves_activity() {
             None
@@ -284,6 +316,10 @@ pub(crate) fn merged_activity(
         subagents,
         context_percent: details.context_percent.apply(earlier.context_percent),
         turns: earlier.turns.saturating_add(u32::from(traits.turn_start)),
+        background_tasks,
+        scheduled_wakeups,
+        background_task_ids,
+        scheduled_wakeup_ids,
     }
 }
 
@@ -551,6 +587,7 @@ mod tests {
             subagents: 0,
             context_percent: Some(40),
             turns: 3,
+            ..Activity::default()
         }
     }
 

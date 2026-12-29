@@ -101,3 +101,34 @@ and phases, but the number of tracked children that are not idle now reaches the
 `activity.subagents`, and for Claude normalization also derives a count of live child entries
 from `background_tasks[]` beside the boolean, still discarding everything else in that array.
 A change in that count is forwarded even when the aggregate phase does not change.
+
+## Amendment (2026-12-29): Claude background work and scheduled wakeups
+
+A Claude root `Stop` or `StopFailure` can arrive while the session still has live non-child
+background work (a shell task, for example) or a session-scoped scheduled wakeup; a consumer
+explaining an idle row — or deciding whether to close or retire one — needs to see that. The
+status record therefore gains four optional protocol-1 fields inside `activity`:
+`backgroundTasks` and `scheduledWakeups` (counts) and `backgroundTaskIds` and
+`scheduledWakeupIds` (ID lists). This extends the allowlist of the child-agents amendment above
+by the two counts and the permitted IDs, and by nothing else:
+
+- The two counts are numbers derived from the arrays' shapes: `backgroundTasks` counts the live
+  `background_tasks[]` entries whose task type is not a child type (same liveness rule as the
+  child count — a missing `status` is live; terminal and malformed statuses and non-task values
+  are excluded), and `scheduledWakeups` is the length of `session_crons[]`. A present empty
+  array yields zero; a missing, null, or non-array value yields unknown, so the field is
+  omitted even after a stop that reported it.
+- The only raw values ever retained or forwarded from either array are `id` strings from the
+  two permitted sources: a live native task whose exact `type` is `shell`, and an object in
+  `session_crons`. A published ID must be a plain token (`[A-Za-z0-9][A-Za-z0-9_-]*`, 1–64
+  ASCII bytes); invalid values are skipped, at most ten IDs are published across both lists
+  (shell IDs first, source order within each), and an empty list is omitted. Entries of
+  unknown, `monitor`, and child types publish no IDs, and child tracking is
+  unchanged: no raw child ID is stored, only digests.
+
+Commands, descriptions, prompts, schedules, and every other field of the two arrays remain
+unread and discarded, as before. The fields appear only on Claude root `Stop`/`StopFailure`,
+clear to unknown at the next root turn start, and unrelated events keep the last stop's values.
+They are additive and optional: no protocol bump, older records parse without them, and older
+binaries ignore them. What a consumer concludes from them — close, retire, or wait — is that
+consumer's own policy, not a capability change.

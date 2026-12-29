@@ -1,7 +1,7 @@
 use crate::agents::{EventSource, SubagentSource, profile};
 use crate::details::{
-    DetailKind, Details, EventTraits, Field, HookScope, effort_field, percent_field, problem_token,
-    text_field,
+    DetailKind, Details, EventTraits, Field, HookScope, StopActivity, effort_field, percent_field,
+    problem_token, text_field,
 };
 use crate::events::{DetailRole, EventAction, EventLookup, native_event_lookup, native_event_role};
 use crate::lifecycle::{OPENCODE_PLUGIN_UNLOADED, subagent_id};
@@ -83,18 +83,111 @@ fn live_child_count(value: &serde_json::Value) -> usize {
                 .get("type")
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|t| CHILD_WORK_TYPES.contains(&t));
-            if !is_child_type {
-                return false;
-            }
-            match task.get("status") {
-                None => true,
-                Some(serde_json::Value::String(status)) => {
-                    status == "running" || status == "pending"
-                }
-                Some(_) => false,
-            }
+            is_child_type && task_is_live(task)
         })
         .count()
+}
+
+fn task_is_live(task: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match task.get("status") {
+        None => true,
+        Some(serde_json::Value::String(status)) => status == "running" || status == "pending",
+        Some(_) => false,
+    }
+}
+
+const MAX_TASK_ID_BYTES: usize = 64;
+const MAX_STOP_ACTIVITY_IDS: usize = 10;
+
+// Only `id` values from live `shell` tasks and from `session_crons` objects are locally
+// actionable and safe to publish; every other field of either array is discarded.
+fn claude_stop_activity(native: &serde_json::Value) -> StopActivity {
+    let tasks = native
+        .get("background_tasks")
+        .and_then(serde_json::Value::as_array);
+    let crons = native
+        .get("session_crons")
+        .and_then(serde_json::Value::as_array);
+    let background_task_ids =
+        tasks.map_or_default(|tasks| shell_task_ids(tasks, MAX_STOP_ACTIVITY_IDS));
+    // Shell IDs are selected first, so whatever of the shared budget they leave is all
+    // the wakeup list may take.
+    let scheduled_wakeup_ids = crons.map_or_default(|crons| {
+        wakeup_ids(crons, MAX_STOP_ACTIVITY_IDS - background_task_ids.len())
+    });
+    StopActivity {
+        background_tasks: tasks.map(|tasks| count_live_background_tasks(tasks)),
+        scheduled_wakeups: crons.map(|crons| u32::try_from(crons.len()).unwrap_or(u32::MAX)),
+        background_task_ids,
+        scheduled_wakeup_ids,
+    }
+}
+
+fn count_live_background_tasks(tasks: &[serde_json::Value]) -> u32 {
+    let live = tasks
+        .iter()
+        .filter(|task| {
+            let Some(task) = task.as_object() else {
+                return false;
+            };
+            let is_background_type = task
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| !CHILD_WORK_TYPES.contains(&t));
+            is_background_type && task_is_live(task)
+        })
+        .count();
+    u32::try_from(live).unwrap_or(u32::MAX)
+}
+
+// Collects at most `limit` valid IDs, so a large array never allocates one string per
+// eligible entry before the shared cap trims the list.
+fn shell_task_ids(tasks: &[serde_json::Value], limit: usize) -> Vec<String> {
+    let mut ids = Vec::with_capacity(limit);
+    for task in tasks {
+        if ids.len() == limit {
+            break;
+        }
+        let Some(object) = task.as_object() else {
+            continue;
+        };
+        let is_live_shell = object.get("type").and_then(serde_json::Value::as_str) == Some("shell")
+            && task_is_live(object);
+        if !is_live_shell {
+            continue;
+        }
+        if let Some(id) = publishable_id(object.get("id")) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn wakeup_ids(crons: &[serde_json::Value], limit: usize) -> Vec<String> {
+    let mut ids = Vec::with_capacity(limit);
+    for cron in crons {
+        if ids.len() == limit {
+            break;
+        }
+        if let Some(id) = cron
+            .as_object()
+            .and_then(|cron| publishable_id(cron.get("id")))
+        {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn publishable_id(id: Option<&serde_json::Value>) -> Option<String> {
+    let id = id.and_then(serde_json::Value::as_str)?;
+    let bytes = id.as_bytes();
+    let plain_token = (1..=MAX_TASK_ID_BYTES).contains(&bytes.len())
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+    plain_token.then(|| id.to_string())
 }
 
 fn compacts(phase: Phase, event: &str, native: &serde_json::Value) -> bool {
@@ -218,11 +311,14 @@ fn read_details(
 
 fn read_traits(
     agent: Agent,
+    event: &str,
     native: &serde_json::Value,
     kind: DetailKind,
     role: DetailRole,
 ) -> EventTraits {
     let reports_tasks = profile(agent).subagent_source == SubagentSource::BackgroundTasks;
+    let subagent_origin = !matches!(agent, Agent::Devin | Agent::Copilot | Agent::Cursor)
+        && subagent_id(native).is_some();
     EventTraits {
         kind,
         turn_start: role == DetailRole::TurnStart,
@@ -233,12 +329,15 @@ fn read_traits(
         },
         preserve_permission: matches!(agent, Agent::Devin | Agent::Copilot)
             && matches!(role, DetailRole::ToolStart | DetailRole::ToolEnd),
-        subagent_origin: !matches!(agent, Agent::Devin | Agent::Copilot | Agent::Cursor)
-            && subagent_id(native).is_some(),
+        subagent_origin,
         live_background_children: native
             .get("background_tasks")
             .filter(|tasks| reports_tasks && tasks.is_array())
             .map(|tasks| u32::try_from(live_child_count(tasks)).unwrap_or(u32::MAX)),
+        stop_activity: (agent == Agent::Claude
+            && matches!(event, "Stop" | "StopFailure")
+            && !subagent_origin)
+            .then(|| claude_stop_activity(native)),
     }
 }
 
@@ -254,6 +353,10 @@ enum MappedAction {
 
 // Sessionless events may reach terminal-keyed sinks but cannot enter the ledger; the variant
 // enforces this across ingestion paths.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "immediately unpacked in ingest without heap allocation"
+)]
 #[derive(Debug)]
 pub(crate) enum Normalized {
     Recordable(StatusEvent, Details, EventTraits),
@@ -752,7 +855,7 @@ fn prepare_canonical_value(
         return Ok(PreNormalize::Ignored);
     }
     let details = read_details(agent, event, &input, phase, role);
-    let traits = read_traits(agent, &input, kind, role);
+    let traits = read_traits(agent, event, &input, kind, role);
     Ok(PreNormalize::Ready(PreparedEvent {
         native: input,
         session_id,
@@ -1061,6 +1164,145 @@ mod tests {
             };
             assert_eq!(direct_event.session.cwd, expected);
         }
+    }
+
+    #[test]
+    fn only_claude_root_stop_events_report_activity() {
+        let input = serde_json::json!({
+            "session_id": "s",
+            "background_tasks": [{"id": "sh1", "type": "shell", "status": "running"}],
+            "session_crons": [{"id": "cron-1"}]
+        });
+        for (agent, event) in [
+            (Agent::Claude, "UserPromptSubmit"),
+            (Agent::Claude, "PreToolUse"),
+            (Agent::Claude, "SessionStart"),
+            (Agent::Claude, "Interrupt"),
+            (Agent::Codex, "Stop"),
+            (Agent::Qwen, "StopFailure"),
+        ] {
+            let (_, traits) = read_of(agent, event, &input);
+            assert_eq!(traits.stop_activity, None, "{agent:?} {event}");
+        }
+
+        let child_stop = serde_json::json!({
+            "session_id": "s",
+            "agent_id": "child",
+            "background_tasks": [{"id": "sh1", "type": "shell", "status": "running"}],
+            "session_crons": [{"id": "cron-1"}]
+        });
+        let (_, traits) = read_of(Agent::Claude, "Stop", &child_stop);
+        assert!(traits.subagent_origin);
+        assert_eq!(traits.stop_activity, None);
+    }
+
+    #[test]
+    fn missing_or_malformed_stop_arrays_report_unknown() {
+        for input in [
+            serde_json::json!({"session_id": "s"}),
+            serde_json::json!({"session_id": "s", "background_tasks": null, "session_crons": null}),
+            serde_json::json!({"session_id": "s", "background_tasks": "x", "session_crons": {}}),
+            serde_json::json!({"session_id": "s", "background_tasks": {}, "session_crons": 3}),
+        ] {
+            let (_, traits) = read_of(Agent::Claude, "Stop", &input);
+            let report = traits
+                .stop_activity
+                .unwrap_or_else(|| panic!("{input} still reports unknown activity"));
+            assert_eq!(report.background_tasks, None, "{input}");
+            assert_eq!(report.scheduled_wakeups, None, "{input}");
+            assert_eq!(report.background_task_ids, Vec::<String>::new(), "{input}");
+            assert_eq!(report.scheduled_wakeup_ids, Vec::<String>::new(), "{input}");
+        }
+
+        let empty =
+            serde_json::json!({"session_id": "s", "background_tasks": [], "session_crons": []});
+        let (_, traits) = read_of(Agent::Claude, "Stop", &empty);
+        let report = traits.stop_activity.expect("arrays are present");
+        assert_eq!(report.background_tasks, Some(0));
+        assert_eq!(report.scheduled_wakeups, Some(0));
+    }
+
+    #[test]
+    fn published_ids_are_plain_tokens_capped_across_both_lists() {
+        let mut tasks: Vec<serde_json::Value> = (1..=8)
+            .map(|n| serde_json::json!({"id": format!("sh{n}"), "type": "shell", "status": "running"}))
+            .collect();
+        tasks.push(serde_json::json!({"id": "sh9", "type": "shell"}));
+        tasks.push(serde_json::json!({"id": "invalid id", "type": "shell", "status": "running"}));
+        tasks.push(serde_json::json!({"id": "-lead", "type": "shell", "status": "running"}));
+        tasks.push(serde_json::json!({"id": "a".repeat(65), "type": "shell", "status": "running"}));
+        tasks.push(serde_json::json!({"id": "", "type": "shell", "status": "running"}));
+        tasks.push(serde_json::json!({"id": "un_qu-al1", "type": "shell", "status": "pending"}));
+        tasks.push(serde_json::json!({"id": 9, "type": "shell", "status": "running"}));
+        tasks.push(serde_json::json!({"id": "gr\u{00f6}n", "type": "shell", "status": "running"}));
+        let input = serde_json::json!({
+            "session_id": "s",
+            "background_tasks": tasks,
+            "session_crons": [
+                {"id": "cron-1"},
+                {"id": "cron-2"},
+                {"id": "cron-3"},
+                {"id": "bad cron"},
+                {"id": null}
+            ]
+        });
+        let (_, traits) = read_of(Agent::Claude, "Stop", &input);
+        let report = traits.stop_activity.expect("Stop reports its activity");
+        // Counts stay independent of ID validation: sixteen live shell tasks
+        // and five cron entries.
+        assert_eq!(report.background_tasks, Some(16));
+        assert_eq!(report.scheduled_wakeups, Some(5));
+        assert_eq!(
+            report.background_task_ids,
+            vec![
+                "sh1",
+                "sh2",
+                "sh3",
+                "sh4",
+                "sh5",
+                "sh6",
+                "sh7",
+                "sh8",
+                "sh9",
+                "un_qu-al1"
+            ]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        );
+        // The ten-ID cap is spent on shell IDs, so no wakeup ID is published.
+        assert_eq!(report.scheduled_wakeup_ids, Vec::<String>::new());
+    }
+
+    #[test]
+    fn published_ids_share_the_cap_between_the_shell_and_wakeup_lists() {
+        let tasks: Vec<serde_json::Value> = (1..=8)
+            .map(|n| {
+                serde_json::json!({"id": format!("sh{n}"), "type": "shell", "status": "running"})
+            })
+            .collect();
+        let crons: Vec<serde_json::Value> = (1..=3)
+            .map(|n| serde_json::json!({"id": format!("cron-{n}")}))
+            .collect();
+        let input = serde_json::json!({
+            "session_id": "s",
+            "background_tasks": tasks,
+            "session_crons": crons
+        });
+        let (_, traits) = read_of(Agent::Claude, "Stop", &input);
+        let report = traits.stop_activity.expect("Stop reports its activity");
+        assert_eq!(report.background_tasks, Some(8));
+        assert_eq!(report.scheduled_wakeups, Some(3));
+        // Eight shell IDs leave two of the ten-ID budget, so only the first two
+        // wakeups are published, in source order.
+        assert_eq!(
+            report.background_task_ids,
+            (1..=8).map(|n| format!("sh{n}")).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            report.scheduled_wakeup_ids,
+            vec!["cron-1".to_string(), "cron-2".to_string()]
+        );
     }
 
     fn env() -> HookEnvironment {

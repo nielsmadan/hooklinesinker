@@ -696,6 +696,9 @@ fn background_task_descriptions_never_reach_sinks_or_the_ledger() {
         "background_tasks": [
             {"id": "t1", "type": "subagent", "status": "running", "description": "private-desc", "agent_type": "general-purpose"},
             {"id": "t2", "type": "shell", "status": "running", "command": "private-cmd"}
+        ],
+        "session_crons": [
+            {"id": "c1", "schedule": "private-schedule", "recurring": true, "prompt": "private-prompt"}
         ]
     }"#;
 
@@ -705,8 +708,19 @@ fn background_task_descriptions_never_reach_sinks_or_the_ledger() {
         let text = String::from_utf8_lossy(body);
         assert!(!text.contains("private-desc"), "{text}");
         assert!(!text.contains("private-cmd"), "{text}");
+        assert!(!text.contains("private-schedule"), "{text}");
+        assert!(!text.contains("private-prompt"), "{text}");
         assert!(!text.contains("description"), "{text}");
         assert!(!text.contains("command"), "{text}");
+        let event: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            event["activity"]["backgroundTaskIds"],
+            serde_json::json!(["t2"])
+        );
+        assert_eq!(
+            event["activity"]["scheduledWakeupIds"],
+            serde_json::json!(["c1"])
+        );
     }
 
     let status_dir = root.join("status");
@@ -714,6 +728,188 @@ fn background_task_descriptions_never_reach_sinks_or_the_ledger() {
         let contents = std::fs::read_to_string(entry.unwrap().path()).unwrap();
         assert!(!contents.contains("private-desc"), "{contents}");
         assert!(!contents.contains("private-cmd"), "{contents}");
+        assert!(!contents.contains("private-schedule"), "{contents}");
+        assert!(!contents.contains("private-prompt"), "{contents}");
+        assert!(contents.contains("\"t2\""), "{contents}");
+        assert!(contents.contains("\"c1\""), "{contents}");
+    }
+}
+
+const MIXED_STOP_ACTIVITY: &str = r#"{
+    "session_id": "s",
+    "background_tasks": [
+        {"id": "sh1", "type": "shell", "status": "running"},
+        {"id": "sh2", "type": "shell", "status": "completed"},
+        {"id": "m1", "type": "monitor", "status": "running"},
+        {"id": "f1", "type": "future-type", "status": "pending"},
+        {"type": "shell"},
+        {"id": "c2", "type": "subagent", "status": "running"},
+        {"id": "w1", "type": "workflow"},
+        {"id": "x1", "type": 3, "status": "running"},
+        "not-a-task",
+        {"id": "sh3", "type": "shell", "status": 3}
+    ],
+    "session_crons": [
+        {"id": "cron-1"},
+        {"id": "cron-2"},
+        "not-a-cron"
+    ]
+}"#;
+
+#[test]
+fn claude_stop_reports_background_work_and_wakeups_until_the_next_turn() {
+    let bodies = forwarded_bodies(
+        Agent::Claude,
+        &[
+            step("Stop", MIXED_STOP_ACTIVITY),
+            step("PostToolUse", r#"{"session_id":"s","tool_name":"Bash"}"#),
+            step("UserPromptSubmit", r#"{"session_id":"s"}"#),
+        ],
+    );
+    assert_eq!(bodies.len(), 3);
+    // Live child entries keep the aggregate phase working, exactly as before.
+    assert_eq!(bodies[0]["phase"], "working");
+    assert_eq!(bodies[0]["activity"]["subagents"], 2);
+    assert_eq!(bodies[0]["activity"]["backgroundTasks"], 4);
+    assert_eq!(bodies[0]["activity"]["scheduledWakeups"], 3);
+    assert_eq!(
+        bodies[0]["activity"]["backgroundTaskIds"],
+        serde_json::json!(["sh1"])
+    );
+    assert_eq!(
+        bodies[0]["activity"]["scheduledWakeupIds"],
+        serde_json::json!(["cron-1", "cron-2"])
+    );
+    // An unrelated event keeps the last stop values.
+    assert_eq!(bodies[1]["activity"]["backgroundTasks"], 4);
+    assert_eq!(bodies[1]["activity"]["scheduledWakeups"], 3);
+    assert_eq!(
+        bodies[1]["activity"]["backgroundTaskIds"],
+        serde_json::json!(["sh1"])
+    );
+    assert_eq!(
+        bodies[1]["activity"]["scheduledWakeupIds"],
+        serde_json::json!(["cron-1", "cron-2"])
+    );
+    // The next root turn start clears both counts and ID lists to unknown.
+    for field in [
+        "backgroundTasks",
+        "scheduledWakeups",
+        "backgroundTaskIds",
+        "scheduledWakeupIds",
+    ] {
+        assert!(bodies[2]["activity"].get(field).is_none(), "{field}");
+    }
+}
+
+#[test]
+fn claude_shell_work_and_wakeups_settle_idle_while_naming_the_pending_work() {
+    let shell_only = r#"{
+        "session_id": "s",
+        "background_tasks": [{"id": "baiz86poe", "type": "shell", "status": "running"}],
+        "session_crons": [{"id": "4e98ff06"}]
+    }"#;
+    let bodies = forwarded_bodies(
+        Agent::Claude,
+        &[
+            step("Stop", shell_only),
+            step(
+                "StopFailure",
+                r#"{"session_id":"s","error":"rate_limit","background_tasks":[],"session_crons":[]}"#,
+            ),
+        ],
+    );
+    // No live child work, so the session settles idle while the shell task and the
+    // wakeup stay explainable — both stop forms carry the fields.
+    assert_eq!(bodies[0]["phase"], "idle");
+    assert_eq!(bodies[0]["activity"]["backgroundTasks"], 1);
+    assert_eq!(bodies[0]["activity"]["scheduledWakeups"], 1);
+    assert_eq!(
+        bodies[0]["activity"]["backgroundTaskIds"],
+        serde_json::json!(["baiz86poe"])
+    );
+    assert_eq!(
+        bodies[0]["activity"]["scheduledWakeupIds"],
+        serde_json::json!(["4e98ff06"])
+    );
+    // A later stop with present empty arrays reports zero and omits the ID lists.
+    assert_eq!(bodies[1]["phase"], "idle");
+    assert_eq!(bodies[1]["activity"]["backgroundTasks"], 0);
+    assert_eq!(bodies[1]["activity"]["scheduledWakeups"], 0);
+    for field in ["backgroundTaskIds", "scheduledWakeupIds"] {
+        assert!(bodies[1]["activity"].get(field).is_none(), "{field}");
+    }
+}
+
+#[test]
+fn claude_stop_without_the_arrays_returns_the_fields_to_unknown() {
+    let bodies = forwarded_bodies(
+        Agent::Claude,
+        &[
+            step(
+                "Stop",
+                r#"{"session_id":"s","background_tasks":[{"id":"sh1","type":"shell"}],"session_crons":[{"id":"cron-1"}]}"#,
+            ),
+            step("Stop", r#"{"session_id":"s"}"#),
+        ],
+    );
+    assert_eq!(bodies[0]["activity"]["backgroundTasks"], 1);
+    assert_eq!(bodies[0]["activity"]["scheduledWakeups"], 1);
+    // Missing arrays mean unknown, not the previous stop's values and not zero.
+    for field in [
+        "backgroundTasks",
+        "scheduledWakeups",
+        "backgroundTaskIds",
+        "scheduledWakeupIds",
+    ] {
+        assert!(bodies[1]["activity"].get(field).is_none(), "{field}");
+    }
+}
+
+#[test]
+fn claude_stop_publishes_at_most_ten_ids_with_shell_ids_first() {
+    let tasks: Vec<serde_json::Value> = (1..=11)
+        .map(|n| serde_json::json!({"id": format!("sh{n}"), "type": "shell", "status": "running"}))
+        .collect();
+    let input = serde_json::json!({
+        "session_id": "s",
+        "background_tasks": tasks,
+        "session_crons": [{"id": "cron-1"}, {"id": "cron-2"}]
+    })
+    .to_string();
+    let bodies = forwarded_bodies(Agent::Claude, &[step("Stop", &input)]);
+    // The counts are independent of the cap; the ID budget is spent on shell IDs first.
+    assert_eq!(bodies[0]["activity"]["backgroundTasks"], 11);
+    assert_eq!(bodies[0]["activity"]["scheduledWakeups"], 2);
+    assert_eq!(
+        bodies[0]["activity"]["backgroundTaskIds"],
+        serde_json::json!([
+            "sh1", "sh2", "sh3", "sh4", "sh5", "sh6", "sh7", "sh8", "sh9", "sh10"
+        ])
+    );
+    assert!(bodies[0]["activity"].get("scheduledWakeupIds").is_none());
+}
+
+#[test]
+fn other_agents_keep_claude_background_fields_off_the_wire() {
+    let bodies = forwarded_bodies(
+        Agent::Codex,
+        &[
+            step("Stop", MIXED_STOP_ACTIVITY),
+            step("StopFailure", MIXED_STOP_ACTIVITY),
+        ],
+    );
+    for body in &bodies {
+        for field in [
+            "backgroundTasks",
+            "scheduledWakeups",
+            "backgroundTaskIds",
+            "scheduledWakeupIds",
+        ] {
+            assert!(body["activity"].get(field).is_none(), "{field} in {body}");
+        }
+        assert!(!body.to_string().contains("sh1"));
+        assert!(!body.to_string().contains("cron-1"));
     }
 }
 
