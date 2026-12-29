@@ -290,6 +290,37 @@ async function runPi(scenario, adapterPath, invocations) {
       break;
     }
 
+    case "pi:turn_problems": {
+      const runStart = () => lifecycle.get("agent_start")({}, ctx);
+      const beforeSettle = (outcome, ...llmMessages) =>
+        lifecycle.get("agent_before_settle")({ outcome, context: { llmMessages } }, ctx);
+      const quotaError = {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: "You have hit your ChatGPT usage limit (plus plan). Try again in ~30 min.",
+      };
+      await start();
+      await runStart();
+      await beforeSettle("error", quotaError);
+      await settle();
+      await runStart();
+      await beforeSettle("error", quotaError, {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: "500 Synthetic server failure",
+      });
+      await settle();
+      await runStart();
+      await beforeSettle("error", quotaError);
+      await runStart();
+      await beforeSettle("completed", quotaError, { role: "assistant", stopReason: "stop" });
+      await settle();
+      await runStart();
+      await beforeSettle("error", quotaError);
+      await lifecycle.get("agent_settled")({ aborted: true }, ctx);
+      break;
+    }
+
     case "pi:details_with_throwing_getters": {
       pi.sessionName = "Fix login";
       const stale = { ...ctx };
@@ -1703,6 +1734,7 @@ const SCENARIOS = [
   [PI_ADAPTER, "pi:start_without_reason"],
   [PI_ADAPTER, "pi:start_without_reason:home-relative"],
   [PI_ADAPTER, "pi:details_from_context"],
+  [PI_ADAPTER, "pi:turn_problems"],
   [PI_ADAPTER, "pi:details_with_throwing_getters"],
   [PI_ADAPTER, "pi:details_with_throwing_session_name"],
   [PI_ADAPTER, "pi:held_settle_carries_details"],

@@ -330,8 +330,8 @@ ledger lock, using the merge rules in [`details.rs`](../src/details.rs), and eve
   and otherwise kept. A
   child's tool feeds the session's tool, and is cleared when the aggregate phase leaves
   `working` or `permission`.
-- **`activity.problem`** is set by a failed turn and kept, through idle, until the next turn
-  starts. It is a snake_case token: the agent's error value in snake_case, or `interrupted`.
+- **`activity.problem`** is a snake_case token for a failed or interrupted turn. It persists
+  through idle until the next turn starts. Antigravity clears it on the next model invocation.
 - **`activity.contextPercent`** keeps the stored value unless the event sets or clears it. A
   compaction clears it: any event that maps to `compacting` (`PreCompact`, Pi's
   `session_before_compact`) and a `SessionStart` whose `source` is `clear` or `compact`.

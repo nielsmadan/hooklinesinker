@@ -120,9 +120,9 @@ unsubscribed event records an unrecognized-event diagnostic rather than silently
 
 `normalize.rs` reads session details in a lenient second pass over the native JSON: a missing or
 wrong-typed field is skipped and never fails the event, and strings pass one sanitizer in
-[`details.rs`](../src/details.rs) (trim, drop control and format characters, cap at 120 scalars). Only these native fields are read;
-prompt text, tool input and output, and message bodies never are, and `error` fields are read
-only on `StopFailure`.
+[`details.rs`](../src/details.rs) (trim, drop control and format characters, cap at 120 scalars).
+The table lists the native fields used for status. Error text from a failed turn yields a
+problem token. Tool and message content stay outside the status protocol.
 
 | Agent | Fields |
 |---|---|
@@ -135,7 +135,7 @@ only on `StopFailure`.
 | Devin | `tool_name` |
 | Goose | `tool_name` |
 | Copilot | `tool_name` (or `toolName`) |
-| Antigravity | `modelName` (as `model`) |
+| Antigravity | `modelName` (as `model`) and the root `Stop.terminationReason` and `Stop.error` used to classify turn failures |
 | Pi | the adapter's `model`, `effort`, `session_title`, `context_percent` and `problem` keys; a JSON `null` clears every one but `problem` |
 | OpenCode | On 2.x, a delivered user prompt in a root session increments `activity.turns` without changing the phase. On 1.x the count stays 0: a busy event can also be a retry or the end of a permission wait. |
 | Kilo | None; `activity.turns` stays 0 (same as OpenCode 1.x) |
@@ -358,7 +358,9 @@ pending prompt with the same request ID; settlement clears pending prompts. Hand
 context read `model`, `effort`, `context_percent` (rounded; `null` when Pi reports it
 unknown) and the session name each in its own `try`, so a stale context drops only that
 field; `session_shutdown` and channel-driven sends read none. An aborted `agent_settled`
-sends `problem: "interrupted"`. `session_info_changed` (name or `null`), `model_select` and
+sends `problem: "interrupted"`. For a failed turn the adapter classifies the final assistant
+error at `agent_before_settle` and sends `rate_limit` or `error` at `agent_settled`.
+`session_info_changed` (name or `null`), `model_select` and
 `thinking_level_select` are sent as their own events. Only a shutdown with reason `quit`
 emits removal. Every shutdown drains hooks and clears pending prompts; permission listeners
 remain registered so new, resumed, forked and reloaded sessions continue reporting
@@ -495,9 +497,12 @@ before normalization without recording health, even when hook status says
 
 The hook's current directory wins when it is inside a listed absolute workspace; otherwise the
 first valid workspace wins. Git discovery uses that effective directory.
-`PreInvocation` reports working without counting a user turn; `PostToolUse` refreshes details.
-A root `Stop` requires boolean `fullyIdle`: true reports idle, false reports working; missing or
-invalid values record health and leave existing state unchanged.
+`PreInvocation` reports working, clears the previous problem, and leaves the user turn count
+alone. `PostToolUse` refreshes details. A root `Stop` requires a boolean `fullyIdle`. True
+reports idle and false reports working. A missing or invalid value records a health problem.
+A `Stop` with `terminationReason: "ERROR"` reports `activity.problem` as `rate_limit` for a
+recognizable rate-limit or quota error and `error` for other failures. The text is used only
+to choose the token.
 
 A child's `Stop` cannot settle its root, and Hooklinesinker does not infer a replacement when
 the root hook never arrives. See [native validation](reference/agent-validation.md) for what

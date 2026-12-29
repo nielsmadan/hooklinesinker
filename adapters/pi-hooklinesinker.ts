@@ -11,6 +11,14 @@ const HELD_WORKING_EVENT = "session_compact_working";
 const MAX_PENDING_HOOKS = 32;
 const MAX_ASYNC_RUN_ENTRIES = 256;
 const MAX_STATUS_FILE_BYTES = 64 * 1024;
+const RATE_LIMIT_ERRORS = [
+  /^\s*429\b|\b(?:HTTP|error)\s+429\b/i,
+  /\b(?:too many requests|resource_exhausted|insufficient[-_ ]quota|chatgpt usage limit)\b/i,
+  /\b(?:rate[-_ ]limit(?:ed|[-_ ](?:exceeded|error|reached))|usage[-_ ]limit[-_ ]reached)\b/i,
+  /\bquota (?:limit reached|exhausted|exceeded)\b/i,
+];
+
+type TurnProblem = "error" | "rate_limit";
 
 interface PiHookFields {
   reason?: string;
@@ -18,7 +26,7 @@ interface PiHookFields {
   effort?: string;
   context_percent?: number | null;
   session_title?: string | null;
-  problem?: "interrupted";
+  problem?: TurnProblem | "interrupted";
 }
 
 interface NativeEvent extends PiHookFields {
@@ -49,6 +57,7 @@ interface PiContext {
 interface PiEvents {
   session_start: { reason?: "startup" | "reload" | "new" | "resume" | "fork" };
   agent_start: unknown;
+  agent_before_settle: { outcome?: string; context?: { llmMessages?: unknown } };
   agent_settled: { aborted?: boolean };
   session_before_compact: unknown;
   session_compact: { reason?: "manual" | "threshold" | "overflow" };
@@ -75,6 +84,24 @@ type Session =
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function finalTurnProblem(event: PiEvents["agent_before_settle"]): TurnProblem | undefined {
+  if (event?.outcome !== "error") return undefined;
+  const messages = event.context?.llmMessages;
+  if (Array.isArray(messages)) {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const message: unknown = messages[index];
+      if (!isRecord(message)) continue;
+      if (message.role === "user") break;
+      if (message.role !== "assistant") continue;
+      const error = message.stopReason === "error" && typeof message.errorMessage === "string"
+        ? message.errorMessage
+        : "";
+      return RATE_LIMIT_ERRORS.some((pattern) => pattern.test(error)) ? "rate_limit" : "error";
+    }
+  }
+  return "error";
 }
 
 function sessionIdFromContext(ctx: PiContext): string | undefined {
@@ -332,6 +359,7 @@ export default function (pi: PiHost) {
   const liveRuns = new Map<string, number>();
   let heldWorking = false;
   let midTurn = false;
+  let pendingTurnProblem: TurnProblem | undefined;
   let epoch = 0;
   let completedDuringScan: Set<string> | undefined;
 
@@ -469,6 +497,7 @@ export default function (pi: PiHost) {
 
   pi.on("session_start", async (event, ctx) => {
     pendingPermissionRequestIds.clear();
+    pendingTurnProblem = undefined;
     if (ctx?.hasUI === false) {
       session = { ui: false };
       return;
@@ -502,22 +531,29 @@ export default function (pi: PiHost) {
     if (!session.ui) return;
     heldWorking = false;
     midTurn = true;
+    pendingTurnProblem = undefined;
     await queueHook({
       event: "agent_start",
       sessionId: rememberSessionId(ctx),
       fields: detailsFrom(ctx),
     });
   });
+  pi.on("agent_before_settle", async (event) => {
+    if (!session.ui) return;
+    pendingTurnProblem = finalTurnProblem(event);
+  });
   // agent_settled fires after automatic retries and compaction complete.
   pi.on("agent_settled", async (event, ctx) => {
     if (!session.ui) return;
     pendingPermissionRequestIds.clear();
+    const problem = event?.aborted === true ? "interrupted" : pendingTurnProblem;
+    pendingTurnProblem = undefined;
     await settleOrHold({
       event: "agent_settled",
       sessionId: rememberSessionId(ctx),
       fields: {
         ...detailsFrom(ctx),
-        ...(event?.aborted === true ? { problem: "interrupted" } : {}),
+        ...(problem ? { problem } : {}),
       },
     });
   });
@@ -563,6 +599,7 @@ export default function (pi: PiHost) {
     const wasUI = session.ui;
     const id = rememberSessionId(ctx);
     pendingPermissionRequestIds.clear();
+    pendingTurnProblem = undefined;
     liveRuns.clear();
     heldWorking = false;
     midTurn = false;

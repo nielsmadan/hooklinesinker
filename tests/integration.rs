@@ -226,6 +226,7 @@ const fn all_alive() -> AllAlive {
 
 struct FakeProcessLookup {
     owner: Option<ProcessIdentity>,
+    nearest: Option<(Agent, ProcessIdentity)>,
     alive: Mutex<HashMap<u32, String>>,
 }
 
@@ -233,6 +234,7 @@ impl FakeProcessLookup {
     fn new() -> Self {
         Self {
             owner: None,
+            nearest: None,
             alive: Mutex::new(HashMap::new()),
         }
     }
@@ -240,6 +242,7 @@ impl FakeProcessLookup {
     fn with_owner(identity: ProcessIdentity) -> Self {
         Self {
             owner: Some(identity),
+            nearest: None,
             alive: Mutex::new(HashMap::new()),
         }
     }
@@ -269,6 +272,10 @@ impl ProcessLiveness for FakeProcessLookup {
 impl ProcessLookup for FakeProcessLookup {
     fn owner_of(&self, _hook_pid: u32, _agent: Agent) -> Option<ProcessIdentity> {
         self.owner.clone()
+    }
+
+    fn nearest_agent(&self, _hook_pid: u32) -> Option<(Agent, ProcessIdentity)> {
+        self.nearest.clone()
     }
 }
 
@@ -4679,7 +4686,10 @@ fn forwarded_bodies(agent: Agent, steps: &[(&str, String)]) -> Vec<serde_json::V
         ))
         .unwrap();
     let process = test_process();
-    let liveness = FakeProcessLookup::with_owner(process.clone());
+    let mut liveness = FakeProcessLookup::with_owner(process.clone());
+    if agent == Agent::Antigravity {
+        liveness.nearest = Some((agent, process.clone()));
+    }
     liveness.set_alive(process.pid, &process.started_at);
     let client = RecordingHttpClient::default();
     let ctx = ingest::IngestContext {
@@ -4697,6 +4707,58 @@ fn forwarded_bodies(agent: Agent, steps: &[(&str, String)]) -> Vec<serde_json::V
 
 fn step(event: &'static str, input: &str) -> (&'static str, String) {
     (event, input.to_string())
+}
+
+#[test]
+fn antigravity_reports_turn_errors_and_clears_them_at_the_next_invocation() {
+    let native: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/antigravity-stop.json")).unwrap();
+    let stop = |fully_idle, reason, error| {
+        let mut input = native.clone();
+        input["fullyIdle"] = serde_json::json!(fully_idle);
+        input["terminationReason"] = serde_json::json!(reason);
+        input["error"] = serde_json::json!(error);
+        ("Stop", input.to_string())
+    };
+    let steps = [
+        ("PreInvocation", native.to_string()),
+        stop(
+            false,
+            "ERROR",
+            "Error 429, Message: private quota details, Status: RESOURCE_EXHAUSTED",
+        ),
+        ("PreInvocation", native.to_string()),
+        stop(true, "ERROR", "private error details from another failure"),
+        ("PreInvocation", native.to_string()),
+        stop(true, "NO_TOOL_CALL", ""),
+    ];
+    let bodies = forwarded_bodies(Agent::Antigravity, &steps);
+    let statuses: Vec<_> = bodies
+        .iter()
+        .map(|body| {
+            (
+                body["phase"].as_str().unwrap(),
+                body["activity"]["problem"].as_str(),
+                body["activity"]["turns"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        statuses,
+        [
+            ("working", None, 0),
+            ("working", Some("rate_limit"), 0),
+            ("working", None, 0),
+            ("idle", Some("error"), 0),
+            ("working", None, 0),
+            ("idle", None, 0),
+        ]
+    );
+    assert!(
+        bodies
+            .iter()
+            .all(|body| !body.to_string().contains("private"))
+    );
 }
 
 #[test]
