@@ -529,6 +529,11 @@ fn run_install(
                 installed.protocol_major,
                 installed.executable.display()
             );
+            if executable.is_some()
+                && let Some(uid) = installed.owner_uid
+            {
+                stdoutln!("declared executable owner {}", executable_owner_label(uid));
+            }
         }
         Err(e) => {
             eprintln!("failed to register consumer {consumer_name}: {e}");
@@ -998,6 +1003,16 @@ fn doctor_dead_records(status_store: &io::Result<StatusStore>) -> DoctorCheck {
     }
 }
 
+fn executable_owner_label(uid: u32) -> String {
+    #[cfg(unix)]
+    if let Ok(users) = sysinfo::Users::new_with_refreshed_list()
+        && let Some(user) = users.iter().find(|user| **user.id() == uid)
+    {
+        return format!("{} (UID {uid})", user.name());
+    }
+    format!("UID {uid}")
+}
+
 fn doctor_active_executable(installer: &io::Result<Installer>) -> DoctorCheck {
     let name = "active_executable".to_string();
     match installer
@@ -1006,35 +1021,23 @@ fn doctor_active_executable(installer: &io::Result<Installer>) -> DoctorCheck {
         .and_then(|i| i.active_executable().map_err(|e| e.to_string()))
     {
         Ok(active) => match active.source {
-            ExecutableSource::Declared => {
-                if !crate::install::is_executable_file(&active.path) {
-                    DoctorCheck {
-                        name,
-                        ok: false,
-                        detail: format!(
-                            "{} (declared with install --executable, but missing or not executable)",
-                            active.path.display()
-                        ),
-                    }
-                } else if let Some(writable) = crate::install::writable_by_others(&active.path) {
-                    DoctorCheck {
-                        name,
-                        ok: false,
-                        detail: format!(
-                            "{} (declared with install --executable, but {} is writable by other users)",
-                            active.path.display(),
-                            writable.display()
-                        ),
-                    }
-                } else {
-                    DoctorCheck {
-                        name,
-                        ok: true,
-                        detail: format!(
-                            "{} (declared with install --executable)",
-                            active.path.display()
-                        ),
-                    }
+            ExecutableSource::Declared(owner_uid) => {
+                let (ok, detail) = match crate::install::check_declared(&active.path, owner_uid) {
+                    Ok(()) => (
+                        true,
+                        owner_uid.map_or_default(|uid| {
+                            format!(", owner {}", executable_owner_label(uid))
+                        }),
+                    ),
+                    Err(error) => (false, format!(", but {error}")),
+                };
+                DoctorCheck {
+                    name,
+                    ok,
+                    detail: format!(
+                        "{} (declared with install --executable{detail})",
+                        active.path.display()
+                    ),
                 }
             }
             ExecutableSource::Private => match std::fs::symlink_metadata(&active.path) {

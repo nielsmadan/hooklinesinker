@@ -1,7 +1,7 @@
 use assert_cmd::Command;
 use serde_json::Value;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -745,6 +745,7 @@ fn check_detail(checks: &[Value], name: &str) -> String {
         .to_string()
 }
 
+#[cfg(unix)]
 #[test]
 fn install_declares_a_deployed_executable_that_hooks_and_doctor_accept() {
     let temp = unique_temp_dir("install-executable");
@@ -755,6 +756,15 @@ fn install_declares_a_deployed_executable_that_hooks_and_doctor_accept() {
         .output()
         .unwrap();
     assert!(install.status.success(), "{install:?}");
+    let uid = std::fs::metadata(&deployed).unwrap().uid();
+    let install_output = String::from_utf8(install.stdout).unwrap();
+    assert!(install_output.contains("declared executable owner "));
+    assert!(install_output.contains(&format!("UID {uid}")));
+    let declaration: Value = serde_json::from_slice(
+        &std::fs::read(temp.join("hooklinesinker/executable.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(declaration["owner_uid"], uid);
     let hooks = hooklinesinker_isolated(&temp)
         .args(["hooks", "install", "--agent", "claude"])
         .output()
@@ -778,13 +788,12 @@ fn install_declares_a_deployed_executable_that_hooks_and_doctor_accept() {
 
     let (exit_code, checks) = doctor_checks(&temp);
     assert_eq!(exit_code, 0, "{checks:?}");
-    assert_eq!(
-        check_detail(&checks, "active_executable"),
-        format!(
-            "{} (declared with install --executable)",
-            deployed.display()
-        )
-    );
+    let detail = check_detail(&checks, "active_executable");
+    assert!(detail.starts_with(&format!(
+        "{} (declared with install --executable, owner ",
+        deployed.display()
+    )));
+    assert!(detail.contains(&format!("UID {uid}")));
     assert_eq!(
         check_detail(&checks, "active_version_target"),
         format!("v{} (protocol 1)", env!("CARGO_PKG_VERSION"))
@@ -990,14 +999,13 @@ fn a_relative_executable_is_declared_by_its_absolute_path() {
         .assert()
         .success();
 
-    let (_, checks) = doctor_checks(&temp);
-
-    assert_eq!(
-        check_detail(&checks, "active_executable"),
-        format!(
-            "{} (declared with install --executable)",
+    let (exit_code, checks) = doctor_checks(&temp);
+    assert_eq!(exit_code, 0, "{checks:?}");
+    assert!(
+        check_detail(&checks, "active_executable").starts_with(&format!(
+            "{} (declared with install --executable",
             expected.display()
-        )
+        ))
     );
 }
 
@@ -1041,7 +1049,7 @@ fn doctor_fails_when_the_declared_executable_is_gone() {
     assert_eq!(
         check_detail(&checks, "active_executable"),
         format!(
-            "{} (declared with install --executable, but missing or not executable)",
+            "{} (declared with install --executable, but missing or not an executable file)",
             deployed.display()
         )
     );
@@ -1058,6 +1066,121 @@ fn write_fake_cli_binary(path: &std::path::Path, version: &str, protocol: u16) {
     )
     .unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_consumer_write_reports_the_saved_declaration() {
+    let temp = unique_temp_dir("partial-executable-registration");
+    let deployed = temp.join("opt/bin/hooklinesinker");
+    write_fake_cli_binary(&deployed, "1.8.0", 1);
+    std::fs::create_dir_all(temp.join("hooklinesinker/consumers/rollout.json")).unwrap();
+
+    let output = hooklinesinker_isolated(&temp)
+        .args([
+            "install",
+            "--consumer",
+            "rollout",
+            "--no-sink",
+            "--executable",
+        ])
+        .arg(&deployed)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let declaration: Value = serde_json::from_slice(
+        &std::fs::read(temp.join("hooklinesinker/executable.json")).unwrap(),
+    )
+    .unwrap();
+    let uid = std::fs::metadata(&deployed).unwrap().uid();
+    assert_eq!(declaration["owner_uid"], uid);
+    assert!(
+        stderr.contains(&format!(
+            "{} was declared with owner UID {uid}",
+            deployed.display()
+        )),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_legacy_declaration_records_the_owner_on_explicit_registration() {
+    let temp = unique_temp_dir("legacy-executable-owner");
+    let deployed = temp.join("opt/bin/hooklinesinker");
+    write_fake_cli_binary(&deployed, "1.8.0", 1);
+    let declaration = temp.join("hooklinesinker/executable.json");
+    std::fs::create_dir_all(declaration.parent().unwrap()).unwrap();
+    let legacy = serde_json::json!({"executable": deployed}).to_string();
+    std::fs::write(&declaration, &legacy).unwrap();
+
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "rollout"])
+        .assert()
+        .success();
+    assert_eq!(std::fs::read_to_string(&declaration).unwrap(), legacy);
+
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "rollout", "--executable"])
+        .arg(&deployed)
+        .assert()
+        .success();
+    let saved: Value = serde_json::from_slice(&std::fs::read(&declaration).unwrap()).unwrap();
+    assert_eq!(
+        saved["owner_uid"],
+        std::fs::metadata(&deployed).unwrap().uid()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_executable_owner_is_refused_before_probing() {
+    let temp = unique_temp_dir("changed-executable-owner");
+    let deployed = temp.join("opt/bin/hooklinesinker");
+    write_fake_cli_binary(&deployed, "1.8.0", 1);
+    hooklinesinker_isolated(&temp)
+        .args(["install", "--consumer", "rollout", "--executable"])
+        .arg(&deployed)
+        .assert()
+        .success();
+
+    let current_uid = std::fs::metadata(&deployed).unwrap().uid();
+    let prior_uid = current_uid.wrapping_add(1);
+    let declaration = temp.join("hooklinesinker/executable.json");
+    let before = serde_json::json!({"executable": deployed, "owner_uid": prior_uid}).to_string();
+    std::fs::write(&declaration, &before).unwrap();
+    std::fs::write(
+        &deployed,
+        "#!/bin/sh\n: > \"$0.probed\"\necho '{\"protocol\":1,\"version\":\"1.8.0\"}'\n",
+    )
+    .unwrap();
+
+    let reason = format!("executable owner changed from UID {prior_uid} to UID {current_uid}");
+    for args in [
+        vec!["install", "--consumer", "juggler"],
+        vec![
+            "install",
+            "--consumer",
+            "rollout",
+            "--executable",
+            deployed.to_str().unwrap(),
+        ],
+        vec!["hooks", "install", "--agent", "claude"],
+    ] {
+        let output = hooklinesinker_isolated(&temp).args(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(&reason), "{args:?}: {stderr}");
+    }
+    let (exit_code, checks) = doctor_checks(&temp);
+    assert_eq!(exit_code, 1);
+    for name in ["active_executable", "active_version_target"] {
+        assert!(check_detail(&checks, name).contains(&reason), "{checks:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&declaration).unwrap(), before);
+    assert!(!deployed.with_extension("probed").exists());
 }
 
 #[cfg(unix)]

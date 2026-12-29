@@ -73,11 +73,12 @@ pub(crate) struct InstalledVersion {
     pub active_version: String,
     pub protocol_major: u16,
     pub executable: PathBuf,
+    pub owner_uid: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExecutableSource {
-    Declared,
+    Declared(Option<u32>),
     Private,
 }
 
@@ -103,6 +104,8 @@ pub(crate) enum ExecutableChoice {
 #[derive(Serialize, Deserialize)]
 struct Declaration {
     executable: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_uid: Option<u32>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -202,9 +205,9 @@ impl Installer {
                 path: self.private_binary_path(),
                 source: ExecutableSource::Private,
             },
-            |path| ActiveExecutable {
-                path,
-                source: ExecutableSource::Declared,
+            |declaration| ActiveExecutable {
+                path: declaration.executable,
+                source: ExecutableSource::Declared(declaration.owner_uid),
             },
         ))
     }
@@ -224,20 +227,11 @@ impl Installer {
         }
     }
 
-    fn declared_executable(&self) -> io::Result<Option<PathBuf>> {
+    fn declared_executable(&self) -> io::Result<Option<Declaration>> {
         let Some(declaration) = read_json_file::<Declaration>(&self.declaration_path)? else {
             return Ok(None);
         };
-        if let Some(writable) = writable_by_others(&self.declaration_path) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "refusing the declaration in {}: {} is writable by other users",
-                    self.declaration_path.display(),
-                    writable.display()
-                ),
-            ));
-        }
+        self.check_declaration_path(&self.declaration_path)?;
         if !declaration.executable.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -248,19 +242,19 @@ impl Installer {
                 ),
             ));
         }
-        Ok(Some(declaration.executable))
+        Ok(Some(declaration))
     }
 
-    fn write_declaration(&self, executable: &Path) -> io::Result<()> {
-        if let Some(parent) = self.declaration_path.parent() {
-            crate::paths::ensure_private_dir(parent)?;
-        }
-        write_json_private(
-            &self.declaration_path,
-            &Declaration {
-                executable: executable.to_path_buf(),
-            },
-        )
+    fn check_declaration_path(&self, path: &Path) -> io::Result<()> {
+        check_trusted_path(path, None).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "refusing the declaration in {}: {error}",
+                    self.declaration_path.display()
+                ),
+            )
+        })
     }
 
     fn remove_declaration(&self) -> io::Result<()> {
@@ -275,16 +269,15 @@ impl Installer {
         let Some(history) = read_json_file::<ExecutableHistory>(&self.history_path)? else {
             return Ok(Vec::new());
         };
-        if let Some(writable) = writable_by_others(&self.history_path) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
+        check_trusted_path(&self.history_path, None).map_err(|error| {
+            io::Error::new(
+                error.kind(),
                 format!(
-                    "refusing the executable history in {}: {} is writable by other users",
-                    self.history_path.display(),
-                    writable.display()
+                    "refusing the executable history in {}: {error}",
+                    self.history_path.display()
                 ),
-            ));
-        }
+            )
+        })?;
         for executable in &history.executables {
             if !executable.is_absolute() {
                 return Err(io::Error::new(
@@ -330,26 +323,38 @@ impl Installer {
                 ),
             ));
         }
-        let installed = compatible_declared(path, protocol_major)?;
         if let Some(parent) = self.declaration_path.parent() {
             crate::paths::ensure_private_dir(parent)?;
-            if let Some(writable) = writable_by_others(parent) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing the declaration in {}: {} is writable by other users",
-                        self.declaration_path.display(),
-                        writable.display()
-                    ),
-                ));
+            self.check_declaration_path(parent)?;
+        }
+        let previous = match self.declared_executable() {
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                self.check_declaration_path(&self.declaration_path)?;
+                None
             }
-        }
-        if let Ok(Some(previous)) = self.declared_executable()
-            && previous != path
+            result => result?,
+        };
+        let recorded_owner = previous
+            .as_ref()
+            .filter(|previous| previous.executable == path)
+            .and_then(|previous| previous.owner_uid);
+        let owner_uid = match recorded_owner {
+            Some(uid) => Some(uid),
+            None => executable_metadata(path)
+                .map(|metadata| metadata_uid(&metadata))
+                .ok_or_else(|| unusable_declared_error(path, &missing_executable()))?,
+        };
+        let declaration = Declaration {
+            executable: path.to_path_buf(),
+            owner_uid,
+        };
+        let installed = compatible_declared(&declaration, protocol_major)?;
+        if let Some(previous) = previous
+            && previous.executable != path
         {
-            self.record_prior_executable(&previous)?;
+            self.record_prior_executable(&previous.executable)?;
         }
-        self.write_declaration(path)?;
+        write_json_private(&self.declaration_path, &declaration)?;
         Ok(installed)
     }
 
@@ -366,9 +371,9 @@ impl Installer {
 
     pub(crate) fn active_version_summary(&self) -> io::Result<Option<InstalledVersion>> {
         let guard = self.lock()?;
-        if let Some(path) = self.declared_executable()? {
+        if let Some(declaration) = self.declared_executable()? {
             drop(guard);
-            return probe_declared(&path).map(Some);
+            return probe_declared(&declaration).map(Some);
         }
         let Some(active) = self.active_version()? else {
             return Ok(None);
@@ -393,6 +398,7 @@ impl Installer {
             active_version,
             protocol_major,
             executable: self.private_binary_path(),
+            owner_uid: None,
         }
     }
 
@@ -482,7 +488,21 @@ impl Installer {
         let candidate = Candidate::current(current_exe)?;
         let _guard = self.lock()?;
         let installed = self.select_executable_locked(&candidate, executable, Some(consumers))?;
-        consumers.register(consumer)?;
+        consumers.register(consumer).map_err(|error| {
+            if matches!(executable, ExecutableChoice::Declare(_))
+                && let Some(uid) = installed.owner_uid
+            {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "{} was declared with owner UID {uid}. {error}",
+                        installed.executable.display()
+                    ),
+                )
+            } else {
+                error
+            }
+        })?;
         Ok(installed)
     }
 
@@ -512,8 +532,8 @@ impl Installer {
         let has_consumers =
             check_registered_consumer_protocols(candidate.protocol_major, consumers)?;
         if !has_consumers
-            && let Ok(Some(path)) = self.declared_executable()
-            && let Ok(installed) = probe_declared(&path)
+            && let Ok(Some(declaration)) = self.declared_executable()
+            && let Ok(installed) = probe_declared(&declaration)
             && installed.protocol_major != candidate.protocol_major
         {
             return Err(incompatible_protocol_error(
@@ -549,14 +569,14 @@ impl Installer {
                     self.install_candidate_locked(candidate)?
                 };
                 if let Ok(Some(previous)) = self.declared_executable() {
-                    self.record_prior_executable(&previous)?;
+                    self.record_prior_executable(&previous.executable)?;
                 }
                 self.remove_declaration()?;
                 Ok(installed)
             }
             ExecutableChoice::Keep => self.declared_executable()?.map_or_else(
                 || self.install_candidate_locked(candidate),
-                |path| compatible_declared(&path, candidate.protocol_major),
+                |declaration| compatible_declared(&declaration, candidate.protocol_major),
             ),
         }
     }
@@ -680,20 +700,22 @@ fn symlink(_target: &Path, _link: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::metadata(path) else {
-        return false;
-    };
+    executable_metadata(path).is_some()
+}
+
+fn executable_metadata(path: &Path) -> Option<fs::Metadata> {
+    let metadata = fs::metadata(path).ok()?;
     if !metadata.is_file() {
-        return false;
+        return None;
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         if metadata.permissions().mode() & 0o111 == 0 {
-            return false;
+            return None;
         }
     }
-    true
+    Some(metadata)
 }
 
 fn incompatible_protocol_error(candidate_protocol: u16, active_protocol: u16) -> io::Error {
@@ -722,14 +744,17 @@ fn check_registered_consumer_protocols(
     Ok(!protocols.is_empty())
 }
 
-fn compatible_declared(path: &Path, protocol_major: u16) -> io::Result<InstalledVersion> {
-    let installed = probe_declared(path)?;
+fn compatible_declared(
+    declaration: &Declaration,
+    protocol_major: u16,
+) -> io::Result<InstalledVersion> {
+    let installed = probe_declared(declaration)?;
     if installed.protocol_major != protocol_major {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "declared executable {} speaks protocol {}, incompatible with protocol {protocol_major}",
-                path.display(),
+                declaration.executable.display(),
                 installed.protocol_major
             ),
         ));
@@ -759,19 +784,9 @@ fn push_components(stack: &mut Vec<PendingComponent>, path: &Path) {
     }
 }
 
-// Hooks run the declared path on every agent event, so anyone who can replace it must already be
-// trusted; a sticky directory such as /tmp only lets its owners replace entries.
-pub(crate) fn writable_by_others(path: &Path) -> Option<PathBuf> {
-    writable_by_others_with_uid(path, current_effective_uid())
-}
-
-fn writable_by_others_with_uid(path: &Path, current_uid: Option<u32>) -> Option<PathBuf> {
-    let start = if path.is_relative() {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
-    } else {
-        path.to_path_buf()
-    };
-
+fn check_trusted_path(path: &Path, owner_uid: Option<u32>) -> io::Result<()> {
+    let start = std::path::absolute(path)?;
+    let current_uid = current_effective_uid();
     let mut pending = Vec::new();
     push_components(&mut pending, &start);
 
@@ -792,22 +807,31 @@ fn writable_by_others_with_uid(path: &Path, current_uid: Option<u32>) -> Option<
             }
         }
 
-        let Ok(meta) = fs::symlink_metadata(&current) else {
-            continue;
-        };
-
-        if others_can_replace_with_uid(&meta, current_uid) {
-            return Some(current);
+        let metadata = fs::symlink_metadata(&current)?;
+        let is_symlink = metadata.file_type().is_symlink();
+        if !is_symlink
+            && pending.is_empty()
+            && let (Some(expected), Some(actual)) = (owner_uid, metadata_uid(&metadata))
+            && expected != actual
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "executable owner changed from UID {expected} to UID {actual}. Restore the recorded owner or run install --consumer NAME --no-executable before declaring the new owner"
+                ),
+            ));
         }
+        check_path_entry(&current, &metadata, current_uid, owner_uid)?;
 
-        if meta.file_type().is_symlink() {
+        if is_symlink {
             hops += 1;
             if hops > MAX_SYMLINK_HOPS {
-                return Some(current);
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("too many symlink hops at {}", current.display()),
+                ));
             }
-            let Ok(target) = fs::read_link(&current) else {
-                return Some(current);
-            };
+            let target = fs::read_link(&current)?;
             if target.is_absolute() {
                 current.clear();
             } else {
@@ -817,7 +841,7 @@ fn writable_by_others_with_uid(path: &Path, current_uid: Option<u32>) -> Option<
         }
     }
 
-    None
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -847,58 +871,113 @@ fn current_effective_uid() -> Option<u32> {
     None
 }
 
+fn check_path_entry(
+    path: &Path,
+    metadata: &fs::Metadata,
+    current_uid: Option<u32>,
+    owner_uid: Option<u32>,
+) -> io::Result<()> {
+    if let Some(uid) = metadata_uid(metadata)
+        && uid != 0
+        && current_uid != Some(uid)
+        && owner_uid != Some(uid)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is owned by untrusted UID {uid}", path.display()),
+        ));
+    }
+    if writable_by_others(metadata) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is writable by other users", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
-fn others_can_replace_with_uid(metadata: &fs::Metadata, current_uid: Option<u32>) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let uid = metadata.uid();
-    if uid != 0 && current_uid != Some(uid) {
-        return true;
-    }
-    if metadata.file_type().is_symlink() {
-        return false;
-    }
-    let mode = metadata.permissions().mode();
-    mode & 0o022 != 0 && !(metadata.is_dir() && mode & 0o1000 != 0)
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "other platforms have no Unix file owner"
+)]
+fn metadata_uid(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Some(metadata.uid())
 }
 
 #[cfg(not(unix))]
-fn others_can_replace_with_uid(_metadata: &fs::Metadata, _current_uid: Option<u32>) -> bool {
+fn metadata_uid(_metadata: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+fn writable_by_others(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = metadata.permissions().mode();
+    // Sticky directories restrict replacement to the directory and entry owners.
+    !metadata.file_type().is_symlink()
+        && mode & 0o022 != 0
+        && !(metadata.is_dir() && mode & 0o1000 != 0)
+}
+
+#[cfg(not(unix))]
+fn writable_by_others(_metadata: &fs::Metadata) -> bool {
     false
 }
 
-fn probe_declared(path: &Path) -> io::Result<InstalledVersion> {
-    probe_declared_within(path, PROBE_TIMEOUT)
+fn missing_executable() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "missing or not an executable file")
 }
 
-fn probe_declared_within(path: &Path, timeout: Duration) -> io::Result<InstalledVersion> {
-    let response = probe_executable(path, timeout).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!("declared executable {} is not usable: {e}", path.display()),
-        )
-    })?;
+pub(crate) fn check_declared(path: &Path, owner_uid: Option<u32>) -> io::Result<()> {
+    if !is_executable_file(path) {
+        return Err(missing_executable());
+    }
+    check_trusted_path(path, owner_uid)
+}
+
+fn unusable_declared_error(path: &Path, error: &io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!(
+            "declared executable {} is not usable: {error}",
+            path.display()
+        ),
+    )
+}
+
+fn probe_declared(declaration: &Declaration) -> io::Result<InstalledVersion> {
+    probe_declared_within(
+        &declaration.executable,
+        declaration.owner_uid,
+        PROBE_TIMEOUT,
+    )
+}
+
+fn probe_declared_within(
+    path: &Path,
+    owner_uid: Option<u32>,
+    timeout: Duration,
+) -> io::Result<InstalledVersion> {
+    let response = probe_executable(path, owner_uid, timeout)
+        .map_err(|error| unusable_declared_error(path, &error))?;
     Ok(InstalledVersion {
         active_version: response.version,
         protocol_major: response.protocol,
         executable: path.to_path_buf(),
+        owner_uid,
     })
 }
 
-fn probe_executable(path: &Path, timeout: Duration) -> io::Result<VersionResponse> {
+fn probe_executable(
+    path: &Path,
+    owner_uid: Option<u32>,
+    timeout: Duration,
+) -> io::Result<VersionResponse> {
     let deadline = Instant::now() + timeout;
     let child = loop {
-        if !is_executable_file(path) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "it is missing or not an executable file",
-            ));
-        }
-        if let Some(writable) = writable_by_others(path) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("{} is writable by other users", writable.display()),
-            ));
-        }
+        check_declared(path, owner_uid)?;
         match Command::new(path)
             .args(["version", "--json"])
             .stdin(Stdio::null())
@@ -1134,6 +1213,7 @@ mod tests {
     fn a_declared_executable_becomes_active_without_a_private_copy() {
         let install = installation();
         let deployed = deployed_binary("1.6.0", 1);
+        let owner_uid = metadata_uid(&fs::metadata(&deployed).unwrap());
 
         let installed = declare(&install, &deployed).unwrap();
 
@@ -1143,7 +1223,7 @@ mod tests {
             install.active_executable().unwrap(),
             ActiveExecutable {
                 path: deployed.clone(),
-                source: ExecutableSource::Declared,
+                source: ExecutableSource::Declared(owner_uid),
             }
         );
         assert_eq!(
@@ -1152,6 +1232,7 @@ mod tests {
                 active_version: "1.6.0".into(),
                 protocol_major: 1,
                 executable: deployed,
+                owner_uid,
             })
         );
         assert!(fs::symlink_metadata(install.private_binary_path()).is_err());
@@ -1305,7 +1386,7 @@ mod tests {
             deployed_script("(sleep 5) &\necho '{\"protocol\":1,\"version\":\"1.6.0\"}'");
         for path in [hung, lingering] {
             let started = Instant::now();
-            let error = probe_declared_within(&path, Duration::from_millis(300)).unwrap_err();
+            let error = probe_declared_within(&path, None, Duration::from_millis(300)).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
             assert!(started.elapsed() < Duration::from_secs(2));
         }
@@ -1318,7 +1399,7 @@ mod tests {
         let writer = fs::OpenOptions::new().write(true).open(&binary).unwrap();
         let timeout = Duration::from_millis(100);
         let started = Instant::now();
-        let error = probe_declared_within(&binary, timeout).unwrap_err();
+        let error = probe_declared_within(&binary, None, timeout).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ExecutableFileBusy);
         let elapsed = started.elapsed();
         assert!(
@@ -1330,7 +1411,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
             drop(writer);
         });
-        let installed = probe_declared_within(&binary, Duration::from_secs(2));
+        let installed = probe_declared_within(&binary, None, Duration::from_secs(2));
         releaser.join().unwrap();
         assert_eq!(
             installed.unwrap(),
@@ -1338,6 +1419,7 @@ mod tests {
                 active_version: "1.6.0".into(),
                 protocol_major: 1,
                 executable: binary,
+                owner_uid: None,
             }
         );
     }
@@ -1398,6 +1480,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn the_recorded_owner_matches_the_resolved_symlink_target() {
+        let base = temp_root("symlink-owner");
+        fs::create_dir_all(&base).unwrap();
+        let link = base.join("hooklinesinker");
+        let target = Path::new("/bin/sh");
+        symlink(target, &link).unwrap();
+        let owner_uid = metadata_uid(&fs::metadata(target).unwrap());
+
+        check_declared(&link, owner_uid).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn foreign_uid_entries_in_sticky_directory_are_rejected() {
         let base = temp_root("sticky-foreign-uid");
         let sticky_dir = base.join("sticky");
@@ -1411,20 +1506,17 @@ mod tests {
 
         let me = current_effective_uid().expect("unix process has an effective uid");
         let other = me.wrapping_add(1).max(1);
-        let file_meta = fs::symlink_metadata(&file).unwrap();
-        let link_meta = fs::symlink_metadata(&link).unwrap();
-        let sticky_meta = fs::symlink_metadata(&sticky_dir).unwrap();
-
-        assert!(!others_can_replace_with_uid(&sticky_meta, Some(me)));
-        assert!(!others_can_replace_with_uid(&file_meta, Some(me)));
-        assert!(!others_can_replace_with_uid(&link_meta, Some(me)));
-        assert!(others_can_replace_with_uid(&file_meta, Some(other)));
-        assert!(others_can_replace_with_uid(&link_meta, Some(other)));
-        assert!(others_can_replace_with_uid(&sticky_meta, Some(other)));
+        for path in [&sticky_dir, &file, &link] {
+            let metadata = fs::symlink_metadata(path).unwrap();
+            check_path_entry(path, &metadata, Some(me), None).unwrap();
+            let error = check_path_entry(path, &metadata, Some(other), None).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            check_path_entry(path, &metadata, Some(other), Some(me)).unwrap();
+        }
 
         // Root-owned system paths remain trusted for any non-root user.
         let root_meta = fs::symlink_metadata("/").unwrap();
-        assert!(!others_can_replace_with_uid(&root_meta, Some(other)));
+        check_path_entry(Path::new("/"), &root_meta, Some(other), None).unwrap();
     }
 
     #[cfg(unix)]
@@ -1437,7 +1529,8 @@ mod tests {
         symlink(&b, &a).unwrap();
         symlink(&a, &b).unwrap();
 
-        assert!(writable_by_others(&a).is_some());
+        let error = check_trusted_path(&a, None).unwrap_err();
+        assert!(error.to_string().contains("too many symlink hops"));
     }
 
     #[cfg(unix)]
@@ -1530,6 +1623,7 @@ mod tests {
     fn declaring_or_switching_to_private_refuses_an_existing_incompatible_declaration() {
         let install = installation();
         let proto2 = deployed_binary("2.0.0", 2);
+        let owner_uid = metadata_uid(&fs::metadata(&proto2).unwrap());
         install
             .select_executable_locked(
                 &candidate("2.0.0", 2),
@@ -1559,7 +1653,7 @@ mod tests {
             install.active_executable().unwrap(),
             ActiveExecutable {
                 path: proto2,
-                source: ExecutableSource::Declared,
+                source: ExecutableSource::Declared(owner_uid),
             }
         );
         assert!(fs::symlink_metadata(install.private_binary_path()).is_err());
@@ -1570,7 +1664,15 @@ mod tests {
         let install = installation_with_active("2.0.0", 2);
         let first = deployed_binary("1.6.0", 1);
         let second = deployed_binary("1.7.0", 1);
-        install.write_declaration(&first).unwrap();
+        fs::create_dir_all(install.declaration_path.parent().unwrap()).unwrap();
+        write_json_private(
+            &install.declaration_path,
+            &Declaration {
+                executable: first.clone(),
+                owner_uid: None,
+            },
+        )
+        .unwrap();
         let consumers = ConsumerStore::open(temp_root("consumers-inactive-private")).unwrap();
         consumers
             .register(&Consumer {
@@ -1723,6 +1825,7 @@ mod tests {
     fn removing_one_of_two_consumers_keeps_the_declaration() {
         let install = installation();
         let deployed = deployed_binary("1.6.0", 1);
+        let owner_uid = metadata_uid(&fs::metadata(&deployed).unwrap());
         declare(&install, &deployed).unwrap();
         let consumers = ConsumerStore::open(temp_root("consumers-declared-two")).unwrap();
         for name in ["rollout", "ringleader"] {
@@ -1744,7 +1847,7 @@ mod tests {
             install.active_executable().unwrap(),
             ActiveExecutable {
                 path: deployed,
-                source: ExecutableSource::Declared,
+                source: ExecutableSource::Declared(owner_uid),
             }
         );
     }
@@ -2415,6 +2518,7 @@ mod tests {
                 active_version: "1.0.3".into(),
                 protocol_major: 1,
                 executable: install.private_binary_path(),
+                owner_uid: None,
             })
         );
     }
