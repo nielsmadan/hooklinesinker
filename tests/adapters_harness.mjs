@@ -100,8 +100,14 @@ function stage(assetPath, scenario) {
   const pidLog = join(dir, "pids.txt");
   const gate = scenario === "opencode2:burst" ? join(dir, "release") : undefined;
   const block = gate && `if [[ "$*" == *session.status.busy* ]]; then
-  touch ${JSON.stringify(gate + ".ready")}
-  while [[ ! -e ${JSON.stringify(gate)} ]]; do sleep 0.01; done
+  gate_dir="\${0%/*}"
+  touch "$gate_dir/release.ready" || exit 1
+  deadline=$((SECONDS + 15))
+  while [[ ! -e "$gate_dir/release" ]]; do
+    [[ -d "$gate_dir" ]] || exit 1
+    (( SECONDS < deadline )) || exit 1
+    /bin/sleep 0.05 || exit 1
+  done
 fi`;
 
   // Shell, not node: a second node runtime boot is slow enough to trip the adapter's own
