@@ -108,6 +108,8 @@ pub(crate) struct HookRoots {
 impl HookRoots {
     pub(crate) fn from_env(binary_path: PathBuf) -> io::Result<Self> {
         let defaults = Self::under_home(crate::paths::home_dir()?, binary_path);
+        let claude_dir = crate::paths::absolute_env_path("CLAUDE_CONFIG_DIR")?
+            .unwrap_or_else(|| defaults.claude_dir.clone());
         let opencode_config_dir =
             if let Some(path) = crate::paths::absolute_env_path("OPENCODE_CONFIG_DIR")? {
                 path
@@ -137,6 +139,7 @@ impl HookRoots {
         let copilot_home = crate::paths::absolute_env_path("COPILOT_HOME")?
             .unwrap_or_else(|| defaults.copilot_home.clone());
         Ok(Self {
+            claude_dir,
             opencode_config_dir,
             kilo_config_dir,
             pi_agent_dir,

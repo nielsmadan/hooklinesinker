@@ -103,6 +103,7 @@ impl IsolatedHome {
         cmd.env("XDG_STATE_HOME", &self.root)
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("HOME", self.root.join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("OPENCODE_CONFIG_DIR")
             .env_remove("PI_CODING_AGENT_DIR")
