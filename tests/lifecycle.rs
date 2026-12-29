@@ -477,6 +477,30 @@ impl Fixture {
         );
     }
 
+    fn send_at(&self, agent: Agent, event: &str, payload: &Value, observed_at: &str) {
+        let input = payload.to_string();
+        let normalized = normalize(
+            agent,
+            event,
+            &input,
+            &HookEnvironment::default(),
+            Some(self.owner.identity.clone()),
+        )
+        .map(|normalized| match normalized {
+            Normalized::Recordable(mut status, details, traits) => {
+                status.observed_at = observed_at.to_string();
+                Normalized::Recordable(status, details, traits)
+            }
+            other => other,
+        });
+        let outcome = handle_normalized(&self.context(), agent, event, &input, normalized);
+        assert!(
+            outcome.problem.is_none(),
+            "{agent:?} {event}: {:?}",
+            outcome.problem
+        );
+    }
+
     fn send_details(&self, agent: Agent, event: &str, payload: &Value, details: Details) {
         self.send_read(agent, event, payload, details, None);
     }
@@ -1343,7 +1367,14 @@ fn codex_child_activity_keeps_the_root_working_after_its_stop() {
     for body in fixture.bodies() {
         let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
         keys.sort_unstable();
-        assert_eq!(keys, WIRE_KEYS);
+        if body["event"] == "SessionStart" {
+            assert_eq!(keys, WIRE_KEYS);
+        } else {
+            let mut expected = WIRE_KEYS.to_vec();
+            expected.push("lastPromptAt");
+            expected.sort_unstable();
+            assert_eq!(keys, expected);
+        }
     }
     assert_eq!(
         fixture.store.running(&fixture.owner).unwrap()[0].phase,
@@ -4084,4 +4115,458 @@ fn a_root_with_child_activity_stays_retainable() {
         .retain(&binding_of(&fixture, "original"), &fixture.owner)
         .unwrap();
     assert_eq!(fixture.record("original")["retained"], true);
+}
+
+#[test]
+fn root_prompt_time_survives_turn_events_children_generation_changes_and_sweep() {
+    struct OnlyProcess<'a>(&'a ProcessIdentity);
+    impl ProcessLiveness for OnlyProcess<'_> {
+        fn process_is_alive(&self, id: &ProcessIdentity) -> bool {
+            id.pid == self.0.pid && id.started_at == self.0.started_at
+        }
+    }
+    let mut f = Fixture::new();
+    let t1 = "2026-12-29T12:15:00Z";
+    let t2 = "2026-12-29T12:16:00Z";
+    let t3 = "2026-12-29T12:17:00Z";
+    let t4 = "2026-12-29T12:18:00Z";
+    let t5 = "2026-12-29T12:19:00Z";
+    let t_old = "2026-12-29T12:10:00Z";
+
+    // Non-prompt events never fabricate lastPromptAt.
+    f.send_at(
+        Agent::Codex,
+        "SessionStart",
+        &json!({"session_id": "conv-1", "source": "startup"}),
+        t1,
+    );
+    assert!(f.record("conv-1").get("lastPromptAt").is_none());
+    assert!(f.bodies().last().unwrap().get("lastPromptAt").is_none());
+
+    // Root prompt sets lastPromptAt on persisted record and sink body.
+    f.send_at(
+        Agent::Codex,
+        "UserPromptSubmit",
+        &json!({"session_id": "conv-1"}),
+        t1,
+    );
+    assert_eq!(f.record("conv-1")["lastPromptAt"], t1);
+    assert_eq!(f.bodies().last().unwrap()["lastPromptAt"], t1);
+
+    // Later turn events and child events preserve lastPromptAt without copying observedAt.
+    for (event, payload, ts) in [
+        (
+            "PreToolUse",
+            json!({"session_id": "conv-1", "tool_name": "Bash"}),
+            t2,
+        ),
+        (
+            "SubagentStart",
+            json!({"session_id": "conv-1", "agent_id": "worker-1"}),
+            t3,
+        ),
+        (
+            "UserPromptSubmit",
+            json!({"session_id": "conv-1", "agent_id": "worker-1"}),
+            t3,
+        ),
+        (
+            "SubagentStop",
+            json!({"session_id": "conv-1", "agent_id": "worker-1"}),
+            t3,
+        ),
+        ("Stop", json!({"session_id": "conv-1"}), t3),
+    ] {
+        f.send_at(Agent::Codex, event, &payload, ts);
+        assert_eq!(f.record("conv-1")["lastPromptAt"], t1, "{event}");
+    }
+
+    // Out-of-order older prompt never moves lastPromptAt backward.
+    f.send_at(
+        Agent::Codex,
+        "UserPromptSubmit",
+        &json!({"session_id": "conv-1"}),
+        t_old,
+    );
+    assert_eq!(f.record("conv-1")["lastPromptAt"], t1);
+
+    // Daemon restart gives a new process generation; sweep removes the old binding first.
+    let old_binding = binding_of(&f, "conv-1");
+    f.owner.identity.pid = 99;
+    f.owner.identity.started_at = "2026-12-29T12:17:30Z".into();
+    let swept = f.store.sweep(&OnlyProcess(&f.owner.identity)).unwrap();
+    assert_eq!(swept.events.len(), 1);
+    assert_eq!(swept.events[0].binding_id, old_binding);
+    assert_eq!(f.ids(), Vec::<String>::new());
+
+    // Resumed non-prompt hook on the new binding recovers lastPromptAt from restart metadata,
+    // even if a rootless child hook arrived first on the new generation.
+    f.send_at(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "conv-1", "agent_id": "early-child", "tool_name": "Bash"}),
+        t4,
+    );
+    assert!(f.record("conv-1").get("lastPromptAt").is_none());
+    f.send_at(
+        Agent::Codex,
+        "SessionStart",
+        &json!({"session_id": "conv-1", "source": "resume"}),
+        t4,
+    );
+    let new_binding = binding_of(&f, "conv-1");
+    assert_ne!(new_binding, old_binding);
+    assert_eq!(f.record("conv-1")["lastPromptAt"], t1);
+    assert_eq!(f.bodies().last().unwrap()["lastPromptAt"], t1);
+
+    // A newer prompt advances lastPromptAt; a forked or unrelated session starts unknown.
+    f.send_at(
+        Agent::Codex,
+        "UserPromptSubmit",
+        &json!({"session_id": "conv-1"}),
+        t5,
+    );
+    assert_eq!(f.record("conv-1")["lastPromptAt"], t5);
+
+    f.send_at(
+        Agent::Codex,
+        "SessionStart",
+        &json!({"session_id": "conv-1-fork", "source": "fork"}),
+        t5,
+    );
+    assert!(f.record("conv-1-fork").get("lastPromptAt").is_none());
+}
+
+#[test]
+fn prompt_time_scopes_to_claude_codex_and_pi_and_omits_other_harnesses() {
+    let f = Fixture::new();
+    let t1 = "2026-12-29T12:20:00Z";
+    let t2 = "2026-12-29T12:21:00Z";
+
+    // Claude UserPromptSubmit sets lastPromptAt; Stop keeps it.
+    f.send_at(
+        Agent::Claude,
+        "UserPromptSubmit",
+        &json!({"session_id": "claude-1"}),
+        t1,
+    );
+    assert_eq!(f.record("claude-1")["lastPromptAt"], t1);
+    f.send_at(
+        Agent::Claude,
+        "Stop",
+        &json!({"session_id": "claude-1"}),
+        t2,
+    );
+    assert_eq!(f.record("claude-1")["lastPromptAt"], t1);
+
+    // Existing/old Pi adapter agent_start payload sets lastPromptAt; agent_settled keeps it.
+    f.send_at(
+        Agent::Pi,
+        "session_start",
+        &json!({"session_id": "pi-1", "reason": "startup"}),
+        t1,
+    );
+    assert!(f.record("pi-1").get("lastPromptAt").is_none());
+    f.send_at(Agent::Pi, "agent_start", &json!({"session_id": "pi-1"}), t1);
+    assert_eq!(f.record("pi-1")["lastPromptAt"], t1);
+    f.send_at(
+        Agent::Pi,
+        "agent_settled",
+        &json!({"session_id": "pi-1"}),
+        t2,
+    );
+    assert_eq!(f.record("pi-1")["lastPromptAt"], t1);
+
+    // Other harnesses keep lastPromptAt absent even on turn-starting events.
+    f.send_at(
+        Agent::Droid,
+        "UserPromptSubmit",
+        &json!({"session_id": "droid-1"}),
+        t1,
+    );
+    assert!(f.record("droid-1").get("lastPromptAt").is_none());
+    assert_eq!(f.record("droid-1")["activity"]["turns"], 1);
+
+    f.send_at(
+        Agent::Qwen,
+        "UserPromptSubmit",
+        &json!({"session_id": "qwen-1"}),
+        t1,
+    );
+    assert!(f.record("qwen-1").get("lastPromptAt").is_none());
+
+    f.send_at(
+        Agent::Opencode,
+        "session.status.busy",
+        &json!({"session_id": "oc-1"}),
+        t1,
+    );
+    assert!(f.record("oc-1").get("lastPromptAt").is_none());
+}
+
+#[test]
+fn codex_awaiting_user_latches_on_root_question_survives_unrelated_events_and_clears_reliably() {
+    let f = Fixture::new();
+
+    f.send(
+        Agent::Codex,
+        "SessionStart",
+        &json!({"session_id": "codex-q", "source": "startup"}),
+    );
+    assert!(f.record("codex-q").get("awaitingUser").is_none());
+
+    // A child request_user_input surfaces as permission on the root but never sets awaitingUser.
+    f.send(
+        Agent::Codex,
+        "SubagentStart",
+        &json!({"session_id": "codex-q", "agent_id": "child-1"}),
+    );
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "codex-q", "agent_id": "child-1", "tool_name": "request_user_input"}),
+    );
+    assert_eq!(f.record("codex-q")["phase"], "permission");
+    assert!(f.record("codex-q").get("awaitingUser").is_none());
+    f.send(
+        Agent::Codex,
+        "SubagentStop",
+        &json!({"session_id": "codex-q", "agent_id": "child-1"}),
+    );
+
+    // Root PreToolUse(request_user_input) latches awaitingUser while phase remains idle.
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "codex-q", "tool_name": "request_user_input"}),
+    );
+    assert_eq!(f.record("codex-q")["phase"], "idle");
+    assert_eq!(f.record("codex-q")["awaitingUser"], true);
+    assert_eq!(f.bodies().last().unwrap()["awaitingUser"], true);
+
+    // Unrelated callbacks (idle Stop, other PostToolUse, missing tool_name, child activity) keep it latched.
+    for (event, payload) in [
+        ("Stop", json!({"session_id": "codex-q"})),
+        (
+            "PostToolUse",
+            json!({"session_id": "codex-q", "tool_name": "Bash"}),
+        ),
+        ("PostToolUse", json!({"session_id": "codex-q"})),
+        (
+            "SubagentStart",
+            json!({"session_id": "codex-q", "agent_id": "child-2"}),
+        ),
+        (
+            "SubagentStop",
+            json!({"session_id": "codex-q", "agent_id": "child-2"}),
+        ),
+    ] {
+        f.send(Agent::Codex, event, &payload);
+        assert_eq!(
+            f.record("codex-q")["awaitingUser"],
+            true,
+            "{event} should not clear awaitingUser"
+        );
+    }
+
+    // Matching PostToolUse(request_user_input) clears awaitingUser.
+    f.send(
+        Agent::Codex,
+        "PostToolUse",
+        &json!({"session_id": "codex-q", "tool_name": "request_user_input"}),
+    );
+    assert!(f.record("codex-q").get("awaitingUser").is_none());
+    assert!(f.bodies().last().unwrap().get("awaitingUser").is_none());
+
+    // Later root prompt clears it.
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "codex-q", "tool_name": "request_user_input"}),
+    );
+    assert_eq!(f.record("codex-q")["awaitingUser"], true);
+    f.send(
+        Agent::Codex,
+        "UserPromptSubmit",
+        &json!({"session_id": "codex-q"}),
+    );
+    assert!(f.record("codex-q").get("awaitingUser").is_none());
+
+    // Interrupt clears it.
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "codex-q", "tool_name": "request_user_input"}),
+    );
+    assert_eq!(f.record("codex-q")["awaitingUser"], true);
+    f.send(Agent::Codex, "Interrupt", &json!({"session_id": "codex-q"}));
+    assert!(f.record("codex-q").get("awaitingUser").is_none());
+
+    // Ended binding (SessionEnd) clears it on the removal event.
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "codex-q", "tool_name": "request_user_input"}),
+    );
+    assert_eq!(f.record("codex-q")["awaitingUser"], true);
+    f.send(
+        Agent::Codex,
+        "SessionEnd",
+        &json!({"session_id": "codex-q"}),
+    );
+    assert!(f.bodies().last().unwrap().get("awaitingUser").is_none());
+    assert_eq!(f.bodies().last().unwrap()["running"], false);
+}
+
+#[test]
+fn codex_rootless_child_question_never_sets_awaiting_user_and_sweep_clears_it() {
+    struct DeadAll;
+    impl ProcessLiveness for DeadAll {
+        fn process_is_alive(&self, _: &ProcessIdentity) -> bool {
+            false
+        }
+    }
+    let f = Fixture::new();
+
+    // A rootless child request_user_input never sets awaitingUser.
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "codex-rootless", "agent_id": "orphan-1", "tool_name": "request_user_input"}),
+    );
+    assert_eq!(f.record("codex-rootless")["phase"], "permission");
+    assert!(f.record("codex-rootless").get("awaitingUser").is_none());
+
+    // A dead process sweep clears awaitingUser on the removal event.
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({"session_id": "codex-sweep", "tool_name": "request_user_input"}),
+    );
+    assert_eq!(f.record("codex-sweep")["awaitingUser"], true);
+    let swept = f.store.sweep(&DeadAll).unwrap();
+    let removed = swept
+        .events
+        .iter()
+        .find(|e| e.session.id == "codex-sweep")
+        .unwrap();
+    assert!(!removed.awaiting_user);
+    assert!(!removed.running);
+}
+
+#[test]
+fn codex_awaiting_user_matches_post_tool_use_by_tool_use_id_when_available() {
+    let f = Fixture::new();
+
+    f.send(
+        Agent::Codex,
+        "SessionStart",
+        &json!({"session_id": "codex-id", "source": "startup"}),
+    );
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({
+            "session_id": "codex-id",
+            "tool_name": "request_user_input",
+            "tool_use_id": "call_q1"
+        }),
+    );
+    assert_eq!(f.record("codex-id")["awaitingUser"], true);
+    assert_eq!(f.record("codex-id")["phase"], "idle");
+    // Private tool_use_id tracking stays out of the wire StatusEvent.
+    assert!(
+        f.bodies()
+            .last()
+            .unwrap()
+            .get("awaitingUserToolUseId")
+            .is_none()
+    );
+
+    // A newer question replaces the pending tool_use_id.
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({
+            "session_id": "codex-id",
+            "tool_name": "request_user_input",
+            "tool_use_id": "call_q2"
+        }),
+    );
+    assert_eq!(f.record("codex-id")["awaitingUser"], true);
+
+    // PostToolUse for the older question or a missing tool_use_id does not clear the newer wait.
+    f.send(
+        Agent::Codex,
+        "PostToolUse",
+        &json!({
+            "session_id": "codex-id",
+            "tool_name": "request_user_input",
+            "tool_use_id": "call_q1"
+        }),
+    );
+    assert_eq!(f.record("codex-id")["awaitingUser"], true);
+
+    f.send(
+        Agent::Codex,
+        "PostToolUse",
+        &json!({
+            "session_id": "codex-id",
+            "tool_name": "request_user_input"
+        }),
+    );
+    assert_eq!(f.record("codex-id")["awaitingUser"], true);
+
+    // Child activity while ID-tracked wait is latched preserves awaitingUser and its tool_use_id.
+    f.send(
+        Agent::Codex,
+        "SubagentStart",
+        &json!({"session_id": "codex-id", "agent_id": "child-keep"}),
+    );
+    f.send(
+        Agent::Codex,
+        "SubagentStop",
+        &json!({"session_id": "codex-id", "agent_id": "child-keep"}),
+    );
+    assert_eq!(f.record("codex-id")["awaitingUser"], true);
+
+    // Mid-turn compact SessionStart keeps the wait; a non-compact SessionStart clears it.
+    f.send(
+        Agent::Codex,
+        "SessionStart",
+        &json!({"session_id": "codex-id", "source": "compact"}),
+    );
+    assert_eq!(f.record("codex-id")["awaitingUser"], true);
+
+    // Matching tool_use_id clears the open wait.
+    f.send(
+        Agent::Codex,
+        "PostToolUse",
+        &json!({
+            "session_id": "codex-id",
+            "tool_name": "request_user_input",
+            "tool_use_id": "call_q2"
+        }),
+    );
+    assert!(f.record("codex-id").get("awaitingUser").is_none());
+    assert!(f.record("codex-id").get("awaitingUserToolUseId").is_none());
+
+    // A non-compact SessionStart on the same binding clears an open wait.
+    f.send(
+        Agent::Codex,
+        "PreToolUse",
+        &json!({
+            "session_id": "codex-id",
+            "tool_name": "request_user_input",
+            "tool_use_id": "call_q3"
+        }),
+    );
+    assert_eq!(f.record("codex-id")["awaitingUser"], true);
+    f.send(
+        Agent::Codex,
+        "SessionStart",
+        &json!({"session_id": "codex-id", "source": "startup"}),
+    );
+    assert!(f.record("codex-id").get("awaitingUser").is_none());
+    assert!(f.record("codex-id").get("awaitingUserToolUseId").is_none());
 }

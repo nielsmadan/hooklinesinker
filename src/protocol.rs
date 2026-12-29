@@ -247,6 +247,10 @@ pub struct StatusEvent {
     pub running: bool,
     pub observed_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prompt_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_user: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<StatusRevision>,
     pub session: SessionIdentity,
     pub process: Option<ProcessIdentity>,
@@ -428,6 +432,8 @@ mod tests {
             phase: Phase::Idle,
             running: true,
             observed_at: "2026-09-04T00:00:00Z".into(),
+            last_prompt_at: None,
+            awaiting_user: false,
             revision: None,
             session: SessionIdentity {
                 id: "session-1".into(),
@@ -652,5 +658,26 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(phase).unwrap(), phase.as_str());
         }
+    }
+
+    #[test]
+    fn last_prompt_at_and_awaiting_user_are_omitted_when_absent_and_camel_case_when_set() {
+        let base = serde_json::to_value(sample_event()).unwrap();
+        assert!(base.get("lastPromptAt").is_none());
+        assert!(base.get("awaitingUser").is_none());
+
+        let mut marked = sample_event();
+        marked.last_prompt_at = Some("2026-12-29T12:15:00Z".into());
+        marked.awaiting_user = true;
+        let value = serde_json::to_value(&marked).unwrap();
+        assert_eq!(value["lastPromptAt"], "2026-12-29T12:15:00Z");
+        assert_eq!(value["awaitingUser"], true);
+
+        let round_tripped: StatusEvent = serde_json::from_value(value).unwrap();
+        assert_eq!(round_tripped, marked);
+
+        let legacy: StatusEvent = serde_json::from_value(base).unwrap();
+        assert_eq!(legacy.last_prompt_at, None);
+        assert!(!legacy.awaiting_user);
     }
 }

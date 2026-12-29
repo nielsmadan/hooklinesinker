@@ -3,7 +3,10 @@ use crate::children::ChildEvent;
 use crate::consumers::{ConsumerRegistration, ConsumerSnapshot, ConsumerStore};
 use crate::details::{Details, EventTraits, HookScope};
 use crate::environment::{self, EnvSource};
-use crate::lifecycle::{ChildClaim, SessionContext, awaits_user_value, clears_children_value};
+use crate::lifecycle::{
+    ChildClaim, SessionContext, UserWaitResolution, awaits_user_value, clears_children_value,
+    resolves_user_wait_value, tool_use_id_value,
+};
 use crate::normalize::{
     HookEnvironment, Normalized, PreNormalize, finish_normalize, prepare_native_input,
     prepare_native_value,
@@ -138,6 +141,8 @@ struct RecordLifecycle {
     context: SessionContext,
     claim: ChildClaim,
     awaiting_user: bool,
+    awaiting_user_tool_use_id: Option<String>,
+    resolves_user_wait: UserWaitResolution,
     clears_children: bool,
 }
 
@@ -148,20 +153,28 @@ impl RecordLifecycle {
         native: &serde_json::Value,
         session_id: &str,
     ) -> io::Result<Self> {
+        let awaiting_user = awaits_user_value(agent, event, native);
         Ok(Self {
             context: SessionContext::from_value(agent, event, native)?,
             claim: ChildClaim::from_value(agent, event, native, session_id),
-            awaiting_user: awaits_user_value(agent, event, native),
+            awaiting_user,
+            awaiting_user_tool_use_id: awaiting_user.then(|| tool_use_id_value(native)).flatten(),
+            resolves_user_wait: resolves_user_wait_value(agent, event, native),
             clears_children: clears_children_value(event, native),
         })
     }
 
     #[cfg(test)]
     fn from_str(agent: Agent, event: &str, input: &str, session_id: &str) -> io::Result<Self> {
+        let awaiting_user = crate::lifecycle::awaits_user(agent, event, input);
         Ok(Self {
             context: SessionContext::parse(agent, event, input)?,
             claim: ChildClaim::parse(agent, event, input, session_id)?,
-            awaiting_user: crate::lifecycle::awaits_user(agent, event, input),
+            awaiting_user,
+            awaiting_user_tool_use_id: awaiting_user
+                .then(|| crate::lifecycle::tool_use_id(input))
+                .flatten(),
+            resolves_user_wait: crate::lifecycle::resolves_user_wait(agent, event, input),
             clears_children: crate::lifecycle::clears_children(event, input),
         })
     }
@@ -668,6 +681,8 @@ fn record_session_value(
             running: status_event.running,
             awaiting_user: lifecycle.awaiting_user,
         },
+        awaiting_user_tool_use_id: lifecycle.awaiting_user_tool_use_id,
+        resolves_user_wait: lifecycle.resolves_user_wait,
         clears_children: lifecycle.clears_children,
         details,
         traits,
@@ -700,6 +715,8 @@ fn should_resend(current: &StatusEvent, sent: &StatusEvent) -> bool {
     newer
         || current.phase != sent.phase
         || current.running != sent.running
+        || current.last_prompt_at != sent.last_prompt_at
+        || current.awaiting_user != sent.awaiting_user
         || current.session != sent.session
         || current.activity != sent.activity
         || current.terminal != sent.terminal

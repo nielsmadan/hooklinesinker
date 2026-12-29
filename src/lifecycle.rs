@@ -126,6 +126,20 @@ impl ChildClaim {
     }
 }
 
+pub(crate) fn tool_use_id_value(native: &serde_json::Value) -> Option<String> {
+    Hints(native)
+        .text("tool_use_id")
+        .filter(|id| !id.trim().is_empty())
+        .map(|id| capped(id.to_string()))
+}
+
+#[cfg(test)]
+pub(crate) fn tool_use_id(input: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(input)
+        .ok()
+        .and_then(|value| tool_use_id_value(&value))
+}
+
 pub(crate) fn awaits_user_value(agent: Agent, event: &str, native: &serde_json::Value) -> bool {
     agent == Agent::Codex
         && event == "PreToolUse"
@@ -138,6 +152,62 @@ pub(crate) fn awaits_user(agent: Agent, event: &str, input: &str) -> bool {
         && event == "PreToolUse"
         && serde_json::from_str::<serde_json::Value>(input)
             .is_ok_and(|value| awaits_user_value(agent, event, &value))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum UserWaitResolution {
+    None,
+    Force,
+    ToolUse { tool_use_id: Option<String> },
+}
+
+pub(crate) fn resolves_user_wait_value(
+    agent: Agent,
+    event: &str,
+    native: &serde_json::Value,
+) -> UserWaitResolution {
+    if agent != Agent::Codex {
+        return UserWaitResolution::None;
+    }
+    if matches!(event, "UserPromptSubmit" | "Interrupt") {
+        UserWaitResolution::Force
+    } else if event == "PostToolUse"
+        && Hints(native).text("tool_name") == Some("request_user_input")
+    {
+        UserWaitResolution::ToolUse {
+            tool_use_id: tool_use_id_value(native),
+        }
+    } else {
+        UserWaitResolution::None
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn resolves_user_wait(agent: Agent, event: &str, input: &str) -> UserWaitResolution {
+    if agent != Agent::Codex {
+        return UserWaitResolution::None;
+    }
+    if matches!(event, "UserPromptSubmit" | "Interrupt") {
+        return UserWaitResolution::Force;
+    }
+    if event == "PostToolUse" {
+        return serde_json::from_str::<serde_json::Value>(input)
+            .map_or(UserWaitResolution::None, |value| {
+                resolves_user_wait_value(agent, event, &value)
+            });
+    }
+    UserWaitResolution::None
+}
+
+pub(crate) const fn tracks_prompt_time(agent: Agent) -> bool {
+    matches!(agent, Agent::Claude | Agent::Codex | Agent::Pi)
+}
+
+pub(crate) fn is_prompt_event(agent: Agent, event: &str) -> bool {
+    matches!(
+        (agent, event),
+        (Agent::Claude | Agent::Codex, "UserPromptSubmit") | (Agent::Pi, "agent_start")
+    )
 }
 
 // Codex runs a `compact` SessionStart mid-turn, while the root's children keep running.

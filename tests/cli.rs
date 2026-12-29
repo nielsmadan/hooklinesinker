@@ -4686,3 +4686,196 @@ fn delayed_stdin_past_probe_reserve_skips_probes_and_still_delivers_within_budge
 
     std::fs::remove_dir_all(temp).unwrap();
 }
+
+#[cfg(unix)]
+struct FakeCodexHost {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(unix)]
+impl FakeCodexHost {
+    fn start(temp: &std::path::Path) -> Self {
+        let fake_codex = temp.join("codex");
+        std::fs::write(
+            &fake_codex,
+            "const { spawnSync } = require('child_process');\n\
+             const readline = require('readline');\n\
+             const bin = process.argv[2];\n\
+             const rl = readline.createInterface({ input: process.stdin });\n\
+             rl.on('line', (line) => {\n\
+               const tab = line.indexOf('\\t');\n\
+               const event = line.slice(0, tab);\n\
+               const payload = line.slice(tab + 1);\n\
+               const res = spawnSync(bin, ['ingest', '--agent', 'codex', '--event', event], {\n\
+                 input: payload,\n\
+                 stdio: ['pipe', 'ignore', 'inherit'],\n\
+               });\n\
+               process.stdout.write((res.status ?? 1) + '\\n');\n\
+             });\n",
+        )
+        .unwrap();
+        let bin = assert_cmd::cargo::cargo_bin("hooklinesinker");
+        let mut child = std::process::Command::new("node")
+            .arg(&fake_codex)
+            .arg(&bin)
+            .env("XDG_STATE_HOME", temp)
+            .env("HOME", temp.join("home"))
+            .env("XDG_DATA_HOME", temp.join("data"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    fn ingest(&mut self, event: &str, payload: &str) {
+        use std::io::{BufRead, Write};
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{event}\t{payload}").unwrap();
+        stdin.flush().unwrap();
+        let mut status_line = String::new();
+        self.stdout.read_line(&mut status_line).unwrap();
+        assert_eq!(
+            status_line.trim(),
+            "0",
+            "fake codex ingest failed for {event}"
+        );
+    }
+
+    fn stop(mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeCodexHost {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_json_reports_last_prompt_at_awaiting_user_and_omits_them_for_legacy_records() {
+    let temp = unique_temp_dir("prompt-and-awaiting-user");
+    install_isolated(&temp);
+
+    let status_dir = temp.join("hooklinesinker/status");
+    std::fs::create_dir_all(&status_dir).unwrap();
+
+    let mut host = FakeCodexHost::start(&temp);
+    host.ingest("UserPromptSubmit", r#"{"session_id":"cli-codex"}"#);
+    host.ingest(
+        "PreToolUse",
+        r#"{"session_id":"cli-codex","tool_name":"request_user_input","tool_use_id":"call_cli_1"}"#,
+    );
+
+    let prompt_times_path = temp.join("hooklinesinker/prompt-times.json");
+    assert!(prompt_times_path.is_file());
+    assert_eq!(
+        std::fs::metadata(&prompt_times_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    let persisted_paths: Vec<_> = std::fs::read_dir(&status_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(persisted_paths.len(), 1);
+    let persisted: Value =
+        serde_json::from_slice(&std::fs::read(&persisted_paths[0]).unwrap()).unwrap();
+    assert_eq!(persisted["agent"], "codex");
+    assert_eq!(persisted["phase"], "idle");
+    assert_eq!(persisted["awaitingUser"], true);
+    let prompt_at = persisted["lastPromptAt"].as_str().unwrap().to_string();
+    assert!(prompt_at.ends_with('Z') && prompt_at.len() == 20);
+
+    // Seed a legacy stored record owned by a live sleeper process (no lastPromptAt, no awaitingUser).
+    let legacy_sleeper = Sleeper::start();
+    let legacy_binding = "a".repeat(64);
+    write_parallel_record(
+        &status_dir,
+        &legacy_binding,
+        "claude",
+        "legacy-claude",
+        &legacy_sleeper.identity(),
+        "2026-12-29T12:00:00Z",
+    );
+
+    // Poll sessions --json twice: fields stay intact and legacy record omits both.
+    for _ in 0..2 {
+        let sessions_out = hooklinesinker_isolated(&temp)
+            .args(["sessions", "--json"])
+            .output()
+            .unwrap();
+        assert!(sessions_out.status.success());
+        let payload: Value = serde_json::from_slice(&sessions_out.stdout).unwrap();
+        assert_eq!(payload["protocol"], 1);
+        assert_eq!(payload["problems"], serde_json::json!([]));
+        let sessions = payload["sessions"].as_array().unwrap();
+        let codex = sessions
+            .iter()
+            .find(|s| s["session"]["id"] == "cli-codex")
+            .unwrap();
+        assert_eq!(codex["phase"], "idle");
+        assert_eq!(codex["lastPromptAt"], prompt_at);
+        assert_eq!(codex["awaitingUser"], true);
+        assert!(codex.get("awaitingUserToolUseId").is_none());
+
+        let claude_legacy = sessions
+            .iter()
+            .find(|s| s["session"]["id"] == "legacy-claude")
+            .unwrap();
+        assert!(claude_legacy.get("lastPromptAt").is_none());
+        assert!(claude_legacy.get("awaitingUser").is_none());
+    }
+
+    // Resolving the Codex question with matching tool_use_id omits awaitingUser while keeping lastPromptAt.
+    host.ingest(
+        "PostToolUse",
+        r#"{"session_id":"cli-codex","tool_name":"request_user_input","tool_use_id":"call_cli_1"}"#,
+    );
+
+    let sessions_after = hooklinesinker_isolated(&temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(sessions_after.status.success());
+    let payload: Value = serde_json::from_slice(&sessions_after.stdout).unwrap();
+    let codex = payload["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session"]["id"] == "cli-codex")
+        .unwrap();
+    assert_eq!(codex["lastPromptAt"], prompt_at);
+    assert!(codex.get("awaitingUser").is_none());
+
+    host.stop();
+    drop(legacy_sleeper);
+
+    let reset = hooklinesinker_isolated(&temp)
+        .args(["sessions", "reset", "--json"])
+        .output()
+        .unwrap();
+    assert!(reset.status.success());
+    assert!(!prompt_times_path.exists());
+
+    std::fs::remove_dir_all(temp).unwrap();
+}
