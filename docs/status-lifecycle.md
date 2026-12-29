@@ -288,7 +288,7 @@ Each agent sources child tracking differently:
   `background_tasks[]` still lists an entry of type `subagent`, `workflow`, `teammate`,
   `MCP task`, or `cloud session` with no `status` field or a `status` of `running`/`pending`; no
   `children` map is kept, and Claude's `SubagentStop` stays outside the installed vocabulary.
-  Non-child background work (a live `shell`, `monitor`, `remote`, or future-type task) and
+  Non-child background work (a live `shell`, `monitor`, or future-type task) and
   session-scoped scheduled wakeups do **not** hold the session `working`: a root `Stop` with
   only those settles `idle` while `activity.backgroundTasks` and `activity.scheduledWakeups`
   (with their ID lists) explain what will wake it again — see
@@ -341,7 +341,7 @@ ledger lock, using the merge rules in [`details.rs`](../src/details.rs), and eve
   0.
 - **`activity.backgroundTasks` and `activity.scheduledWakeups`** are read only from a Claude
   root `Stop` or `StopFailure`. `backgroundTasks` counts the live entries in `background_tasks[]`
-  whose task type is not a child type — `shell`, `monitor`, `remote`, and future task-type
+  whose task type is not a child type — `shell`, `monitor`, and future task-type
   strings (a missing `status` counts as live, as with children; terminal and malformed statuses
   and non-task values are excluded). `scheduledWakeups` is the length of `session_crons[]`.
   A present empty array yields zero; a missing, null, or non-array value yields unknown, so the
@@ -354,7 +354,7 @@ ledger lock, using the merge rules in [`details.rs`](../src/details.rs), and eve
   (`[A-Za-z0-9][A-Za-z0-9_-]*`, 1–64 ASCII bytes); invalid values are skipped, at most ten IDs
   are published across both lists (shell IDs first, source order within each list), and an empty
   list is omitted. The counts above are independent of ID validity and the cap, and entries of
-  unknown, `monitor`, `remote`, and child types publish no IDs. A consumer explaining why an
+  unknown, `monitor`, and child types publish no IDs. A consumer explaining why an
   `idle` Claude row has not ended, or deciding whether to close or retire it, reads these
   fields — they describe the last observed root stop, so a consumer re-checks on later events
   before acting; the policy is the consumer's own.

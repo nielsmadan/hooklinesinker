@@ -170,7 +170,7 @@ observed turns for the binding, not the conversation’s complete history. OpenC
 
 For a Claude root `Stop` or `StopFailure`, `activity` also carries `backgroundTasks` and
 `scheduledWakeups` — the number of live non-child background tasks (`shell`, `monitor`,
-`remote`, and future task types) and of session-scoped scheduled wakeups — plus
+and future task types) and of session-scoped scheduled wakeups — plus
 `backgroundTaskIds` and `scheduledWakeupIds` naming the locally actionable ones (live `shell`
 tasks and `session_crons` entries; at most ten plain-token IDs across both lists, shell IDs
 first). Treat an omitted count or ID list as unknown, not zero: an older build, or a stop whose

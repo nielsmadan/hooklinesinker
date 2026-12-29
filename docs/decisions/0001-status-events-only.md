@@ -123,7 +123,7 @@ by the two counts and the permitted IDs, and by nothing else:
   `session_crons`. A published ID must be a plain token (`[A-Za-z0-9][A-Za-z0-9_-]*`, 1–64
   ASCII bytes); invalid values are skipped, at most ten IDs are published across both lists
   (shell IDs first, source order within each), and an empty list is omitted. Entries of
-  unknown, `monitor`, `remote`, and child types publish no IDs, and child tracking is
+  unknown, `monitor`, and child types publish no IDs, and child tracking is
   unchanged: no raw child ID is stored, only digests.
 
 Commands, descriptions, prompts, schedules, and every other field of the two arrays remain
