@@ -602,13 +602,13 @@ fn symlink_loop_error(path: &Path) -> io::Error {
 fn symlink_install_error(path: &Path, info: &SymlinkInfo) -> io::Error {
     let message = if info.dangling {
         format!(
-            "{} is a dangling symlink to {}; refusing to replace it — create or fix the target file directly",
+            "{} is a dangling symlink to {}; refusing to replace it — update or repair the managed source and reapply through your dotfile manager",
             path.display(),
             info.target.display()
         )
     } else {
         format!(
-            "{} is a symlink; refusing to modify it — update the target file {} directly",
+            "{} is a symlink to {}; refusing to modify it — update the managed source and reapply through your dotfile manager",
             path.display(),
             info.target.display()
         )
@@ -619,13 +619,13 @@ fn symlink_install_error(path: &Path, info: &SymlinkInfo) -> io::Error {
 fn symlink_write_error(path: &Path, info: &SymlinkInfo) -> io::Error {
     let message = if info.dangling {
         format!(
-            "{} is a dangling symlink to {}; refusing to replace it — create or fix the target file directly",
+            "{} is a dangling symlink to {}; refusing to replace it — update or repair the managed source and reapply through your dotfile manager",
             path.display(),
             info.target.display()
         )
     } else {
         format!(
-            "{} is a symlink; refusing to modify it — edit the target file {} directly",
+            "{} is a symlink to {}; refusing to modify it — update the managed source and reapply through your dotfile manager",
             path.display(),
             info.target.display()
         )
@@ -637,7 +637,7 @@ fn symlink_uninstall_error(path: &Path, info: &SymlinkInfo) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "{} is a symlink; refusing to modify it while hooks remain — edit or remove the target file {} directly",
+            "{} is a symlink to {}; refusing to modify it while hooks remain — remove the hooks in the managed source and reapply through your dotfile manager",
             path.display(),
             info.target.display()
         ),
@@ -648,7 +648,7 @@ fn symlink_legacy_error(path: &Path, info: &SymlinkInfo) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "{} is a symlink; refusing to remove legacy adapter — edit or remove the target file {} directly",
+            "{} is a symlink to {}; refusing to remove legacy adapter — remove it in the managed source and reapply through your dotfile manager",
             path.display(),
             info.target.display()
         ),
