@@ -16,28 +16,24 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
 
 #[path = "loopback.rs"]
 mod loopback;
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-fn temp_home() -> PathBuf {
-    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "hooklinesinker-test-{}-{nanos}-{id}",
-        std::process::id()
-    ))
+fn temp_home() -> (PathBuf, TempDir) {
+    let dir = tempfile::Builder::new()
+        .prefix("hooklinesinker-test-")
+        .tempdir()
+        .unwrap();
+    (dir.path().join("root"), dir)
 }
 
-fn store() -> StatusStore {
-    StatusStore::open(temp_home()).unwrap()
+fn store() -> (StatusStore, TempDir) {
+    let (root, dir) = temp_home();
+    (StatusStore::open(root).unwrap(), dir)
 }
 
 fn ledger_files(root: &std::path::Path) -> usize {
@@ -49,8 +45,9 @@ fn ledger_files(root: &std::path::Path) -> usize {
     })
 }
 
-fn consumer_store() -> ConsumerStore {
-    ConsumerStore::open(temp_home()).unwrap()
+fn consumer_store() -> (ConsumerStore, TempDir) {
+    let (root, dir) = temp_home();
+    (ConsumerStore::open(root).unwrap(), dir)
 }
 
 fn consumer(name: &str, capabilities: &[&str], sink: Option<&str>) -> Consumer {
@@ -396,7 +393,7 @@ fn claude_pre_tool_use_becomes_working_without_tool_payload() {
 fn two_processes_for_one_session_remain_two_bindings() {
     let first = status("same-session", 100, 10);
     let second = status("same-session", 200, 20);
-    let store = store();
+    let (store, _store_dir) = store();
     store.record(&first).unwrap();
     store.record(&second).unwrap();
     assert_eq!(store.running(&all_alive()).unwrap().len(), 2);
@@ -413,8 +410,8 @@ fn codex_stop_fixture_normalizes_to_idle_and_running() {
 
 #[test]
 fn codex_interrupt_keeps_the_session_live_and_pushes_idle_to_consumers() {
-    let store = store();
-    let consumers = consumer_store();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -679,9 +676,9 @@ fn claude_stop_failure_ignores_background_tasks() {
 
 #[test]
 fn background_task_descriptions_never_reach_sinks_or_the_ledger() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -1095,7 +1092,8 @@ fn stdin_one_byte_over_the_cap_is_rejected() {
 
 #[test]
 fn concurrent_record_writes_all_land() {
-    let store = Arc::new(store());
+    let (store, _store_dir) = store();
+    let store = Arc::new(store);
     let workers = 16usize;
     let barrier = Arc::new(std::sync::Barrier::new(workers));
     let mut handles = Vec::new();
@@ -1122,7 +1120,8 @@ fn concurrent_record_writes_all_land() {
 
 #[test]
 fn concurrent_writes_to_the_same_binding_never_produce_a_torn_file() {
-    let store = Arc::new(store());
+    let (store, _store_dir) = store();
+    let store = Arc::new(store);
     let workers = 8usize;
     let barrier = Arc::new(std::sync::Barrier::new(workers));
     let mut handles = Vec::new();
@@ -1150,7 +1149,7 @@ fn concurrent_writes_to_the_same_binding_never_produce_a_torn_file() {
 
 #[test]
 fn running_excludes_dead_bindings_without_deleting_them() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     store.record(&status("dead-session", 301, 31)).unwrap();
     let liveness = FakeProcessLookup::new();
@@ -1169,7 +1168,7 @@ fn running_excludes_dead_bindings_without_deleting_them() {
 
 #[test]
 fn binding_paths_reject_invalid_ids_before_accessing_the_filesystem() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     let outside = root.join("outside.json");
     std::fs::write(&outside, "keep").unwrap();
@@ -1191,7 +1190,7 @@ fn binding_paths_reject_invalid_ids_before_accessing_the_filesystem() {
 fn a_live_process_outranks_a_future_timestamp() {
     // A backward clock step makes every recently written record look future-dated; sweeping
     // them would delete live sessions and announce each one as gone.
-    let store = store();
+    let (store, _store_dir) = store();
     let mut event = status("clock-step-session", 910, 91);
     event.observed_at = "2099-01-01T00:00:00Z".into();
     store.record(&event).unwrap();
@@ -1203,7 +1202,7 @@ fn a_live_process_outranks_a_future_timestamp() {
 
 #[test]
 fn a_live_process_outranks_an_unparseable_timestamp() {
-    let store = store();
+    let (store, _store_dir) = store();
     let mut event = status("corrupt-timestamp-session", 911, 92);
     event.observed_at = "not-a-timestamp".into();
     store.record(&event).unwrap();
@@ -1215,7 +1214,7 @@ fn a_live_process_outranks_an_unparseable_timestamp() {
 
 #[test]
 fn an_unverifiable_record_still_ages_out_on_an_unusable_timestamp() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     for (session, observed) in [
         ("no-process-future", "2099-01-01T00:00:00Z"),
@@ -1239,7 +1238,7 @@ fn an_unverifiable_record_still_ages_out_on_an_unusable_timestamp() {
 
 #[test]
 fn sweep_removes_dead_bindings_and_returns_them_with_running_false() {
-    let store = store();
+    let (store, _store_dir) = store();
     store.record(&status("swept-session", 302, 32)).unwrap();
     let liveness = FakeProcessLookup::new();
     let swept = store.sweep(&liveness).unwrap().events;
@@ -1254,7 +1253,7 @@ fn sweep_removes_dead_bindings_and_returns_them_with_running_false() {
 
 #[test]
 fn a_binding_that_was_alive_is_swept_once_its_process_exits() {
-    let store = store();
+    let (store, _store_dir) = store();
     store.record(&status("exiting-session", 303, 33)).unwrap();
     let liveness = FakeProcessLookup::new();
     liveness.set_alive(303, "33");
@@ -1272,7 +1271,7 @@ fn a_binding_that_was_alive_is_swept_once_its_process_exits() {
 
 #[test]
 fn pid_reuse_is_treated_as_a_dead_binding() {
-    let store = store();
+    let (store, _store_dir) = store();
     store.record(&status("reused-session", 400, 1)).unwrap();
     let liveness = FakeProcessLookup::new();
     liveness.set_alive(400, "2");
@@ -1284,7 +1283,7 @@ fn pid_reuse_is_treated_as_a_dead_binding() {
 
 #[test]
 fn records_without_process_identity_are_diagnostics_not_running() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     let mut event = status("orphan-session", 500, 50);
     event.process = None;
@@ -1308,7 +1307,7 @@ fn records_without_process_identity_are_diagnostics_not_running() {
 
 #[test]
 fn unverifiable_records_expire_without_emitting_removal_events() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     let mut event = status("expired-orphan", 501, 51);
     event.process = None;
@@ -1325,7 +1324,7 @@ fn unverifiable_records_expire_without_emitting_removal_events() {
 
 #[test]
 fn stale_parallel_records_expire_even_while_the_shared_process_is_alive() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     let event = status("stale-parallel", 502, 52);
     store.record(&event).unwrap();
@@ -1351,7 +1350,7 @@ fn stale_parallel_records_expire_even_while_the_shared_process_is_alive() {
 
 #[test]
 fn failed_write_leaves_the_previous_complete_record_intact() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     let mut original = status("stable-session", 600, 60);
     original.phase = Phase::Idle;
@@ -1359,20 +1358,14 @@ fn failed_write_leaves_the_previous_complete_record_intact() {
 
     let status_dir = root.join("status");
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&status_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-    }
+    let readonly = crate::dir_permissions::DirectoryPermissions::set_mode(&status_dir, 0o500);
 
     let mut updated = original;
     updated.phase = Phase::Working;
     let result = store.record(&updated);
 
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&status_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    drop(readonly);
 
     assert!(result.is_err());
     let records = store.running(&all_alive()).unwrap();
@@ -1384,7 +1377,7 @@ fn failed_write_leaves_the_previous_complete_record_intact() {
 #[test]
 fn state_directories_and_files_are_private() {
     use std::os::unix::fs::PermissionsExt;
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     store.record(&status("perm-session", 800, 80)).unwrap();
 
@@ -1403,7 +1396,7 @@ fn state_directories_and_files_are_private() {
 
 #[test]
 fn unrelated_ingest_sweeps_a_dead_binding() {
-    let store = store();
+    let (store, _store_dir) = store();
 
     let dying_process = ProcessIdentity {
         pid: 700,
@@ -1460,7 +1453,7 @@ fn unrelated_ingest_sweeps_a_dead_binding() {
 
 #[test]
 fn ingest_records_a_health_problem_on_malformed_input_and_still_succeeds() {
-    let store = store();
+    let (store, _store_dir) = store();
     let liveness = FakeProcessLookup::new();
     let outcome = ingest(
         &ingest::IngestContext {
@@ -1496,7 +1489,7 @@ fn scalar_type_mismatch_error_omits_the_offending_value() {
 
 #[test]
 fn a_type_mismatched_scalar_in_native_json_never_reaches_the_health_record() {
-    let store = store();
+    let (store, _store_dir) = store();
     let liveness = FakeProcessLookup::new();
     let outcome = ingest(
         &ingest::IngestContext {
@@ -2029,20 +2022,18 @@ fn a_populated_environment_lands_on_the_normalized_status_event() {
 #[cfg(unix)]
 #[test]
 fn sessions_envelope_reports_a_problem_when_records_cannot_be_read() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     store
         .record(&status("unreadable-session", 999, 99))
         .unwrap();
 
     let status_dir = root.join("status");
-    std::fs::set_permissions(&status_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = crate::dir_permissions::DirectoryPermissions::set_mode(&status_dir, 0o000);
 
     let liveness = FakeProcessLookup::new();
     let envelope = store.sessions_envelope(&liveness);
-
-    std::fs::set_permissions(&status_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    drop(unreadable);
 
     assert_eq!(envelope.sessions, [] as [crate::protocol::StatusEvent; 0]);
     assert!(
@@ -2053,7 +2044,7 @@ fn sessions_envelope_reports_a_problem_when_records_cannot_be_read() {
 
 #[test]
 fn sessions_envelope_omits_a_dead_binding_but_leaves_it_for_the_sweep() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     store.record(&status("polled-session", 998, 98)).unwrap();
 
@@ -2067,7 +2058,7 @@ fn sessions_envelope_omits_a_dead_binding_but_leaves_it_for_the_sweep() {
 
 #[test]
 fn sessions_envelope_lists_the_oldest_record_first() {
-    let store = store();
+    let (store, _store_dir) = store();
     for (session, observed_at) in [
         ("second", "2026-10-02T00:00:00Z"),
         ("third", "2026-10-03T00:00:00Z"),
@@ -2093,7 +2084,7 @@ fn sessions_envelope_lists_the_oldest_record_first() {
 
 #[test]
 fn sessions_envelope_includes_recorded_health_problems() {
-    let store = store();
+    let (store, _store_dir) = store();
     store
         .record_health(HealthProblem::new(
             HealthKind::Other,
@@ -2108,7 +2099,7 @@ fn sessions_envelope_includes_recorded_health_problems() {
 
 #[test]
 fn sessions_envelope_omits_stale_problems_but_keeps_recent_ones() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     let recent = hooklinesinker::processes::now_rfc3339();
     let health = format!(
@@ -2147,7 +2138,7 @@ fn fanout_sends_only_to_status_consumers() {
 
 #[test]
 fn an_unknown_capability_keeps_the_rest_of_the_consumer_readable() {
-    let store = consumer_store();
+    let (store, _store_dir) = consumer_store();
     store
         .register(&consumer("juggler", &["status"], None))
         .unwrap();
@@ -2168,8 +2159,8 @@ fn an_unknown_capability_keeps_the_rest_of_the_consumer_readable() {
 
 #[test]
 fn ingest_fans_out_the_recorded_event_to_registered_status_sinks() {
-    let store = store();
-    let consumers = consumer_store();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -2222,11 +2213,11 @@ fn claude_replacement_uses_tmux_pane_identity_when_session_names_change() {
         (None, Some("work"), "%1"),
         (Some("work"), Some("work"), "%2"),
     ] {
-        let store = store();
+        let (store, _store_dir) = store();
         let process = test_process();
         let liveness = FakeProcessLookup::with_owner(process.clone());
         liveness.set_alive(process.pid, &process.started_at);
-        let consumers = consumer_store();
+        let (consumers, _consumers_dir) = consumer_store();
         consumers
             .register(&consumer(
                 "monitor",
@@ -2294,11 +2285,11 @@ fn claude_replacement_uses_tmux_pane_identity_when_session_names_change() {
 #[test]
 fn claude_replacement_retires_across_tmux_attachment_changes() {
     for (old_report, new_report) in [("0,,$0,work", "1,,$0,work"), ("1,,$0,work", "0,,$0,work")] {
-        let store = store();
+        let (store, _store_dir) = store();
         let process = test_process();
         let liveness = FakeProcessLookup::with_owner(process.clone());
         liveness.set_alive(process.pid, &process.started_at);
-        let consumers = consumer_store();
+        let (consumers, _consumers_dir) = consumer_store();
         consumers
             .register(&consumer(
                 "monitor",
@@ -2352,11 +2343,11 @@ fn claude_session_start_immediately_replaces_every_foreground_phase() {
         "Stop",
         "PreCompact",
     ] {
-        let store = store();
+        let (store, _store_dir) = store();
         let process = test_process();
         let liveness = FakeProcessLookup::with_owner(process.clone());
         liveness.set_alive(process.pid, &process.started_at);
-        let consumers = consumer_store();
+        let (consumers, _consumers_dir) = consumer_store();
         consumers
             .register(&consumer(
                 "monitor",
@@ -2397,9 +2388,9 @@ fn claude_session_start_immediately_replaces_every_foreground_phase() {
 
 #[test]
 fn claude_activity_retires_an_abandoned_startup_in_the_same_process() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "monitor",
@@ -2477,7 +2468,7 @@ fn claude_parallel_conversations_preserve_foreground_startups() {
         r#"{"session_id":"parallel","source":"fork"}"#,
         r#"{"session_id":"parallel","agent_id":"worker"}"#,
     ] {
-        let root = temp_home();
+        let (root, _root_dir) = temp_home();
         let store = StatusStore::open(&root).unwrap();
         let process = test_process();
         let liveness = FakeProcessLookup::with_owner(process.clone());
@@ -2534,7 +2525,7 @@ fn claude_parallel_conversations_preserve_foreground_startups() {
 
 #[test]
 fn claude_foreground_activity_preserves_fork_startups() {
-    let store = store();
+    let (store, _store_dir) = store();
     let process = test_process();
     let liveness = FakeProcessLookup::with_owner(process.clone());
     liveness.set_alive(process.pid, &process.started_at);
@@ -2581,7 +2572,7 @@ fn claude_replacement_preserves_other_bindings() {
         }
     }
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let process = test_process();
     let base = normalize_for_test(
@@ -2671,12 +2662,14 @@ struct RenameFixture {
     store: StatusStore,
     consumers: ConsumerStore,
     client: RecordingHttpClient,
+    _store_dir: TempDir,
+    _consumers_dir: TempDir,
 }
 
 impl RenameFixture {
     fn new() -> Self {
-        let root = temp_home();
-        let consumers = consumer_store();
+        let (root, store_dir) = temp_home();
+        let (consumers, consumers_dir) = consumer_store();
         consumers
             .register(&consumer(
                 "juggler",
@@ -2689,6 +2682,8 @@ impl RenameFixture {
             root,
             consumers,
             client: RecordingHttpClient::default(),
+            _store_dir: store_dir,
+            _consumers_dir: consumers_dir,
         }
     }
 
@@ -2926,7 +2921,7 @@ fn claude_replacement_requires_identified_foreground_activity() {
             false,
         ),
     ] {
-        let root = temp_home();
+        let (root, _root_dir) = temp_home();
         let store = StatusStore::open(&root).unwrap();
         let startup =
             normalize_for_test(Agent::Claude, "SessionStart", r#"{"session_id":"startup"}"#);
@@ -2969,12 +2964,12 @@ fn claude_replacement_requires_identified_foreground_activity() {
 
 #[test]
 fn retired_claude_hooks_neither_resurrect_the_session_nor_reach_sinks() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let process = test_process();
     let liveness = FakeProcessLookup::with_owner(process.clone());
     liveness.set_alive(process.pid, &process.started_at);
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "monitor",
@@ -3036,7 +3031,7 @@ fn retired_claude_hooks_neither_resurrect_the_session_nor_reach_sinks() {
 #[test]
 fn claude_can_explicitly_resume_a_retired_or_forked_conversation() {
     for source in ["startup", "fork"] {
-        let store = store();
+        let (store, _store_dir) = store();
         let process = test_process();
         let liveness = FakeProcessLookup::with_owner(process.clone());
         liveness.set_alive(process.pid, &process.started_at);
@@ -3071,12 +3066,12 @@ fn claude_can_explicitly_resume_a_retired_or_forked_conversation() {
 
 #[test]
 fn claude_end_retains_a_guard_until_process_exit_without_duplicate_removals() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let process = test_process();
     let liveness = FakeProcessLookup::with_owner(process.clone());
     liveness.set_alive(process.pid, &process.started_at);
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "monitor",
@@ -3143,7 +3138,7 @@ fn claude_end_retains_a_guard_until_process_exit_without_duplicate_removals() {
 
 #[test]
 fn claude_subagent_hooks_do_not_change_the_parent_binding_to_parallel() {
-    let store = store();
+    let (store, _store_dir) = store();
     let process = test_process();
     let liveness = FakeProcessLookup::with_owner(process.clone());
     liveness.set_alive(process.pid, &process.started_at);
@@ -3173,7 +3168,7 @@ fn claude_subagent_hooks_do_not_change_the_parent_binding_to_parallel() {
 
 #[test]
 fn failed_claude_status_write_preserves_the_startup() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let startup = normalize_for_test(Agent::Claude, "SessionStart", r#"{"session_id":"startup"}"#);
     let current = normalize_for_test(
@@ -3213,8 +3208,8 @@ fn failed_claude_status_write_preserves_the_startup() {
 
 #[test]
 fn a_dead_binding_swept_during_an_unrelated_ingest_produces_a_running_false_post() {
-    let store = store();
-    let consumers = consumer_store();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -3291,9 +3286,9 @@ fn a_dead_binding_swept_during_an_unrelated_ingest_produces_a_running_false_post
 
 #[test]
 fn a_read_between_the_kill_and_the_next_ingest_still_lets_the_sweep_fan_out() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -3361,9 +3356,9 @@ fn a_read_between_the_kill_and_the_next_ingest_still_lets_the_sweep_fan_out() {
 
 #[test]
 fn an_event_without_a_session_id_reaches_sinks_but_never_the_ledger() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -3426,7 +3421,7 @@ fn every_agent_drops_an_empty_session_id_from_the_ledger() {
         (Agent::Kimi, "SessionStart"),
     ];
     for (agent, event) in cases {
-        let root = temp_home();
+        let (root, _root_dir) = temp_home();
         let store = StatusStore::open(root.clone()).unwrap();
         let liveness = FakeProcessLookup::with_owner(ProcessIdentity {
             pid: 750,
@@ -3455,8 +3450,8 @@ fn every_agent_drops_an_empty_session_id_from_the_ledger() {
 
 #[test]
 fn a_sink_failure_during_sweep_fan_out_is_reported_without_disturbing_the_ledger() {
-    let store = store();
-    let consumers = consumer_store();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -3565,8 +3560,8 @@ fn ingest_with_sink(
     )
 }
 
-fn juggler_with_sink() -> ConsumerStore {
-    let consumers = consumer_store();
+fn juggler_with_sink() -> (ConsumerStore, TempDir) {
+    let (consumers, dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -3574,7 +3569,7 @@ fn juggler_with_sink() -> ConsumerStore {
             Some("http://127.0.0.1:7483/hook"),
         ))
         .unwrap();
-    consumers
+    (consumers, dir)
 }
 
 fn failing_client() -> CountingHttpClient {
@@ -3604,7 +3599,7 @@ fn concurrent_sink_failures_both_persist() {
         }
     }
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     let listener = loopback::listen();
@@ -3646,15 +3641,14 @@ fn concurrent_sink_failures_both_persist() {
 
     let states = store.sink_states().unwrap();
     let state = &states["juggler"];
-    std::fs::remove_dir_all(root).unwrap();
     assert_eq!(state.failures, 2, "{state:?}");
     assert_eq!(state.retry_after, Some(at(20)));
 }
 
 #[test]
 fn an_unreachable_sink_is_skipped_until_its_backoff_expires() {
-    let store = store();
-    let consumers = juggler_with_sink();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     let client = failing_client();
 
     let first = ingest_with_sink(&store, &consumers, &client, 730, at(0));
@@ -3684,8 +3678,8 @@ fn an_unreachable_sink_is_skipped_until_its_backoff_expires() {
 
 #[test]
 fn a_failed_forward_skips_the_swept_events_of_the_same_hook() {
-    let store = store();
-    let consumers = juggler_with_sink();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     ingest_with_sink(
         &store,
         &consumers,
@@ -3703,8 +3697,8 @@ fn a_failed_forward_skips_the_swept_events_of_the_same_hook() {
 
 #[test]
 fn a_swept_event_is_still_attempted_while_its_sink_backs_off() {
-    let store = store();
-    let consumers = juggler_with_sink();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     ingest_with_sink(&store, &consumers, &failing_client(), 750, at(0));
     let client = CountingHttpClient::default();
 
@@ -3716,8 +3710,8 @@ fn a_swept_event_is_still_attempted_while_its_sink_backs_off() {
 
 #[test]
 fn a_swept_failure_after_a_successful_retry_starts_a_new_backoff() {
-    let store = store();
-    let consumers = juggler_with_sink();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     ingest_with_sink(&store, &consumers, &failing_client(), 750, at(0));
 
     ingest_with_sink(&store, &consumers, &SweptFailingHttpClient, 751, at(11));
@@ -3731,8 +3725,8 @@ fn a_swept_failure_after_a_successful_retry_starts_a_new_backoff() {
 
 #[test]
 fn only_one_hook_claims_a_due_retry() {
-    let store = store();
-    let consumers = juggler_with_sink();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     ingest_with_sink(&store, &consumers, &failing_client(), 760, at(0));
     let registered = consumers.snapshot().unwrap().registrations;
     let sink = "http://127.0.0.1:7483/hook";
@@ -3751,8 +3745,8 @@ fn only_one_hook_claims_a_due_retry() {
 
 #[test]
 fn sink_updates_keep_the_states_they_do_not_touch() {
-    let store = store();
-    let consumers = juggler_with_sink();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     ingest_with_sink(&store, &consumers, &failing_client(), 770, at(0));
     let before = store.sink_states().unwrap();
     consumers
@@ -3792,8 +3786,8 @@ impl<F: Fn(&str) -> u16> HttpClient for CallbackHttpClient<F> {
 #[test]
 fn sink_recovery_and_failure_follow_persistence_order() {
     for (response, expected_failures) in [(204, 0), (503, 1)] {
-        let store = store();
-        let consumers = juggler_with_sink();
+        let (store, _store_dir) = store();
+        let (consumers, _consumers_dir) = juggler_with_sink();
         let pending = CallbackHttpClient(|_: &str| {
             ingest_with_sink(&store, &consumers, &failing_client(), 771, at(1));
             assert_eq!(store.sink_states().unwrap()["juggler"].failures, 1);
@@ -3830,7 +3824,7 @@ fn sink_recovery_and_failure_follow_persistence_order() {
 fn a_pending_outcome_keeps_the_retry_state_of_a_new_registration() {
     let old_sink = "http://127.0.0.1:7483/hook";
     for new_sink in [old_sink, "http://127.0.0.1:9000/hook"] {
-        let root = temp_home();
+        let (root, _root_dir) = temp_home();
         let consumers = ConsumerStore::open(&root).unwrap();
         let store = StatusStore::open(&root).unwrap();
         consumers
@@ -3851,16 +3845,15 @@ fn a_pending_outcome_keeps_the_retry_state_of_a_new_registration() {
         assert_eq!(state.sink, new_sink);
         assert_eq!(state.failures, 1);
         assert_eq!(state.last_error, "timeout: receive response");
-        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
 #[test]
 fn a_corrupt_sink_state_file_still_delivers_and_is_reported() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     std::fs::write(root.join("sinks.json"), "{").unwrap();
-    let consumers = juggler_with_sink();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     let client = CountingHttpClient::default();
 
     let outcome = ingest_with_sink(&store, &consumers, &client, 780, at(0));
@@ -3877,8 +3870,8 @@ fn a_corrupt_sink_state_file_still_delivers_and_is_reported() {
 
 #[test]
 fn sessions_report_no_sink_failures_while_the_health_log_keeps_them() {
-    let store = store();
-    let consumers = juggler_with_sink();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     ingest_with_sink(&store, &consumers, &failing_client(), 790, at(0));
 
     let envelope = store.sessions_envelope(&FakeProcessLookup::new());
@@ -3922,8 +3915,8 @@ fn opencode_adapter_stdin_shape_normalizes_with_its_explicit_cwd() {
 
 #[test]
 fn opencode_v2_delivered_turns_agree_in_polling_and_the_sink() {
-    let store = store();
-    let consumers = juggler_with_sink();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = juggler_with_sink();
     let process = test_process();
     let liveness = FakeProcessLookup::with_owner(process.clone());
     liveness.set_alive(process.pid, &process.started_at);
@@ -4051,13 +4044,13 @@ fn hook_manager_at(base: &std::path::Path, binary_path: PathBuf) -> HookManager 
 
 #[test]
 fn two_consumers_share_one_activation_and_both_still_receive_sink_fanout() {
-    let base = temp_home();
+    let (base, _base_dir) = temp_home();
     let install = Installer::open(InstallRoots {
         data: base.join("data"),
         state: base.join("state"),
     })
     .unwrap();
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
 
     let installed = install
         .install_candidate(&Candidate {
@@ -4104,13 +4097,13 @@ fn two_consumers_share_one_activation_and_both_still_receive_sink_fanout() {
 
 #[test]
 fn last_consumer_uninstall_removes_installed_claude_hooks_and_the_active_symlink() {
-    let base = temp_home();
+    let (base, _base_dir) = temp_home();
     let install = Installer::open(InstallRoots {
         data: base.join("data"),
         state: base.join("state"),
     })
     .unwrap();
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     let hooks = hook_manager_at(&base, install.active_executable().unwrap().path);
 
     install
@@ -4143,7 +4136,7 @@ fn last_consumer_uninstall_removes_installed_claude_hooks_and_the_active_symlink
 
 #[test]
 fn sessions_snapshot_retains_valid_records_and_reports_damaged_ones() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     store.record(&status("valid", 700, 70)).unwrap();
     std::fs::write(root.join("status/broken.json"), "{").unwrap();
@@ -4195,7 +4188,7 @@ fn partial_sweep_failure_still_delivers_successful_removals() {
             false
         }
     }
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     let mut paths = HashMap::new();
     for pid in 800..803 {
@@ -4212,7 +4205,7 @@ fn partial_sweep_failure_still_delivers_successful_removals() {
         checks: Cell::new(0),
         failed_pid: Cell::new(None),
     };
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "sink",
@@ -4263,7 +4256,7 @@ fn partial_sweep_failure_still_delivers_successful_removals() {
 
 #[test]
 fn damaged_consumer_record_reports_sink_health_while_valid_sink_receives_event() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let consumers = ConsumerStore::open(root.clone()).unwrap();
     consumers
         .register(&consumer(
@@ -4273,7 +4266,7 @@ fn damaged_consumer_record_reports_sink_health_while_valid_sink_receives_event()
         ))
         .unwrap();
     std::fs::write(root.join("consumers/broken.json"), "{").unwrap();
-    let store = store();
+    let (store, _store_dir) = store();
     let liveness = all_alive();
     let client = RecordingHttpClient::default();
     let ctx = ingest::IngestContext {
@@ -4303,7 +4296,7 @@ fn damaged_consumer_record_reports_sink_health_while_valid_sink_receives_event()
 
 #[test]
 fn an_identical_repeated_problem_refreshes_its_entry_instead_of_evicting_others() {
-    let store = store();
+    let (store, _store_dir) = store();
     store
         .record_health(HealthProblem::new(
             HealthKind::Ingest {
@@ -4335,7 +4328,7 @@ fn an_identical_repeated_problem_refreshes_its_entry_instead_of_evicting_others(
 
 #[test]
 fn the_same_message_under_a_different_kind_is_a_separate_problem() {
-    let store = store();
+    let (store, _store_dir) = store();
     store
         .record_health(HealthProblem::new(
             HealthKind::Ingest {
@@ -4353,7 +4346,7 @@ fn the_same_message_under_a_different_kind_is_a_separate_problem() {
 
 #[test]
 fn health_history_keeps_only_the_newest_fifty_problems() {
-    let store = store();
+    let (store, _store_dir) = store();
     for index in 0..51 {
         store
             .record_health(HealthProblem::new(
@@ -4371,7 +4364,7 @@ fn health_history_keeps_only_the_newest_fifty_problems() {
 
 #[test]
 fn a_sink_failure_is_classified_by_kind_not_by_its_message_wording() {
-    let store = store();
+    let (store, _store_dir) = store();
     store
         .record_health(HealthProblem::new(
             HealthKind::Sink {
@@ -4401,7 +4394,7 @@ fn a_sink_failure_is_classified_by_kind_not_by_its_message_wording() {
 
 #[test]
 fn a_malformed_health_timestamp_is_reported_instead_of_replaying_as_current() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(root.clone()).unwrap();
     std::fs::write(
         root.join("health.json"),
@@ -4441,13 +4434,13 @@ fn a_slow_sink_cannot_stretch_a_sweep_backlog_past_the_fanout_budget() {
         }
     }
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let liveness = FakeProcessLookup::new();
     for pid in 900..940 {
         store.record(&status("backlog", pid, 90)).unwrap();
     }
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "sink",
@@ -4515,7 +4508,7 @@ fn reset_removes_every_status_record_including_retired_and_unparseable_ones() {
 
 #[test]
 fn reset_keeps_consumer_registrations_and_the_health_log() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -4649,7 +4642,7 @@ fn reset_records_an_unreachable_sink_in_the_health_log_and_still_succeeds() {
 
 #[test]
 fn reset_waits_for_the_ledger_lock() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     store.record(&status_event()).unwrap();
     let held = hooklinesinker::persistence::LockGuard::acquire(&root.join("status.lock")).unwrap();
@@ -4676,8 +4669,8 @@ fn reset_waits_for_the_ledger_lock() {
 }
 
 fn forwarded_bodies(agent: Agent, steps: &[(&str, String)]) -> Vec<serde_json::Value> {
-    let store = store();
-    let consumers = consumer_store();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -4919,11 +4912,11 @@ fn codex_home_uses_the_override_or_the_users_default_directory() {
 fn codex_index_names_reach_snapshots_and_sinks_and_refresh_after_rename() {
     use std::io::Write as _;
 
-    let home = temp_home();
+    let (home, _home_dir) = temp_home();
     std::fs::create_dir_all(&home).unwrap();
     let index = home.join("session_index.jsonl");
-    let store = store();
-    let consumers = consumer_store();
+    let (store, _store_dir) = store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "juggler",
@@ -5211,12 +5204,12 @@ fn devin_fixture_uses_project_directory_for_git_and_session_identity() {
 
 #[test]
 fn goose_native_lifecycle_preserves_privacy_and_sweeps_dead_owner() {
-    let store = store();
+    let (store, _store_dir) = store();
     let owner = test_process();
     let liveness = FakeProcessLookup::with_owner(owner.clone());
     liveness.set_alive(owner.pid, &owner.started_at);
     let client = RecordingHttpClient::default();
-    let consumers = consumer_store();
+    let (consumers, _consumers_dir) = consumer_store();
     consumers
         .register(&consumer(
             "goose-test",
@@ -5287,7 +5280,7 @@ fn goose_foreign_host_is_ignored_but_manual_fixture_is_retained() {
         }
     }
     for foreign in [true, false] {
-        let root = temp_home();
+        let (root, _root_dir) = temp_home();
         let store = StatusStore::open(&root).unwrap();
         let lookup = ForeignGoose(foreign);
         let ctx = ingest::IngestContext {
@@ -5366,7 +5359,7 @@ fn retain_refuses_each_binding_it_cannot_verify_and_says_why() {
             .to_string()
     };
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     seed_root(
         &root,
         &parallel_root(Agent::Codex, "present", 630, 80),
@@ -5375,51 +5368,51 @@ fn retain_refuses_each_binding_it_cannot_verify_and_says_why() {
     assert!(refusal(&root, &test_binding_id("absent")).contains("no status record"));
     assert!(refusal(&root, "not-a-binding").contains("64 lowercase hexadecimal"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let retired = parallel_root(Agent::Codex, "ended", 630, 80);
     seed_root(&root, &retired, |wire| wire["retired"] = true.into());
     assert!(refusal(&root, &retired.binding_id).contains("the binding has ended"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let stopped = parallel_root(Agent::Codex, "stopped", 630, 80);
     seed_root(&root, &stopped, |wire| wire["running"] = false.into());
     assert!(refusal(&root, &stopped.binding_id).contains("the binding has ended"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let mismatched = parallel_root(Agent::Codex, "mismatched", 630, 80);
     seed_root(&root, &mismatched, |wire| {
         wire["bindingId"] = test_binding_id("another-binding").into();
     });
     assert!(refusal(&root, &mismatched.binding_id).contains("names another binding"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let exclusive = parallel_root(Agent::Codex, "exclusive", 630, 80);
     seed_root(&root, &exclusive, |wire| wire["parallel"] = false.into());
     assert!(refusal(&root, &exclusive.binding_id).contains("only parallel Codex and Antigravity"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let claude = parallel_root(Agent::Claude, "claude", 630, 80);
     seed_root(&root, &claude, |_| {});
     assert!(refusal(&root, &claude.binding_id).contains("only parallel Codex and Antigravity"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let remote = parallel_root(Agent::Antigravity, "remote", 630, 80);
     seed_root(&root, &remote, |wire| {
         wire["remoteHost"] = "box.example".into();
     });
     assert!(refusal(&root, &remote.binding_id).contains("names a remote host"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let child = parallel_root(Agent::Codex, "child-started", 630, 80);
     seed_root(&root, &child, |wire| wire["event"] = "SubagentStart".into());
     assert!(refusal(&root, &child.binding_id).contains("started by child activity"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let dead = parallel_root(Agent::Codex, "dead", 631, 81);
     seed_root(&root, &dead, |_| {});
     assert!(refusal(&root, &dead.binding_id).contains("not verifiably alive"));
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let present = parallel_root(Agent::Codex, "unreadable", 630, 80);
     seed_root(&root, &present, |_| {});
     std::fs::write(root.join("status").join("damaged.json"), "{").unwrap();
@@ -5428,7 +5421,7 @@ fn retain_refuses_each_binding_it_cannot_verify_and_says_why() {
 
 #[test]
 fn a_competing_live_binding_in_the_same_process_blocks_retention_until_it_ends() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let first = parallel_root(Agent::Codex, "first", 650, 100);
     let second = parallel_root(Agent::Codex, "second", 650, 100);
     seed_root(&root, &first, |_| {});
@@ -5517,7 +5510,7 @@ fn run_tmux_refresh(
 
 #[test]
 fn refresh_tmux_delivers_attach_switch_second_client_detach_and_isolates_other_sockets() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -5616,7 +5609,7 @@ fn refresh_tmux_delivers_attach_switch_second_client_detach_and_isolates_other_s
 
 #[test]
 fn refresh_tmux_delivers_switch_second_client_and_detach() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -5677,7 +5670,7 @@ fn refresh_tmux_delivers_switch_second_client_and_detach() {
 
 #[test]
 fn refresh_tmux_unavailable_lookup_delivers_nothing_and_fails() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -5733,7 +5726,7 @@ fn refresh_tmux_unavailable_lookup_delivers_nothing_and_fails() {
 
 #[test]
 fn refresh_tmux_unavailable_sink_records_backoff_and_doctor_health() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -5892,7 +5885,7 @@ impl HttpClient for CommitOnFirstPostClient<'_> {
 
 #[test]
 fn refresh_tmux_reconciles_once_when_hook_commits_during_delivery() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -5988,7 +5981,7 @@ fn refresh_tmux_respects_delivery_budget_and_skips_reconcile_when_exhausted() {
         }
     }
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -6040,7 +6033,7 @@ fn refresh_tmux_respects_delivery_budget_and_skips_reconcile_when_exhausted() {
 
 #[test]
 fn refresh_tmux_reconcile_skips_binding_whose_socket_changed_during_delivery() {
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -6148,7 +6141,7 @@ fn refresh_tmux_reconcile_handles_removal_and_unavailable_second_lookup() {
         }
     }
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers
@@ -6232,7 +6225,7 @@ fn refresh_tmux_bounds_sequential_show_environment_fallbacks_by_deadline() {
         }
     }
 
-    let root = temp_home();
+    let (root, _root_dir) = temp_home();
     let store = StatusStore::open(&root).unwrap();
     let consumers = ConsumerStore::open(&root).unwrap();
     consumers

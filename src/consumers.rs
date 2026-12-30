@@ -365,24 +365,19 @@ fn is_loopback_host(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
-    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    fn temp_root() -> PathBuf {
-        // The counter keeps parallel tests from sharing a store within one clock tick.
-        let id = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "hooklinesinker-consumers-test-{}-{nanos}-{id}",
-            std::process::id()
-        ))
+    fn temp_root() -> (PathBuf, TempDir) {
+        let dir = tempfile::Builder::new()
+            .prefix("hooklinesinker-consumers-test-")
+            .tempdir()
+            .unwrap();
+        (dir.path().join("root"), dir)
     }
 
-    fn store() -> ConsumerStore {
-        ConsumerStore::open(temp_root()).unwrap()
+    fn store() -> (ConsumerStore, TempDir) {
+        let (root, dir) = temp_root();
+        (ConsumerStore::open(root).unwrap(), dir)
     }
 
     fn consumer(name: &str, capabilities: &[&str], sink: Option<&str>) -> Consumer {
@@ -402,7 +397,7 @@ mod tests {
 
     #[test]
     fn invalid_names_are_rejected() {
-        let store = store();
+        let (store, _dir) = store();
         for bad in ["Juggler", "", "-juggler", "bad.name"] {
             let err = store
                 .register(&consumer(bad, &["status"], None))
@@ -419,7 +414,7 @@ mod tests {
 
     #[test]
     fn invalid_sink_scheme_is_rejected() {
-        let store = store();
+        let (store, _dir) = store();
         for sink in [
             "ftp://example.com",
             "http://",
@@ -438,7 +433,7 @@ mod tests {
 
     #[test]
     fn sink_urls_with_userinfo_credentials_are_rejected_without_leaking_secrets() {
-        let store = store();
+        let (store, _dir) = store();
         for sink in [
             "http://alice:supersecret@127.0.0.1:7483/hook",
             "https://alice:supersecret@example.com/hook?token=querysecret",
@@ -462,7 +457,7 @@ mod tests {
 
     #[test]
     fn sink_validation_errors_redact_userinfo_query_and_fragment() {
-        let store = store();
+        let (store, _dir) = store();
         for (sink, expected_host) in [
             (
                 "http://example.com/hook?token=querysecret",
@@ -500,7 +495,7 @@ mod tests {
 
     #[test]
     fn loopback_http_and_remote_https_sinks_are_accepted() {
-        let store = store();
+        let (store, _dir) = store();
         for (name, sink) in [
             ("ipv4", "http://127.0.0.1:7483/hook"),
             ("ipv6", "http://[::1]:7483/hook"),
@@ -515,7 +510,7 @@ mod tests {
 
     #[test]
     fn unsupported_protocol_major_is_rejected() {
-        let store = store();
+        let (store, _dir) = store();
         let mut future = consumer("juggler", &["status"], None);
         future.protocol = 2;
         assert!(store.register(&future).is_err());
@@ -523,7 +518,7 @@ mod tests {
 
     #[test]
     fn requested_capabilities_filters_by_capability() {
-        let store = store();
+        let (store, _dir) = store();
         store
             .register(&consumer(
                 "juggler",
@@ -538,12 +533,12 @@ mod tests {
 
     #[test]
     fn remove_is_idempotent_for_a_missing_consumer() {
-        let store = store();
+        let (store, _dir) = store();
         assert!(store.remove("never-registered").is_ok());
     }
     #[test]
     fn remove_rejects_paths_and_preserves_their_targets() {
-        let root = temp_root();
+        let (root, _dir) = temp_root();
         let store = ConsumerStore::open(root.clone()).unwrap();
         let unrelated = root.join("unrelated.json");
         fs::write(&unrelated, "keep me").unwrap();
@@ -561,7 +556,7 @@ mod tests {
 
     #[test]
     fn snapshot_retains_valid_consumers_and_reports_failed_records() {
-        let root = temp_root();
+        let (root, _dir) = temp_root();
         let store = ConsumerStore::open(root.clone()).unwrap();
         store
             .register(&consumer("valid", &["status"], None))
@@ -595,7 +590,7 @@ mod tests {
 
     #[test]
     fn snapshot_reports_consumer_filename_mismatch_as_problem() {
-        let root = temp_root();
+        let (root, _dir) = temp_root();
         let store = ConsumerStore::open(root.clone()).unwrap();
         store
             .register(&consumer("juggler", &["status"], None))

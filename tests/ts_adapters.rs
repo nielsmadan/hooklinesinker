@@ -11,7 +11,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// `--experimental-strip-types` landed in 22.6; the adapters are `.ts`.
 const MIN_NODE: (u32, u32) = (22, 6);
@@ -24,22 +23,8 @@ const HANG_BUDGET_MS: u64 = ADAPTER_HOOK_TIMEOUT_MS + 3_000;
 const PI_ADAPTER: &str = "adapters/pi-hooklinesinker.ts";
 const OPENCODE_ADAPTER: &str = "adapters/opencode-hooklinesinker.ts";
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "hooklinesinker-ts-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
 }
 
 fn check_node() -> Result<(), String> {
@@ -146,17 +131,19 @@ fn run_harness() -> Option<HashMap<String, Run>> {
     }
 
     let root = repo_root();
-    let workdir = unique_temp_dir("adapters");
+    let workdir = tempfile::Builder::new()
+        .prefix("hooklinesinker-ts-adapters-")
+        .tempdir()
+        .unwrap();
     let output = Command::new("node")
         .arg("--experimental-strip-types")
         .arg(root.join("tests/adapters_harness.mjs"))
         .arg(&root)
-        .arg(&workdir)
+        .arg(workdir.path())
         .env("NODE_NO_WARNINGS", "1")
         .env("HLS_TEST_BINARY", env!("CARGO_BIN_EXE_hooklinesinker"))
         .output()
         .expect("failed to launch node");
-    let _ = std::fs::remove_dir_all(&workdir);
 
     assert!(
         output.status.success(),

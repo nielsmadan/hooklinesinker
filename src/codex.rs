@@ -231,8 +231,8 @@ mod tests {
 
     #[test]
     fn session_title_ignores_missing_and_directory_paths() {
-        let dir = std::env::temp_dir().join(format!("hls-codex-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path().join("codex");
         std::fs::create_dir_all(dir.join("session_index.jsonl")).unwrap();
         assert_eq!(session_title(&dir, "s"), None);
         let _ = std::fs::remove_dir_all(&dir);

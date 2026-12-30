@@ -2295,12 +2295,10 @@ mod tests {
     }
 
     fn written(stored: &StoredStatus, name: &str) -> Value {
-        let path =
-            std::env::temp_dir().join(format!("hls-state-{}-{name}.json", std::process::id()));
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join(format!("{name}.json"));
         stored.write(&path).unwrap();
-        let value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        fs::remove_file(&path).unwrap();
-        value
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap()
     }
 
     #[test]
@@ -2396,9 +2394,8 @@ mod tests {
 
     #[test]
     fn a_failed_withdrawal_keeps_the_record_retained_and_reports_it() {
-        let blocked = std::env::temp_dir()
-            .join(format!("hls-missing-{}", std::process::id()))
-            .join("record.json");
+        let fixture = tempfile::tempdir().unwrap();
+        let blocked = fixture.path().join("missing/record.json");
         let retained = StoredStatus {
             retained: true,
             ..candidate_root(7, "2026-10-08T00:00:00Z")
@@ -3429,13 +3426,12 @@ mod tests {
         // When invalidation itself also fails, both the write and invalidation failures are reported.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-
             let locked_dir = dir.0.join("readonly");
             fs::create_dir_all(&locked_dir).unwrap();
             let locked_path = locked_dir.join("prompt-times.json");
             write_json_private(&locked_path, &old_map).unwrap();
-            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let _readonly =
+                crate::dir_permissions::DirectoryPermissions::set_mode(&locked_dir, 0o500);
 
             let mut both_problems = Vec::new();
             persist_prompt_times_with(
@@ -3445,7 +3441,6 @@ mod tests {
                 write_json_private,
                 &mut both_problems,
             );
-            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
             assert!(
                 both_problems
