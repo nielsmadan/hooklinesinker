@@ -202,16 +202,12 @@ mod tests {
     fn ensure_private_dir_creates_0700_leaf_and_rejects_symlinks_and_files() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "hooklinesinker-paths-test-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::Builder::new()
+            .prefix("hooklinesinker-paths-test-")
+            .tempdir()
+            .unwrap();
 
+        let base = fixture.path();
         let leaf = base.join("nested").join("private");
         ensure_private_dir(&leaf).unwrap();
         let meta = std::fs::symlink_metadata(&leaf).unwrap();
@@ -247,7 +243,5 @@ mod tests {
         std::fs::write(&file, b"hi").unwrap();
         let err = ensure_private_dir(&file).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

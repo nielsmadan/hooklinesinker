@@ -260,7 +260,7 @@ mod tests {
 
     #[test]
     fn named_map_preserves_foreign_names_and_mixed_handlers() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Antigravity);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
@@ -299,12 +299,11 @@ mod tests {
             remaining["hooklinesinker"]["PostToolUse"],
             serde_json::json!([{"matcher":".*","custom":true,"hooks":[foreign]}])
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn disabled_owned_namespace_can_be_enabled_but_collisions_are_unchanged() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Antigravity);
         manager.install(Agent::Antigravity).unwrap();
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -345,14 +344,13 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn duplicate_drift_and_home_relative_commands_reconcile() {
         use std::os::unix::fs::PermissionsExt;
-        let (mut manager, root) = manager();
-        manager.roots.home = root.clone();
+        let (mut manager, root, _root_dir) = manager();
+        manager.roots.home = root;
         let path = config_path(&manager, Agent::Antigravity);
         manager.install(Agent::Antigravity).unwrap();
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -396,6 +394,5 @@ mod tests {
             manager.uninstall(Agent::Antigravity).unwrap().state,
             HookState::Missing
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }

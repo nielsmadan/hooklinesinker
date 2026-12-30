@@ -1782,23 +1782,18 @@ fn decode_shell_word(word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
 
-    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    fn temp_root(label: &str) -> PathBuf {
-        let id = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "hooklinesinker-hooks-test-{label}-{}-{nanos}-{id}",
-            std::process::id()
-        ))
+    fn temp_root(label: &str) -> (PathBuf, TempDir) {
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("hooklinesinker-hooks-test-{label}-"))
+            .tempdir()
+            .unwrap();
+        (dir.path().join("root"), dir)
     }
 
-    pub(super) fn manager() -> (HookManager, PathBuf) {
-        let base = temp_root("manager");
+    pub(super) fn manager() -> (HookManager, PathBuf, TempDir) {
+        let (base, dir) = temp_root("manager");
         let binary_path = base.join("bin").join("hooklinesinker");
         let roots = HookRoots {
             claude_dir: base.join("claude"),
@@ -1814,12 +1809,12 @@ mod tests {
             binary_path,
             home: base.join("home"),
         };
-        (HookManager::new(roots), base)
+        (HookManager::new(roots), base, dir)
     }
 
     #[test]
     fn kilo_reconciliation_preserves_opencode_and_foreign_files() {
-        let (manager, base) = manager();
+        let (manager, _, _base_dir) = manager();
         let legacy = manager.opencode_legacy_path();
         fs::create_dir_all(legacy.parent().unwrap()).unwrap();
         fs::write(&legacy, "// Juggler plugin for OpenCode\n").unwrap();
@@ -1852,12 +1847,11 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "export const foreign = 1;\n"
         );
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn claude_install_on_a_missing_file_registers_thirteen_events() {
-        let (mut manager, base) = manager();
+        let (mut manager, base, _base_dir) = manager();
         manager.claude_interrupt = Some(true);
         let status = manager.install(Agent::Claude).unwrap();
         assert_eq!(status.state, HookState::Installed);
@@ -1891,7 +1885,7 @@ mod tests {
 
     #[test]
     fn claude_install_without_post_model_switch_is_drifted() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Claude).unwrap();
         let path = base.join("claude").join("settings.json");
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1910,7 +1904,7 @@ mod tests {
 
     #[test]
     fn claude_install_preserves_unrelated_hook_groups_and_removes_legacy_juggler_ones() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let settings_path = base.join("claude").join("settings.json");
         fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         fs::write(
@@ -1964,7 +1958,7 @@ mod tests {
 
     #[test]
     fn a_second_claude_install_is_byte_for_byte_idempotent() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Claude).unwrap();
         let settings_path = base.join("claude").join("settings.json");
         let first = fs::read(&settings_path).unwrap();
@@ -1976,7 +1970,7 @@ mod tests {
 
     #[test]
     fn claude_status_reports_missing_installed_and_drifted() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         assert_eq!(
             manager.status(Agent::Claude).unwrap().state,
             HookState::Missing
@@ -2002,7 +1996,7 @@ mod tests {
     #[test]
     fn claude_status_rejects_duplicate_and_noncanonical_owned_groups() {
         for mutation in ["duplicate", "extra-field"] {
-            let (manager, base) = manager();
+            let (manager, base, _base_dir) = manager();
             manager.install(Agent::Claude).unwrap();
             let path = base.join("claude").join("settings.json");
             let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -2023,7 +2017,7 @@ mod tests {
 
     #[test]
     fn claude_status_reports_unsupported_when_hooks_field_has_the_wrong_shape() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let settings_path = base.join("claude").join("settings.json");
         fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         fs::write(&settings_path, r#"{"hooks": "not an object"}"#).unwrap();
@@ -2040,7 +2034,7 @@ mod tests {
 
     #[test]
     fn claude_install_never_drops_a_non_array_value_under_a_managed_event_key() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let settings_path = base.join("claude").join("settings.json");
         fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         let original = serde_json::json!({
@@ -2065,7 +2059,7 @@ mod tests {
 
     #[test]
     fn claude_uninstall_never_drops_a_non_array_value_under_a_managed_event_key() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let settings_path = base.join("claude").join("settings.json");
         fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         let original = serde_json::json!({
@@ -2087,7 +2081,7 @@ mod tests {
 
     #[test]
     fn claude_status_reports_unsupported_for_a_non_array_value_under_a_managed_event_key() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let settings_path = base.join("claude").join("settings.json");
         fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         fs::write(
@@ -2104,7 +2098,7 @@ mod tests {
 
     #[test]
     fn claude_uninstall_removes_only_hooklinesinker_and_legacy_groups() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Claude).unwrap();
         let settings_path = base.join("claude").join("settings.json");
         let mut value: Value =
@@ -2130,7 +2124,7 @@ mod tests {
 
     #[test]
     fn codex_install_has_no_matcher_and_clamps_terminal_hook_timeouts() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let status = manager.install(Agent::Codex).unwrap();
         assert_eq!(status.state, HookState::Installed);
         assert_eq!(status.entries.len(), 12);
@@ -2160,7 +2154,7 @@ mod tests {
 
     #[test]
     fn codex_status_exposes_the_group_index_of_the_owned_entry_for_trust_computation() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let hooks_path = base.join("codex").join("hooks.json");
         fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
         fs::write(
@@ -2193,7 +2187,7 @@ mod tests {
 
     #[test]
     fn codex_install_removes_legacy_juggler_notify_commands() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let hooks_path = base.join("codex").join("hooks.json");
         fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
         fs::write(
@@ -2223,7 +2217,7 @@ mod tests {
 
     #[test]
     fn droid_install_on_a_missing_file_creates_all_eight_events_with_no_hooks_wrapper() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let status = manager.install(Agent::Droid).unwrap();
         assert_eq!(status.state, HookState::Installed);
         assert_eq!(status.entries.len(), 8);
@@ -2252,7 +2246,7 @@ mod tests {
 
     #[test]
     fn droid_install_preserves_unrelated_top_level_content() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let hooks_path = base.join("factory").join("hooks.json");
         fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
         fs::write(
@@ -2279,7 +2273,7 @@ mod tests {
 
     #[test]
     fn a_second_droid_install_is_byte_for_byte_idempotent() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Droid).unwrap();
         let path = base.join("factory").join("hooks.json");
         let first = fs::read(&path).unwrap();
@@ -2291,7 +2285,7 @@ mod tests {
 
     #[test]
     fn droid_status_reports_missing_installed_and_drifted() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         assert_eq!(
             manager.status(Agent::Droid).unwrap().state,
             HookState::Missing
@@ -2315,7 +2309,7 @@ mod tests {
 
     #[test]
     fn droid_status_reports_unsupported_for_a_non_array_value_under_a_managed_event_key() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let path = base.join("factory").join("hooks.json");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = serde_json::json!({"SessionStart": {"unexpected": "shape"}}).to_string();
@@ -2332,7 +2326,7 @@ mod tests {
 
     #[test]
     fn droid_uninstall_removes_only_hooklinesinker_groups() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Droid).unwrap();
         let path = base.join("factory").join("hooks.json");
         let mut value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -2353,7 +2347,7 @@ mod tests {
 
     #[test]
     fn qwen_install_creates_all_thirteen_events_with_millisecond_timeouts() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let status = manager.install(Agent::Qwen).unwrap();
         assert_eq!(status.state, HookState::Installed);
         assert_eq!(status.entries.len(), 13);
@@ -2377,7 +2371,7 @@ mod tests {
 
     #[test]
     fn qwen_install_preserves_unrelated_top_level_keys_and_matcher_groups() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let settings_path = base.join("qwen").join("settings.json");
         fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         fs::write(
@@ -2407,7 +2401,7 @@ mod tests {
 
     #[test]
     fn a_second_qwen_install_is_byte_for_byte_idempotent() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Qwen).unwrap();
         let path = base.join("qwen").join("settings.json");
         let first = fs::read(&path).unwrap();
@@ -2419,7 +2413,7 @@ mod tests {
 
     #[test]
     fn qwen_status_reports_missing_installed_and_drifted() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         assert_eq!(
             manager.status(Agent::Qwen).unwrap().state,
             HookState::Missing
@@ -2443,7 +2437,7 @@ mod tests {
 
     #[test]
     fn qwen_uninstall_removes_only_hooklinesinker_groups() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Qwen).unwrap();
         let path = base.join("qwen").join("settings.json");
         let mut value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -2467,7 +2461,7 @@ mod tests {
 
     #[test]
     fn kimi_install_creates_fourteen_entries_with_the_strict_three_field_shape() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let status = manager.install(Agent::Kimi).unwrap();
         assert_eq!(status.state, HookState::Installed);
         assert_eq!(status.entries.len(), 14);
@@ -2512,7 +2506,7 @@ mod tests {
 
     #[test]
     fn kimi_install_preserves_unrelated_toml_content_byte_for_byte() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let path = base.join("kimi-code").join("config.toml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = "# a user comment\n[oauth]\nprovider = \"default\" # inline comment\n\n[[hooks]]\nevent = \"Stop\"\nmatcher = \"exit\"\ncommand = \"~/bin/notify Stop\"\n";
@@ -2536,7 +2530,7 @@ mod tests {
 
     #[test]
     fn a_second_kimi_install_is_byte_for_byte_idempotent() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let path = base.join("kimi-code").join("config.toml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
@@ -2555,7 +2549,7 @@ mod tests {
 
     #[test]
     fn kimi_status_reports_missing_installed_and_drifted() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         assert_eq!(
             manager.status(Agent::Kimi).unwrap().state,
             HookState::Missing
@@ -2584,7 +2578,7 @@ mod tests {
 
     #[test]
     fn kimi_status_rejects_duplicate_owned_entries() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Kimi).unwrap();
         let path = base.join("kimi-code").join("config.toml");
         let text = fs::read_to_string(&path).unwrap();
@@ -2610,7 +2604,7 @@ mod tests {
 
     #[test]
     fn kimi_toml_parse_error_omits_raw_source_lines() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let path = base.join("kimi-code").join("config.toml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         for malformed in [
@@ -2634,7 +2628,7 @@ mod tests {
 
     #[test]
     fn kimi_status_reports_unsupported_when_hooks_is_not_an_array_of_tables() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let path = base.join("kimi-code").join("config.toml");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = "[hooks]\nevent = \"nope\"\n";
@@ -2651,7 +2645,7 @@ mod tests {
 
     #[test]
     fn kimi_uninstall_removes_only_exact_canonical_matches_and_keeps_foreign_entries() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let path = base.join("kimi-code").join("config.toml");
         manager.install(Agent::Kimi).unwrap();
         let mut value = fs::read_to_string(&path).unwrap();
@@ -2710,7 +2704,7 @@ mod tests {
 
     #[test]
     fn opencode_install_writes_a_marked_file_and_is_idempotent() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let status = manager.install(Agent::Opencode).unwrap();
         assert_eq!(status.state, HookState::Installed);
 
@@ -2739,7 +2733,7 @@ mod tests {
 
     #[test]
     fn opencode_install_removes_the_legacy_juggler_plugin_file() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let legacy_path = base
             .join("opencode")
             .join("plugins")
@@ -2753,7 +2747,7 @@ mod tests {
 
     #[test]
     fn opencode_install_preserves_a_foreign_legacy_filename() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let legacy_path = base
             .join("opencode")
             .join("plugins")
@@ -2767,7 +2761,7 @@ mod tests {
 
     #[test]
     fn opencode_status_reports_unsupported_for_a_foreign_file_and_never_touches_it() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let path = base
             .join("opencode")
             .join("plugins")
@@ -2797,7 +2791,7 @@ mod tests {
 
     #[test]
     fn opencode_install_refuses_unknown_protocol_and_keeps_legacy_file() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let plugins_dir = base.join("opencode").join("plugins");
         let path = plugins_dir.join("hooklinesinker-opencode.ts");
         let legacy_path = plugins_dir.join("juggler-opencode.ts");
@@ -2826,7 +2820,7 @@ mod tests {
 
     #[test]
     fn opencode_refusals_preserve_legacy_juggler_file() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let plugins_dir = base.join("opencode").join("plugins");
         let path = plugins_dir.join("hooklinesinker-opencode.ts");
         let legacy_path = plugins_dir.join("juggler-opencode.ts");
@@ -2862,7 +2856,7 @@ mod tests {
 
     #[test]
     fn opencode_handles_non_utf8_adapter_and_legacy_files_cleanly() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let plugins_dir = base.join("opencode").join("plugins");
         let path = plugins_dir.join("hooklinesinker-opencode.ts");
         let legacy_path = plugins_dir.join("juggler-opencode.ts");
@@ -2907,7 +2901,7 @@ mod tests {
 
     #[test]
     fn opencode_uninstall_removes_our_file_only_when_the_protocol_marker_matches() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         manager.install(Agent::Opencode).unwrap();
         let path = base
             .join("opencode")
@@ -2929,7 +2923,7 @@ mod tests {
 
     #[test]
     fn pi_install_writes_a_marked_extension_file() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let status = manager.install(Agent::Pi).unwrap();
         assert_eq!(status.state, HookState::Installed);
         let path = base
@@ -2946,7 +2940,7 @@ mod tests {
 
     #[test]
     fn concurrent_hook_installs_serialize_without_torn_configuration() {
-        let (mut manager, base) = manager();
+        let (mut manager, _, _base_dir) = manager();
         manager.claude_interrupt = Some(true);
         let manager = std::sync::Arc::new(manager);
         let workers = 12;
@@ -2973,7 +2967,6 @@ mod tests {
             value["hooks"].as_object().unwrap().len(),
             native_event_specs(Agent::Claude).len()
         );
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -3028,7 +3021,7 @@ mod tests {
 
     #[test]
     fn last_consumer_uninstall_removes_hooks_for_every_agent() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let agents = [
             Agent::Claude,
             Agent::Codex,
@@ -3050,7 +3043,7 @@ mod tests {
     #[test]
     fn reconciliation_preserves_compound_commands_while_replacing_old_paths() {
         for install in [true, false] {
-            let (manager, _) = manager();
+            let (manager, _, _fixture_dir) = manager();
             let old = canonical_command(Path::new("/old/hooklinesinker"), Agent::Claude, "Stop");
             let legacy = "~/.claude/hooks/juggler/notify.sh Stop";
             let commands = [
@@ -3109,7 +3102,7 @@ mod tests {
         // Droid stores the same array-of-groups under a top-level event key instead of a
         // "hooks" wrapper, so the preservation logic meets a different root here.
         for install in [true, false] {
-            let (manager, base) = manager();
+            let (manager, base, _base_dir) = manager();
             let canonical = canonical_command(&manager.roots.binary_path, Agent::Droid, "Stop");
             let foreign = serde_json::json!([
                 {"type": "prompt", "prompt": "Keep this prompt"},
@@ -3147,7 +3140,7 @@ mod tests {
     #[test]
     fn reconciliation_preserves_foreign_handlers_in_owned_and_legacy_groups() {
         for install in [true, false] {
-            let (manager, _) = manager();
+            let (manager, _, _fixture_dir) = manager();
             let canonical = canonical_command(&manager.roots.binary_path, Agent::Claude, "Stop");
             let foreign = serde_json::json!([
                 {"type": "prompt", "prompt": "Keep this prompt"},
@@ -3187,10 +3180,10 @@ mod tests {
 
     const HOME_BINARY: &str = ".local/share/hooklinesinker/bin/hooklinesinker";
 
-    fn manager_with_home_binary() -> (HookManager, PathBuf) {
-        let home = temp_root("home");
+    fn manager_with_home_binary() -> (HookManager, PathBuf, TempDir) {
+        let (home, dir) = temp_root("home");
         let roots = HookRoots::under_home(home.clone(), home.join(HOME_BINARY));
-        (HookManager::new(roots), home)
+        (HookManager::new(roots), home, dir)
     }
 
     fn write_with_mode(path: &Path, contents: &[u8], mode: u32) {
@@ -3245,7 +3238,7 @@ mod tests {
             Agent::Goose,
         ] {
             for prefix in ["~/", "$HOME/"] {
-                let (mut manager, home) = manager_with_home_binary();
+                let (mut manager, _, _home_dir) = manager_with_home_binary();
                 manager.claude_interrupt = Some(true);
                 let path = config_path(&manager, agent);
                 let original = home_relative_config(&manager, agent, prefix);
@@ -3265,14 +3258,13 @@ mod tests {
                 assert_eq!(manager.install(agent).unwrap().state, HookState::Installed);
                 assert_eq!(fs::read(&path).unwrap(), original, "{agent:?} {prefix}");
                 assert_eq!(file_mode(&path), 0o644);
-                fs::remove_dir_all(home).unwrap();
             }
         }
     }
 
     #[test]
     fn a_home_relative_command_for_another_binary_is_replaced() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         let path = manager.claude_settings_path();
         let original = String::from_utf8(home_relative_config(&manager, Agent::Claude, "~/"))
             .unwrap()
@@ -3290,12 +3282,11 @@ mod tests {
         let after = fs::read_to_string(&path).unwrap();
         assert!(!after.contains("~/old/"));
         assert!(after.contains(&manager.roots.binary_path.display().to_string()));
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn reconciling_a_drifted_file_keeps_key_order_and_file_mode() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         let path = manager.claude_settings_path();
         let mut value: Value =
             serde_json::from_slice(&home_relative_config(&manager, Agent::Claude, "~/")).unwrap();
@@ -3327,12 +3318,11 @@ mod tests {
             format!("~/{HOME_BINARY} ingest --agent claude --event {untouched_event}")
         );
         assert_eq!(file_mode(&path), 0o644);
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn a_stale_owned_group_beside_the_installed_one_is_collapsed() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         manager.install(Agent::Claude).unwrap();
         let path = manager.claude_settings_path();
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -3359,12 +3349,11 @@ mod tests {
             stop[0]["hooks"][0]["command"],
             canonical_command(&manager.roots.binary_path, Agent::Claude, "Stop")
         );
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn an_owned_handler_inside_a_mixed_group_is_drift_that_install_resolves() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         manager.install(Agent::Claude).unwrap();
         let path = manager.claude_settings_path();
         let canonical = canonical_command(&manager.roots.binary_path, Agent::Claude, "Stop");
@@ -3392,13 +3381,12 @@ mod tests {
         );
         assert_eq!(stop[1]["hooks"][0]["command"], canonical);
         assert_eq!(stop.len(), 2);
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn an_installed_kimi_config_with_a_trailing_foreign_entry_is_left_untouched() {
         use std::os::unix::fs::MetadataExt;
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         manager.install(Agent::Kimi).unwrap();
         let path = manager.kimi_config_path();
         let text = fs::read_to_string(&path).unwrap()
@@ -3412,12 +3400,11 @@ mod tests {
         );
         assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn a_fresh_adapter_install_writes_the_absolute_binary_literal() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         let literal = format!(
             "const HOOKLINESINKER_BIN: string = {};",
             string_literal(&manager.roots.binary_path)
@@ -3431,12 +3418,11 @@ mod tests {
             assert!(fs::read_to_string(&path).unwrap().contains(&literal));
             assert_eq!(file_mode(&path), 0o600);
         }
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn the_absolute_adapter_rendering_imports_only_what_it_uses() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         let literal = string_literal(&manager.roots.binary_path);
         let marker = format!("{MARKER_PREFIX}{}\n", crate::protocol::PROTOCOL_VERSION);
         let opencode_head = format!(
@@ -3458,13 +3444,12 @@ mod tests {
             manager.install(agent).unwrap();
             assert!(fs::read_to_string(&path).unwrap().starts_with(&head));
         }
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn a_home_relative_adapter_is_installed_and_never_rewritten() {
         use std::os::unix::fs::MetadataExt;
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         for (agent, path, template) in [
             (
                 Agent::Opencode,
@@ -3484,12 +3469,11 @@ mod tests {
             assert_eq!(fs::read_to_string(&path).unwrap(), rendered);
             assert_eq!(file_mode(&path), 0o644);
         }
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn a_home_relative_adapter_for_another_binary_is_drifted() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         for (agent, path, template) in [
             (
                 Agent::Opencode,
@@ -3502,12 +3486,11 @@ mod tests {
             write_with_mode(&path, rendered.as_bytes(), 0o644);
             assert_eq!(manager.status(agent).unwrap().state, HookState::Drifted);
         }
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn a_home_relative_adapter_is_drifted_when_the_binary_lives_outside_home() {
-        let base = temp_root("outside-home");
+        let (base, _fixture_dir) = temp_root("outside-home");
         let manager = HookManager::new(HookRoots::under_home(
             base.join("home"),
             base.join("opt/hooklinesinker"),
@@ -3520,12 +3503,11 @@ mod tests {
             manager.status(Agent::Opencode).unwrap().state,
             HookState::Drifted
         );
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn a_drifted_adapter_is_rewritten_privately() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         for (agent, path) in [
             (Agent::Opencode, manager.opencode_plugin_path()),
             (Agent::Kilo, manager.kilo_plugin_path()),
@@ -3540,12 +3522,11 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), generated);
             assert_eq!(file_mode(&path), 0o600);
         }
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn an_installed_but_shared_writable_adapter_is_rewritten_privately() {
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         for (agent, path) in [
             (Agent::Opencode, manager.opencode_plugin_path()),
             (Agent::Kilo, manager.kilo_plugin_path()),
@@ -3559,14 +3540,13 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), generated);
             assert_eq!(file_mode(&path), 0o600);
         }
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn installing_into_a_writable_directory_is_refused_even_when_already_installed() {
         use std::os::unix::fs::PermissionsExt;
-        let (manager, home) = manager_with_home_binary();
+        let (manager, _, _home_dir) = manager_with_home_binary();
         for agent in Agent::ALL {
             manager.install(agent).unwrap();
             let dir = config_path(&manager, agent).parent().unwrap().to_path_buf();
@@ -3582,12 +3562,11 @@ mod tests {
             }
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn devin_grouped_hooks_preserve_foreign_config_and_modes() {
-        let (manager, base) = manager();
+        let (manager, _, _base_dir) = manager();
         let path = config_path(&manager, Agent::Devin);
         let foreign = serde_json::json!({"matcher":"^exec$", "hooks":[{"type":"command","command":"echo audit"}]});
         let original =
@@ -3622,12 +3601,11 @@ mod tests {
             remaining["hooks"]["PreToolUse"],
             serde_json::json!([foreign])
         );
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn devin_invalid_hook_shapes_are_preserved() {
-        let (manager, base) = manager();
+        let (manager, _, _base_dir) = manager();
         let path = config_path(&manager, Agent::Devin);
         for original in [r#"{"hooks": []}"#, r#"{"hooks": {"Stop": {}}}"#] {
             write_with_mode(&path, original.as_bytes(), 0o600);
@@ -3640,11 +3618,10 @@ mod tests {
         write_with_mode(&path, b"{broken", 0o600);
         assert!(manager.install(Agent::Devin).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"{broken");
-        fs::remove_dir_all(base).unwrap();
     }
     #[test]
     fn goose_reconciles_regex_hooks_without_touching_settings() {
-        let (manager, base) = manager();
+        let (manager, _, _base_dir) = manager();
         let path = config_path(&manager, Agent::Goose);
         let settings = manager.roots.goose_root.join("config/config.yaml");
         write_with_mode(&settings, b"plugins: user-owned\n", 0o600);
@@ -3685,12 +3662,11 @@ mod tests {
             serde_json::json!([foreign])
         );
         assert_eq!(fs::read(&settings).unwrap(), b"plugins: user-owned\n");
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn prior_declared_executables_match_quoted_and_home_relative_spellings_only_for_exact_paths() {
-        let (mut manager, base) = manager();
+        let (mut manager, _, _base_dir) = manager();
         let prior = manager.roots.home.join("my tools/hls-alpha");
         let active = manager.roots.home.join("bin/hls-beta");
         manager.roots.binary_path = active.clone();
@@ -3769,15 +3745,13 @@ mod tests {
         assert!(kimi_after.contains(kimi_home_rel));
         assert!(!kimi_after.contains(&kimi_prior));
         assert!(kimi_after.contains(&canonical_command(&active, Agent::Kimi, "Stop")));
-
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn fresh_install_creates_private_config_dir_even_under_umask_0002() {
         if std::env::var_os("HOOKLINESINKER_TEST_UMASK_CHILD").is_some() {
-            let (manager, base) = manager();
+            let (manager, _, _base_dir) = manager();
             for agent in Agent::ALL {
                 assert_eq!(
                     manager.install(agent).unwrap().state,
@@ -3787,7 +3761,6 @@ mod tests {
                 let dir = config_path(&manager, agent).parent().unwrap().to_path_buf();
                 assert_eq!(file_mode(&dir), 0o700, "{agent:?}");
             }
-            fs::remove_dir_all(base).unwrap();
             return;
         }
         let exe = std::env::current_exe().unwrap();
@@ -3810,7 +3783,7 @@ mod tests {
 
     #[test]
     fn uninstall_on_missing_agent_configs_creates_no_directories_or_lock_files() {
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         for agent in Agent::ALL {
             let status = manager.uninstall(agent).unwrap();
             assert_eq!(status.state, HookState::Missing, "{agent:?}");
@@ -3834,14 +3807,13 @@ mod tests {
             0,
             "uninstall on a missing config file must not leave a lock file behind"
         );
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn install_into_preexisting_writable_dir_refuses_without_creating_lock_file() {
         use std::os::unix::fs::PermissionsExt;
-        let (manager, base) = manager();
+        let (manager, _, _base_dir) = manager();
         let dir = config_path(&manager, Agent::Claude)
             .parent()
             .unwrap()
@@ -3857,12 +3829,11 @@ mod tests {
             "refused install must not create a lock file inside a writable directory"
         );
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn json_uninstall_leaves_configs_without_hooks_and_foreign_empty_arrays_untouched() {
-        let (manager, base) = manager();
+        let (manager, _, _base_dir) = manager();
         for agent in [Agent::Claude, Agent::Qwen, Agent::Devin] {
             let path = config_path(&manager, agent);
             let without_hooks = r#"{"permissions":{"allow":["Bash"]}}"#;
@@ -3907,13 +3878,11 @@ mod tests {
         );
         let after: Value = serde_json::from_slice(&fs::read(&claude_path).unwrap()).unwrap();
         assert_eq!(after, serde_json::json!({"hooks": {"PreToolUse": []}}));
-
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
     fn mixed_group_only_owned_handlers_report_drifted_instead_of_missing() {
-        let (manager, base) = manager();
+        let (manager, _, _base_dir) = manager();
         for agent in [Agent::Claude, Agent::Codex, Agent::Droid] {
             let path = config_path(&manager, agent);
             let canonical = canonical_command(&manager.roots.binary_path, agent, "Stop");
@@ -3950,7 +3919,6 @@ mod tests {
             );
             assert_eq!(stop[1]["hooks"][0]["command"], canonical);
         }
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
@@ -3958,7 +3926,7 @@ mod tests {
     fn live_symlinks_needing_changes_refuse_and_preserve_links() {
         use std::os::unix::fs::symlink;
 
-        let (hooks, base) = manager();
+        let (hooks, base, _base_dir) = manager();
         let source_dir = base.join("managed");
         fs::create_dir_all(&source_dir).unwrap();
 
@@ -4046,8 +4014,6 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fs::read_to_string(&pi_source).unwrap(), pi_drifted);
-
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
@@ -4055,8 +4021,8 @@ mod tests {
     fn canonical_live_symlinks_accept_install_from_readonly_parent_and_refuse_uninstall() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let (hooks, base) = manager();
-        let (seed_manager, seed_base) = manager();
+        let (hooks, base, _base_dir) = manager();
+        let (seed_manager, _, _seed_dir) = manager();
         let seed_roots = HookRoots {
             binary_path: hooks.roots.binary_path.clone(),
             home: hooks.roots.home.clone(),
@@ -4067,6 +4033,7 @@ mod tests {
         fs::create_dir_all(&source_dir).unwrap();
 
         let mut cases = Vec::new();
+        let mut directory_modes = Vec::new();
         for (agent, filename) in [
             (Agent::Claude, "claude-settings.json"),
             (Agent::Kimi, "kimi-config.toml"),
@@ -4081,7 +4048,10 @@ mod tests {
             let link = config_path(&hooks, agent);
             fs::create_dir_all(link.parent().unwrap()).unwrap();
             symlink(&source, &link).unwrap();
-            fs::set_permissions(link.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
+            directory_modes.push(crate::dir_permissions::DirectoryPermissions::set_mode(
+                link.parent().unwrap(),
+                0o500,
+            ));
             cases.push((agent, link, source, canonical));
         }
 
@@ -4103,21 +4073,15 @@ mod tests {
             assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
             assert_eq!(fs::read_to_string(source).unwrap(), *expected);
         }
-
-        for (_, link, source, _) in &cases {
-            fs::set_permissions(link.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
-            fs::set_permissions(source, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        fs::remove_dir_all(seed_base).unwrap();
-        fs::remove_dir_all(base).unwrap();
+        drop(directory_modes);
     }
 
     #[cfg(unix)]
     #[test]
     fn dangling_symlinks_are_preserved_across_install_status_and_uninstall() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
 
-        let (manager, base) = manager();
+        let (manager, base, _base_dir) = manager();
         let missing_dir = base.join("missing-targets");
 
         for agent in [Agent::Claude, Agent::Kimi, Agent::Pi, Agent::Cursor] {
@@ -4125,7 +4089,10 @@ mod tests {
             fs::create_dir_all(link.parent().unwrap()).unwrap();
             let target = missing_dir.join(format!("{}.cfg", agent.as_str()));
             symlink(&target, &link).unwrap();
-            fs::set_permissions(link.parent().unwrap(), fs::Permissions::from_mode(0o500)).unwrap();
+            let _readonly = crate::dir_permissions::DirectoryPermissions::set_mode(
+                link.parent().unwrap(),
+                0o500,
+            );
 
             assert_eq!(manager.status(agent).unwrap().state, HookState::Missing);
             assert!(
@@ -4161,11 +4128,7 @@ mod tests {
                     .is_symlink()
             );
             assert!(!target.exists());
-
-            fs::set_permissions(link.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
         }
-
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
@@ -4173,7 +4136,7 @@ mod tests {
     fn symlinked_legacy_adapters_and_json_legacy_handlers_are_preserved() {
         use std::os::unix::fs::symlink;
 
-        let (hooks, base) = manager();
+        let (hooks, base, _base_dir) = manager();
         let source_dir = base.join("managed");
         fs::create_dir_all(&source_dir).unwrap();
 
@@ -4276,8 +4239,6 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
@@ -4285,7 +4246,7 @@ mod tests {
     fn symlink_edge_cases_cover_direct_antigravity_loops_modes_protocol_and_mixed_legacy() {
         use std::os::unix::fs::symlink;
 
-        let (hooks, base) = manager();
+        let (hooks, base, _base_dir) = manager();
         let source_dir = base.join("managed");
         fs::create_dir_all(&source_dir).unwrap();
 
@@ -4346,8 +4307,6 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-
-        fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
@@ -4355,12 +4314,12 @@ mod tests {
     fn symlink_mode_checks_legacy_mixing_and_canonical_json_legacy_refusals() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        let (hooks, base) = manager();
+        let (hooks, base, _base_dir) = manager();
         let source_dir = base.join("managed");
         fs::create_dir_all(&source_dir).unwrap();
 
         // Matching TypeScript symlink with 0o666 target is refused on install; 0o777 parent is refused.
-        let (seed_manager, seed_base) = manager();
+        let (seed_manager, _, _seed_dir) = manager();
         let seed = HookManager::new(HookRoots {
             binary_path: hooks.roots.binary_path.clone(),
             home: hooks.roots.home.clone(),
@@ -4457,8 +4416,5 @@ mod tests {
                 .to_string()
                 .contains(&claude_source.display().to_string())
         );
-
-        fs::remove_dir_all(seed_base).unwrap();
-        fs::remove_dir_all(base).unwrap();
     }
 }

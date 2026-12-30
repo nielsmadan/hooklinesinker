@@ -3,23 +3,19 @@ use serde_json::Value;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::TempDir;
 
+#[cfg(unix)]
+mod dir_permissions;
 #[cfg(unix)]
 mod loopback;
 
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
-
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir().join(format!(
-        "hooklinesinker-cli-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ))
+fn unique_temp_dir(label: &str) -> (PathBuf, TempDir) {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("hooklinesinker-cli-{label}-"))
+        .tempdir()
+        .unwrap();
+    (dir.path().join("root"), dir)
 }
 
 fn hooklinesinker_isolated(temp: &std::path::Path) -> Command {
@@ -122,7 +118,7 @@ fn plain_version_prints_human_readable_line() {
 
 #[test]
 fn plain_sessions_and_consumers_report_empty_state() {
-    let temp = unique_temp_dir("plain-empty");
+    let (temp, _temp_dir) = unique_temp_dir("plain-empty");
     let sessions = hooklinesinker_isolated(&temp)
         .args(["sessions"])
         .output()
@@ -146,7 +142,7 @@ fn plain_sessions_and_consumers_report_empty_state() {
 
 #[test]
 fn hooks_status_reports_missing_before_install() {
-    let temp = unique_temp_dir("hooks-status-missing");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-status-missing");
     let output = hooklinesinker_isolated(&temp)
         .args(["hooks", "status", "--agent", "codex", "--json"])
         .output()
@@ -161,7 +157,7 @@ fn hooks_status_reports_missing_before_install() {
 
 #[test]
 fn hooks_install_writes_claude_settings_with_the_stable_binary_path() {
-    let temp = unique_temp_dir("hooks-install-claude");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-claude");
     install_isolated(&temp);
     let output = hooklinesinker_isolated(&temp)
         .env("PATH", &temp)
@@ -193,7 +189,7 @@ fn hooks_install_writes_claude_settings_with_the_stable_binary_path() {
 #[cfg(unix)]
 #[test]
 fn claude_interrupt_registration_tracks_the_native_version() {
-    let temp = unique_temp_dir("claude-interrupt-version");
+    let (temp, _temp_dir) = unique_temp_dir("claude-interrupt-version");
     install_isolated(&temp);
     let claude = temp.join("claude");
     let empty_path = temp.join("empty-bin");
@@ -246,12 +242,11 @@ fn claude_interrupt_registration_tracks_the_native_version() {
     assert!(config["hooks"]["SessionStart"].is_array());
     assert!(config["hooks"].get("Interrupt").is_none());
     assert_eq!(status(&temp)["state"], "installed");
-    std::fs::remove_dir_all(&temp).unwrap();
 }
 
 #[test]
 fn hooks_install_writes_droid_hooks_json_with_no_hooks_wrapper() {
-    let temp = unique_temp_dir("hooks-install-droid");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-droid");
     install_isolated(&temp);
     let output = hooklinesinker_isolated(&temp)
         .args(["hooks", "install", "--agent", "droid"])
@@ -271,7 +266,7 @@ fn hooks_install_writes_droid_hooks_json_with_no_hooks_wrapper() {
 
 #[test]
 fn hooks_install_honors_qwen_home_override() {
-    let temp = unique_temp_dir("hooks-install-qwen-home");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-qwen-home");
     install_isolated(&temp);
     let qwen_home = temp.join("custom-qwen-home");
     let output = hooklinesinker_isolated(&temp)
@@ -292,7 +287,7 @@ fn hooks_install_honors_qwen_home_override() {
 
 #[test]
 fn hooks_accept_home_relative_configs_under_the_callers_home() {
-    let temp = unique_temp_dir("hooks-home-relative");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-home-relative");
     let home = temp.join("home");
     let run = |args: &[&str]| {
         let output = hooklinesinker_isolated(&temp)
@@ -336,7 +331,7 @@ fn hooks_accept_home_relative_configs_under_the_callers_home() {
 
 #[test]
 fn hooks_install_writes_the_opencode_plugin_and_reports_it() {
-    let temp = unique_temp_dir("hooks-install-opencode");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-opencode");
     install_isolated(&temp);
     let config_dir = temp.join("custom-opencode");
     let output = hooklinesinker_isolated(&temp)
@@ -366,7 +361,7 @@ fn hooks_install_writes_the_opencode_plugin_and_reports_it() {
 
 #[test]
 fn opencode_config_dir_falls_back_to_xdg_config_home() {
-    let temp = unique_temp_dir("hooks-install-opencode-xdg");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-opencode-xdg");
     install_isolated(&temp);
     let xdg_config = temp.join("xdg-config");
     let output = hooklinesinker_isolated(&temp)
@@ -385,7 +380,7 @@ fn opencode_config_dir_falls_back_to_xdg_config_home() {
 
 #[test]
 fn hooks_install_writes_the_kilo_plugin_and_reports_it() {
-    let temp = unique_temp_dir("hooks-install-kilo");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-kilo");
     install_isolated(&temp);
     let config_dir = temp.join("custom-kilo");
     let output = hooklinesinker_isolated(&temp)
@@ -415,7 +410,7 @@ fn hooks_install_writes_the_kilo_plugin_and_reports_it() {
 
 #[test]
 fn kilo_config_dir_falls_back_to_xdg_config_home() {
-    let temp = unique_temp_dir("hooks-install-kilo-xdg");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-kilo-xdg");
     install_isolated(&temp);
     let xdg_config = temp.join("xdg-config");
     let output = hooklinesinker_isolated(&temp)
@@ -434,7 +429,7 @@ fn kilo_config_dir_falls_back_to_xdg_config_home() {
 
 #[test]
 fn hooks_install_writes_the_pi_extension_and_reports_it() {
-    let temp = unique_temp_dir("hooks-install-pi");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-pi");
     install_isolated(&temp);
     let agent_dir = temp.join("custom-pi");
     let output = hooklinesinker_isolated(&temp)
@@ -471,7 +466,7 @@ fn hooks_install_writes_the_pi_extension_and_reports_it() {
 
 #[test]
 fn hooks_install_honors_kimi_code_home_override() {
-    let temp = unique_temp_dir("hooks-install-kimi-home");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-install-kimi-home");
     install_isolated(&temp);
     let kimi_home = temp.join("custom-kimi-home");
     let output = hooklinesinker_isolated(&temp)
@@ -488,7 +483,7 @@ fn hooks_install_honors_kimi_code_home_override() {
 
 #[test]
 fn claude_config_dir_overrides_install_status_doctor_and_uninstall() {
-    let temp = unique_temp_dir("hooks-claude-config-dir");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-claude-config-dir");
     install_isolated(&temp);
 
     let home_claude = temp.join("home/.claude");
@@ -592,7 +587,7 @@ fn claude_config_dir_overrides_install_status_doctor_and_uninstall() {
 
 #[test]
 fn claude_config_dir_rejects_relative_path() {
-    let temp = unique_temp_dir("hooks-claude-config-dir-relative");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-claude-config-dir-relative");
     install_isolated(&temp);
 
     let output = hooklinesinker_isolated(&temp)
@@ -610,7 +605,7 @@ fn claude_config_dir_rejects_relative_path() {
 
 #[test]
 fn relative_configuration_roots_are_rejected() {
-    let temp = unique_temp_dir("relative-roots");
+    let (temp, _temp_dir) = unique_temp_dir("relative-roots");
     let sessions = hooklinesinker_isolated(&temp)
         .env("XDG_STATE_HOME", "relative-state")
         .args(["sessions"])
@@ -638,7 +633,7 @@ fn relative_configuration_roots_are_rejected() {
 
 #[test]
 fn hooks_uninstall_removes_what_hooks_install_wrote() {
-    let temp = unique_temp_dir("hooks-uninstall");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-uninstall");
     install_isolated(&temp);
     hooklinesinker_isolated(&temp)
         .args(["hooks", "install", "--agent", "codex"])
@@ -661,7 +656,7 @@ fn hooks_uninstall_removes_what_hooks_install_wrote() {
 
 #[test]
 fn install_accepts_optional_sink() {
-    let temp = unique_temp_dir("install-sink");
+    let (temp, _temp_dir) = unique_temp_dir("install-sink");
     let output = hooklinesinker_isolated(&temp)
         .args([
             "install",
@@ -688,7 +683,7 @@ fn install_accepts_optional_sink() {
 
 #[test]
 fn install_activates_a_versioned_binary_behind_a_stable_symlink() {
-    let temp = unique_temp_dir("install-activates");
+    let (temp, _temp_dir) = unique_temp_dir("install-activates");
     let output = hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "juggler"])
         .output()
@@ -748,7 +743,7 @@ fn check_detail(checks: &[Value], name: &str) -> String {
 #[cfg(unix)]
 #[test]
 fn install_declares_a_deployed_executable_that_hooks_and_doctor_accept() {
-    let temp = unique_temp_dir("install-executable");
+    let (temp, _temp_dir) = unique_temp_dir("install-executable");
     let deployed = deployed_copy(&temp);
     let install = hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "rollout", "--executable"])
@@ -806,7 +801,7 @@ fn install_declares_a_deployed_executable_that_hooks_and_doctor_accept() {
 
 #[test]
 fn a_consumer_installing_after_a_declaration_keeps_the_deployed_executable() {
-    let temp = unique_temp_dir("install-keeps-executable");
+    let (temp, _temp_dir) = unique_temp_dir("install-keeps-executable");
     let deployed = deployed_copy(&temp);
     hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "rollout", "--executable"])
@@ -833,7 +828,7 @@ fn a_consumer_installing_after_a_declaration_keeps_the_deployed_executable() {
 
 #[test]
 fn hooks_from_the_private_copy_drift_once_an_executable_is_declared() {
-    let temp = unique_temp_dir("install-executable-drift");
+    let (temp, _temp_dir) = unique_temp_dir("install-executable-drift");
     install_isolated(&temp);
     hooklinesinker_isolated(&temp)
         .args(["hooks", "install", "--agent", "claude"])
@@ -854,7 +849,7 @@ fn hooks_from_the_private_copy_drift_once_an_executable_is_declared() {
 
 #[test]
 fn no_executable_returns_to_the_private_copy() {
-    let temp = unique_temp_dir("install-no-executable");
+    let (temp, _temp_dir) = unique_temp_dir("install-no-executable");
     let deployed = deployed_copy(&temp);
     hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "test", "--executable"])
@@ -882,7 +877,7 @@ fn no_executable_returns_to_the_private_copy() {
 #[test]
 fn switching_declared_executables_with_different_basenames_replaces_claude_hooks_and_keeps_foreign_entries()
  {
-    let temp = unique_temp_dir("install-executable-switch-basename");
+    let (temp, _temp_dir) = unique_temp_dir("install-executable-switch-basename");
     let first = deployed_copy_named(&temp, "hls-alpha");
     let second = deployed_copy_named(&temp, "hls-beta");
     let settings_path = temp.join("home/.claude/settings.json");
@@ -982,7 +977,7 @@ fn switching_declared_executables_with_different_basenames_replaces_claude_hooks
 
 #[test]
 fn a_relative_executable_is_declared_by_its_absolute_path() {
-    let temp = unique_temp_dir("install-relative-executable");
+    let (temp, _temp_dir) = unique_temp_dir("install-relative-executable");
     deployed_copy(&temp);
     let expected = std::fs::canonicalize(&temp)
         .unwrap()
@@ -1011,7 +1006,7 @@ fn a_relative_executable_is_declared_by_its_absolute_path() {
 
 #[test]
 fn a_refused_executable_registers_no_consumer() {
-    let temp = unique_temp_dir("install-missing-executable");
+    let (temp, _temp_dir) = unique_temp_dir("install-missing-executable");
     let output = hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "test", "--executable"])
         .arg(temp.join("missing/hooklinesinker"))
@@ -1034,7 +1029,7 @@ fn a_refused_executable_registers_no_consumer() {
 
 #[test]
 fn doctor_fails_when_the_declared_executable_is_gone() {
-    let temp = unique_temp_dir("doctor-declared-gone");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-declared-gone");
     let deployed = deployed_copy(&temp);
     hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "test", "--executable"])
@@ -1071,7 +1066,7 @@ fn write_fake_cli_binary(path: &std::path::Path, version: &str, protocol: u16) {
 #[cfg(unix)]
 #[test]
 fn a_failed_consumer_write_reports_the_saved_declaration() {
-    let temp = unique_temp_dir("partial-executable-registration");
+    let (temp, _temp_dir) = unique_temp_dir("partial-executable-registration");
     let deployed = temp.join("opt/bin/hooklinesinker");
     write_fake_cli_binary(&deployed, "1.8.0", 1);
     std::fs::create_dir_all(temp.join("hooklinesinker/consumers/rollout.json")).unwrap();
@@ -1108,7 +1103,7 @@ fn a_failed_consumer_write_reports_the_saved_declaration() {
 #[cfg(unix)]
 #[test]
 fn a_legacy_declaration_records_the_owner_on_explicit_registration() {
-    let temp = unique_temp_dir("legacy-executable-owner");
+    let (temp, _temp_dir) = unique_temp_dir("legacy-executable-owner");
     let deployed = temp.join("opt/bin/hooklinesinker");
     write_fake_cli_binary(&deployed, "1.8.0", 1);
     let declaration = temp.join("hooklinesinker/executable.json");
@@ -1137,7 +1132,7 @@ fn a_legacy_declaration_records_the_owner_on_explicit_registration() {
 #[cfg(unix)]
 #[test]
 fn a_changed_executable_owner_is_refused_before_probing() {
-    let temp = unique_temp_dir("changed-executable-owner");
+    let (temp, _temp_dir) = unique_temp_dir("changed-executable-owner");
     let deployed = temp.join("opt/bin/hooklinesinker");
     write_fake_cli_binary(&deployed, "1.8.0", 1);
     hooklinesinker_isolated(&temp)
@@ -1186,7 +1181,7 @@ fn a_changed_executable_owner_is_refused_before_probing() {
 #[cfg(unix)]
 #[test]
 fn doctor_and_hooks_install_fail_after_declared_executable_drifts_to_protocol_2() {
-    let temp = unique_temp_dir("declared-drift-proto2");
+    let (temp, _temp_dir) = unique_temp_dir("declared-drift-proto2");
     let deployed = temp.join("opt/bin/hooklinesinker");
     write_fake_cli_binary(&deployed, "1.8.0", 1);
     hooklinesinker_isolated(&temp)
@@ -1252,7 +1247,7 @@ fn doctor_and_hooks_install_fail_after_declared_executable_drifts_to_protocol_2(
 #[test]
 fn install_executable_refuses_existing_protocol_2_private_installation() {
     use std::os::unix::fs::PermissionsExt;
-    let temp = unique_temp_dir("proto2-private-refuses-declare");
+    let (temp, _temp_dir) = unique_temp_dir("proto2-private-refuses-declare");
     let data_root = temp.join("data/hooklinesinker");
     let state_root = temp.join("hooklinesinker");
     let version_dir = data_root.join("versions/2.0.0");
@@ -1312,7 +1307,7 @@ fn install_executable_refuses_existing_protocol_2_private_installation() {
 #[test]
 fn install_executable_and_no_executable_refuse_existing_protocol_2_declaration() {
     use std::os::unix::fs::PermissionsExt;
-    let temp = unique_temp_dir("proto2-declaration-refuses-p1");
+    let (temp, _temp_dir) = unique_temp_dir("proto2-declaration-refuses-p1");
     let state_root = temp.join("hooklinesinker");
     let consumers_dir = state_root.join("consumers");
     std::fs::create_dir_all(&consumers_dir).unwrap();
@@ -1372,7 +1367,7 @@ fn install_executable_and_no_executable_refuse_existing_protocol_2_declaration()
 #[test]
 fn install_executable_refuses_surviving_protocol_2_consumer_even_with_protocol_1_private_install() {
     use std::os::unix::fs::PermissionsExt;
-    let temp = unique_temp_dir("proto1-private-surviving-proto2-consumer");
+    let (temp, _temp_dir) = unique_temp_dir("proto1-private-surviving-proto2-consumer");
     install_isolated(&temp);
 
     let state_root = temp.join("hooklinesinker");
@@ -1421,7 +1416,7 @@ fn install_executable_refuses_surviving_protocol_2_consumer_even_with_protocol_1
 
 #[test]
 fn install_without_a_sink_registers_a_pull_only_consumer() {
-    let temp = unique_temp_dir("install-no-sink");
+    let (temp, _temp_dir) = unique_temp_dir("install-no-sink");
     let output = hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "ringleader"])
         .output()
@@ -1440,7 +1435,7 @@ fn install_without_a_sink_registers_a_pull_only_consumer() {
 
 #[test]
 fn install_rejects_an_invalid_consumer_name() {
-    let temp = unique_temp_dir("install-invalid-name");
+    let (temp, _temp_dir) = unique_temp_dir("install-invalid-name");
     let output = hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "Not Valid"])
         .output()
@@ -1456,7 +1451,7 @@ fn install_rejects_an_invalid_consumer_name() {
 
 #[test]
 fn uninstall_removes_a_registered_consumer() {
-    let temp = unique_temp_dir("uninstall");
+    let (temp, _temp_dir) = unique_temp_dir("uninstall");
     hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "juggler"])
         .output()
@@ -1477,7 +1472,7 @@ fn uninstall_removes_a_registered_consumer() {
 
 #[test]
 fn uninstalling_the_last_consumer_removes_the_active_symlink_but_keeps_the_version_directory() {
-    let temp = unique_temp_dir("uninstall-last-consumer");
+    let (temp, _temp_dir) = unique_temp_dir("uninstall-last-consumer");
     hooklinesinker_isolated(&temp)
         .args(["install", "--consumer", "juggler"])
         .output()
@@ -1505,7 +1500,7 @@ fn uninstalling_the_last_consumer_removes_the_active_symlink_but_keeps_the_versi
 
 #[test]
 fn uninstall_of_a_never_registered_consumer_fails_without_teardown() {
-    let temp = unique_temp_dir("uninstall-missing");
+    let (temp, _temp_dir) = unique_temp_dir("uninstall-missing");
     let output = hooklinesinker_isolated(&temp)
         .args(["uninstall", "--consumer", "never-registered"])
         .output()
@@ -1520,7 +1515,7 @@ fn uninstall_of_a_never_registered_consumer_fails_without_teardown() {
 
 #[test]
 fn consumers_json_reports_registered_consumers() {
-    let temp = unique_temp_dir("consumers-json");
+    let (temp, _temp_dir) = unique_temp_dir("consumers-json");
     hooklinesinker_isolated(&temp)
         .args([
             "install",
@@ -1546,7 +1541,7 @@ fn consumers_json_reports_registered_consumers() {
 
 #[test]
 fn consumers_json_reports_an_empty_envelope_for_a_fresh_state_dir() {
-    let temp = unique_temp_dir("consumers-empty");
+    let (temp, _temp_dir) = unique_temp_dir("consumers-empty");
     let output = Command::cargo_bin("hooklinesinker")
         .unwrap()
         .env("XDG_STATE_HOME", &temp)
@@ -1561,7 +1556,7 @@ fn consumers_json_reports_an_empty_envelope_for_a_fresh_state_dir() {
 
 #[test]
 fn doctor_json_reports_ok_for_a_fresh_state_dir() {
-    let temp = unique_temp_dir("doctor-fresh");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-fresh");
     let output = hooklinesinker_isolated(&temp)
         .args(["doctor", "--json"])
         .output()
@@ -1599,7 +1594,7 @@ fn doctor_json_reports_ok_for_a_fresh_state_dir() {
 
 #[test]
 fn doctor_human_output_has_one_line_per_check() {
-    let temp = unique_temp_dir("doctor-human");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-human");
     let output = hooklinesinker_isolated(&temp)
         .args(["doctor"])
         .output()
@@ -1613,7 +1608,7 @@ fn doctor_human_output_has_one_line_per_check() {
 
 #[test]
 fn doctor_does_not_fail_on_a_stale_sink_error() {
-    let temp = unique_temp_dir("doctor-sink-error");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-sink-error");
     let state_dir = private_state_dir(&temp);
     std::fs::write(
         state_dir.join("health.json"),
@@ -1643,7 +1638,7 @@ fn consumer_store_open_failure_is_a_sink_diagnostic_for_reset() {
 }
 
 fn check_consumer_store_open_failure(action: &str) {
-    let temp = unique_temp_dir(action);
+    let (temp, _temp_dir) = unique_temp_dir(action);
     let consumers = private_state_dir(&temp).join("consumers");
     std::fs::write(&consumers, "not a directory").unwrap();
     let mut command = hooklinesinker_isolated(&temp);
@@ -1675,12 +1670,11 @@ fn check_consumer_store_open_failure(action: &str) {
         check_detail(&checks, "consumer_parse_problems").contains("failed to open consumer store")
     );
     assert!(check_detail(&checks, "last_sink_error").contains("failed to open consumer store"));
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn consumer_lock_timeout_is_a_sink_diagnostic() {
-    let temp = unique_temp_dir("sink-consumer-lock-timeout");
+    let (temp, _temp_dir) = unique_temp_dir("sink-consumer-lock-timeout");
     let lock_path = private_state_dir(&temp).join("consumers.lock");
     let lock = std::fs::File::create(&lock_path).unwrap();
     lock.lock().unwrap();
@@ -1712,7 +1706,7 @@ fn consumer_lock_timeout_is_a_sink_diagnostic() {
 // reports no sink error rather than guessing from the message text.
 #[test]
 fn doctor_reads_a_health_record_that_predates_the_problem_kind() {
-    let temp = unique_temp_dir("doctor-legacy-health");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-legacy-health");
     let state_dir = private_state_dir(&temp);
     std::fs::write(
         state_dir.join("health.json"),
@@ -1777,7 +1771,7 @@ fn retry_state_write_failure_is_a_sink_diagnostic() {
         }
     }
 
-    let temp = unique_temp_dir("sink-retry-write-failure");
+    let (temp, _temp_dir) = unique_temp_dir("sink-retry-write-failure");
     let listener = install_loopback_sink(&temp);
     let state_dir = private_state_dir(&temp);
     let path = state_dir.join("sinks.json");
@@ -1817,7 +1811,6 @@ fn retry_state_write_failure_is_a_sink_diagnostic() {
     assert_eq!(envelope["problems"], serde_json::json!([]));
 
     drop(immutable);
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 fn write_sink_state(temp: &std::path::Path, consumer: &str, sink: &str) {
@@ -1846,7 +1839,7 @@ fn write_sink_state(temp: &std::path::Path, consumer: &str, sink: &str) {
 
 #[test]
 fn doctor_reports_an_unreachable_legacy_registration_without_failing() {
-    let temp = unique_temp_dir("doctor-sink-state");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-sink-state");
     let state_dir = private_state_dir(&temp);
     let consumers_dir = state_dir.join("consumers");
     std::fs::create_dir(&consumers_dir).unwrap();
@@ -1874,7 +1867,7 @@ fn doctor_reports_an_unreachable_legacy_registration_without_failing() {
 
 #[test]
 fn doctor_lists_no_sink_that_is_no_longer_registered_at_that_url() {
-    let temp = unique_temp_dir("doctor-sink-moved");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-sink-moved");
     hooklinesinker_isolated(&temp)
         .args([
             "install",
@@ -1894,7 +1887,7 @@ fn doctor_lists_no_sink_that_is_no_longer_registered_at_that_url() {
 
 #[test]
 fn reinstalling_a_consumer_clears_its_sink_backoff() {
-    let temp = unique_temp_dir("install-clears-sink-state");
+    let (temp, _temp_dir) = unique_temp_dir("install-clears-sink-state");
     let install = || {
         hooklinesinker_isolated(&temp)
             .args([
@@ -1921,7 +1914,7 @@ fn reinstalling_a_consumer_clears_its_sink_backoff() {
 
 #[test]
 fn a_corrupt_sink_state_file_fails_doctor() {
-    let temp = unique_temp_dir("doctor-sink-corrupt");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-sink-corrupt");
     std::fs::write(private_state_dir(&temp).join("sinks.json"), "{").unwrap();
 
     let (exit_code, checks) = doctor_checks(&temp);
@@ -1940,7 +1933,7 @@ fn private_state_dir(temp: &std::path::Path) -> PathBuf {
 
 #[test]
 fn doctor_fails_when_a_status_record_is_unparseable() {
-    let temp = unique_temp_dir("doctor-corrupt-status");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-corrupt-status");
     let status_dir = private_state_dir(&temp).join("status");
     std::fs::create_dir_all(&status_dir).unwrap();
     std::fs::write(status_dir.join("broken.json"), b"not json").unwrap();
@@ -1968,7 +1961,7 @@ fn doctor_fails_when_a_status_record_is_unparseable() {
 
 #[test]
 fn doctor_reports_an_unparseable_revision_clock() {
-    let temp = unique_temp_dir("doctor-corrupt-revisions");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-corrupt-revisions");
     std::fs::write(private_state_dir(&temp).join("revisions.json"), "{").unwrap();
 
     let (exit_code, checks) = doctor_checks(&temp);
@@ -1985,7 +1978,7 @@ fn doctor_reports_an_unparseable_revision_clock() {
 
 #[test]
 fn doctor_rejects_an_oversized_clock_or_a_directory_in_its_place() {
-    let temp = unique_temp_dir("doctor-invalid-clock-file");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-invalid-clock-file");
     let path = private_state_dir(&temp).join("revisions.json");
     let check = || {
         let (exit_code, checks) = doctor_checks(&temp);
@@ -2003,7 +1996,7 @@ fn doctor_rejects_an_oversized_clock_or_a_directory_in_its_place() {
 
 #[test]
 fn doctor_fails_when_the_health_log_is_unparseable() {
-    let temp = unique_temp_dir("doctor-corrupt-health");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-corrupt-health");
     let state_dir = private_state_dir(&temp);
     std::fs::write(state_dir.join("health.json"), b"not json").unwrap();
 
@@ -2032,7 +2025,7 @@ fn doctor_fails_when_the_health_log_is_unparseable() {
 #[cfg(unix)]
 #[test]
 fn doctor_reports_insecure_state_permissions_before_repairing_them() {
-    let temp = unique_temp_dir("doctor-permissions");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-permissions");
     let state_dir = temp.join("hooklinesinker");
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2066,7 +2059,7 @@ fn doctor_reports_insecure_state_permissions_before_repairing_them() {
 #[cfg(unix)]
 #[test]
 fn doctor_fails_when_state_root_is_a_symlink_or_regular_file() {
-    let temp = unique_temp_dir("doctor-permissions-symlink");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-permissions-symlink");
     let target = temp.join("real-target");
     std::fs::create_dir_all(&target).unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2087,7 +2080,7 @@ fn doctor_fails_when_state_root_is_a_symlink_or_regular_file() {
     assert_eq!(check["ok"], false);
     assert!(check["detail"].as_str().unwrap().contains("symlink"));
 
-    let temp_file = unique_temp_dir("doctor-permissions-file");
+    let (temp_file, _temp_file_dir) = unique_temp_dir("doctor-permissions-file");
     std::fs::create_dir_all(&temp_file).unwrap();
     let state_file = temp_file.join("hooklinesinker");
     std::fs::write(&state_file, b"not a dir").unwrap();
@@ -2117,7 +2110,7 @@ fn doctor_fails_when_state_root_is_a_symlink_or_regular_file() {
 #[cfg(unix)]
 #[test]
 fn doctor_reports_insecure_data_root_permissions_before_repairing_them() {
-    let temp = unique_temp_dir("doctor-data-permissions");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-data-permissions");
     let data_dir = temp.join("data/hooklinesinker");
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2167,7 +2160,7 @@ fn current_utc_rfc3339() -> String {
 fn doctor_reports_recent_sweep_and_other_problems_while_isolating_sink_failures() {
     let now = current_utc_rfc3339();
 
-    let sink_temp = unique_temp_dir("doctor-sink-isolated");
+    let (sink_temp, _sink_temp_dir) = unique_temp_dir("doctor-sink-isolated");
     let sink_state = private_state_dir(&sink_temp);
     std::fs::write(
         sink_state.join("health.json"),
@@ -2207,7 +2200,7 @@ fn doctor_reports_recent_sweep_and_other_problems_while_isolating_sink_failures(
             "unexpected state store error",
         ),
     ] {
-        let temp = unique_temp_dir(&format!("doctor-recent-{label}"));
+        let (temp, _temp_dir) = unique_temp_dir(&format!("doctor-recent-{label}"));
         let state_dir = private_state_dir(&temp);
         std::fs::write(
             state_dir.join("health.json"),
@@ -2238,7 +2231,7 @@ fn doctor_reports_recent_sweep_and_other_problems_while_isolating_sink_failures(
 #[cfg(unix)]
 #[test]
 fn doctor_fails_active_executable_on_broken_private_symlink_and_unsafe_declared_path() {
-    let broken_temp = unique_temp_dir("doctor-broken-private-symlink");
+    let (broken_temp, _broken_temp_dir) = unique_temp_dir("doctor-broken-private-symlink");
     install_isolated(&broken_temp);
     let version_bin = broken_temp
         .join("data/hooklinesinker/versions")
@@ -2261,7 +2254,7 @@ fn doctor_fails_active_executable_on_broken_private_symlink_and_unsafe_declared_
         "{exec_check:?}"
     );
 
-    let unsafe_temp = unique_temp_dir("doctor-unsafe-declared");
+    let (unsafe_temp, _unsafe_temp_dir) = unique_temp_dir("doctor-unsafe-declared");
     let deployed = deployed_copy(&unsafe_temp);
     hooklinesinker_isolated(&unsafe_temp)
         .args(["install", "--consumer", "test", "--executable"])
@@ -2288,7 +2281,7 @@ fn doctor_fails_active_executable_on_broken_private_symlink_and_unsafe_declared_
 
 #[test]
 fn ingest_reports_early_return_problems_on_stderr_while_exiting_zero() {
-    let temp = unique_temp_dir("ingest-early-stderr");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-early-stderr");
     let invalid_root = hooklinesinker_isolated(&temp)
         .env("XDG_STATE_HOME", "relative/state")
         .args(["ingest", "--agent", "claude", "--event", "Stop"])
@@ -2316,7 +2309,7 @@ fn ingest_reports_early_return_problems_on_stderr_while_exiting_zero() {
         "{stderr}"
     );
 
-    let big_temp = unique_temp_dir("ingest-oversized-stderr");
+    let (big_temp, _big_temp_dir) = unique_temp_dir("ingest-oversized-stderr");
     let oversized = vec![b'x'; 1_048_577];
     let too_big = hooklinesinker_isolated(&big_temp)
         .args(["ingest", "--agent", "claude", "--event", "Stop"])
@@ -2345,7 +2338,7 @@ fn install_help_shows_url_value_name_for_sink() {
 
 #[test]
 fn doctor_dead_records_fails_when_state_store_is_unavailable() {
-    let temp = unique_temp_dir("doctor-dead-records-err");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-dead-records-err");
     let output = hooklinesinker_isolated(&temp)
         .env("XDG_STATE_HOME", "relative/state")
         .args(["doctor", "--json"])
@@ -2390,7 +2383,7 @@ fn dead_ledger_record(session_id: &str) -> String {
 
 #[test]
 fn doctor_counts_a_dead_record_without_removing_it() {
-    let temp = unique_temp_dir("doctor-dead-record");
+    let (temp, _temp_dir) = unique_temp_dir("doctor-dead-record");
     let record_path = status_dir_with_records(&temp, &["dead-session"]).join("dead-session.json");
 
     let output = hooklinesinker_isolated(&temp)
@@ -2412,7 +2405,7 @@ fn doctor_counts_a_dead_record_without_removing_it() {
 
 #[test]
 fn sessions_json_omits_a_dead_record_without_removing_it() {
-    let temp = unique_temp_dir("sessions-dead-record");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-dead-record");
     let record_path = status_dir_with_records(&temp, &["dead-session"]).join("dead-session.json");
 
     let output = Command::cargo_bin("hooklinesinker")
@@ -2429,7 +2422,7 @@ fn sessions_json_omits_a_dead_record_without_removing_it() {
 
 #[test]
 fn ingest_without_a_session_id_writes_no_ledger_record() {
-    let temp = unique_temp_dir("ingest-empty-session-id");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-empty-session-id");
     let ingest = Command::cargo_bin("hooklinesinker")
         .unwrap()
         .env("XDG_STATE_HOME", &temp)
@@ -2461,7 +2454,7 @@ fn ingest_without_a_session_id_writes_no_ledger_record() {
 
 #[test]
 fn sessions_json_reports_an_empty_envelope_for_a_fresh_state_dir() {
-    let temp = unique_temp_dir("sessions-empty");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-empty");
     let output = Command::cargo_bin("hooklinesinker")
         .unwrap()
         .env("XDG_STATE_HOME", &temp)
@@ -2477,7 +2470,7 @@ fn sessions_json_reports_an_empty_envelope_for_a_fresh_state_dir() {
 
 #[test]
 fn ingest_writes_a_ledger_record_that_sessions_json_can_read() {
-    let temp = unique_temp_dir("sessions-roundtrip");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-roundtrip");
     let ingest = Command::cargo_bin("hooklinesinker")
         .unwrap()
         .env("XDG_STATE_HOME", &temp)
@@ -2516,7 +2509,7 @@ fn ingest_writes_a_ledger_record_that_sessions_json_can_read() {
 
 #[test]
 fn ingest_captures_terminal_and_remote_host_from_the_process_environment() {
-    let temp = unique_temp_dir("env-capture");
+    let (temp, _temp_dir) = unique_temp_dir("env-capture");
     let ingest = Command::cargo_bin("hooklinesinker")
         .unwrap()
         .env("XDG_STATE_HOME", &temp)
@@ -2549,7 +2542,7 @@ fn ingest_captures_terminal_and_remote_host_from_the_process_environment() {
 
 #[test]
 fn sessions_json_reports_a_problem_when_the_state_store_cannot_be_opened() {
-    let temp = unique_temp_dir("sessions-open-failure");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-open-failure");
     std::fs::create_dir_all(&temp).unwrap();
     // Occupy the exact path hooklinesinker needs as a directory with a plain
     // file, so StatusStore::open's create_dir_all fails deterministically.
@@ -2573,7 +2566,7 @@ fn sessions_json_reports_a_problem_when_the_state_store_cannot_be_opened() {
 
 #[test]
 fn plain_sessions_and_consumers_exit_nonzero_without_empty_banners_on_open_failure() {
-    let temp = unique_temp_dir("plain-open-failure");
+    let (temp, _temp_dir) = unique_temp_dir("plain-open-failure");
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::write(temp.join("hooklinesinker"), b"not a directory").unwrap();
 
@@ -2598,7 +2591,7 @@ fn plain_sessions_and_consumers_exit_nonzero_without_empty_banners_on_open_failu
 
 #[test]
 fn plain_sessions_and_consumers_exit_nonzero_without_empty_banners_on_read_failure() {
-    let temp = unique_temp_dir("plain-read-failure");
+    let (temp, _temp_dir) = unique_temp_dir("plain-read-failure");
     let state_dir = temp.join("hooklinesinker");
     std::fs::create_dir_all(state_dir.join("status.lock")).unwrap();
     std::fs::create_dir_all(state_dir.join("consumers.lock")).unwrap();
@@ -2668,7 +2661,7 @@ fn missing_required_flag_is_a_clap_usage_error_not_unimplemented() {
 #[test]
 fn json_envelopes_report_corrupt_store_files() {
     for command in ["sessions", "consumers"] {
-        let root = unique_temp_dir("corrupt-envelope");
+        let (root, _root_dir) = unique_temp_dir("corrupt-envelope");
         let dir = root.join("hooklinesinker").join(if command == "sessions" {
             "status"
         } else {
@@ -2692,7 +2685,7 @@ fn json_envelopes_report_corrupt_store_files() {
 // Ingest must exit zero because agent hosts treat nonzero hooks as broken.
 #[test]
 fn malformed_ingest_stdin_exits_zero_and_records_health() {
-    let temp = unique_temp_dir("ingest-malformed-stdin");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-malformed-stdin");
     let output = hooklinesinker_isolated(&temp)
         .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
         .write_stdin("{not json")
@@ -2725,7 +2718,7 @@ fn malformed_ingest_stdin_exits_zero_and_records_health() {
 
 #[test]
 fn oversized_ingest_stdin_exits_zero_and_records_identified_health() {
-    let temp = unique_temp_dir("ingest-oversized-stdin");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-oversized-stdin");
     let marker = "HOOKLINE9-SYNTHETIC-PAYLOAD";
     let payload = format!("{marker}{}", "a".repeat(1_048_577));
     let output = hooklinesinker_isolated(&temp)
@@ -2782,7 +2775,7 @@ fn oversized_ingest_stdin_exits_zero_and_records_identified_health() {
 
 #[test]
 fn oversized_stdin_with_an_unknown_event_identifies_only_the_harness() {
-    let temp = unique_temp_dir("ingest-oversized-unknown-event");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-oversized-unknown-event");
     let output = hooklinesinker_isolated(&temp)
         .args([
             "ingest",
@@ -2815,7 +2808,7 @@ fn oversized_stdin_with_an_unknown_event_identifies_only_the_harness() {
 
 #[test]
 fn oversized_stdin_from_the_pi_adapter_keeps_adapter_event_provenance() {
-    let temp = unique_temp_dir("ingest-oversized-pi");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-oversized-pi");
     let output = hooklinesinker_isolated(&temp)
         .args(["ingest", "--agent", "pi", "--event", "agent_settled"])
         .write_stdin("a".repeat(1_048_577))
@@ -2839,7 +2832,7 @@ fn oversized_stdin_from_the_pi_adapter_keeps_adapter_event_provenance() {
 // A known event without an EventSpec (an unmapped native hook) keeps provenance too.
 #[test]
 fn oversized_stdin_identifies_a_known_event_without_an_event_spec() {
-    let temp = unique_temp_dir("ingest-oversized-unmapped-spec");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-oversized-unmapped-spec");
     let output = hooklinesinker_isolated(&temp)
         .args([
             "ingest",
@@ -2864,7 +2857,7 @@ fn oversized_stdin_identifies_a_known_event_without_an_event_spec() {
 // The native neutral response is independent of the failed telemetry read.
 #[test]
 fn oversized_stdin_still_returns_the_native_neutral_response() {
-    let temp = unique_temp_dir("ingest-oversized-neutral-response");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-oversized-neutral-response");
     let output = hooklinesinker_isolated(&temp)
         .args(["ingest", "--agent", "cursor", "--event", "sessionStart"])
         .write_stdin("a".repeat(1_048_577))
@@ -2884,7 +2877,7 @@ fn oversized_stdin_still_returns_the_native_neutral_response() {
 // Input at exactly the cap is read and recorded, so the cap binds only above it.
 #[test]
 fn stdin_at_exactly_the_cap_is_not_a_read_failure() {
-    let temp = unique_temp_dir("ingest-cap-boundary");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-cap-boundary");
     let prefix = r#"{"session_id":"cap-boundary","cwd":"/tmp","pad":""#;
     let payload = format!("{prefix}{}\"}}", "a".repeat(1_048_576 - prefix.len() - 2));
     assert_eq!(payload.len(), 1_048_576);
@@ -2910,7 +2903,7 @@ fn stdin_at_exactly_the_cap_is_not_a_read_failure() {
 
 #[test]
 fn legacy_ingest_health_records_still_read_back_as_identified_problems() {
-    let temp = unique_temp_dir("ingest-legacy-health-record");
+    let (temp, _temp_dir) = unique_temp_dir("ingest-legacy-health-record");
     hooklinesinker_isolated(&temp)
         .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
         .write_stdin("a".repeat(1_048_577))
@@ -2963,7 +2956,7 @@ fn json_file_count(dir: &std::path::Path) -> usize {
 
 #[test]
 fn sessions_reset_removes_ledger_records_and_reports_the_count() {
-    let temp = unique_temp_dir("sessions-reset");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset");
     let status_dir = status_dir_with_records(&temp, &["first", "second"]);
 
     let output = hooklinesinker_isolated(&temp)
@@ -2981,7 +2974,7 @@ fn sessions_reset_removes_ledger_records_and_reports_the_count() {
 
 #[test]
 fn sessions_reset_json_reports_the_versioned_envelope() {
-    let temp = unique_temp_dir("sessions-reset-json");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset-json");
     status_dir_with_records(&temp, &["only"]);
 
     let output = hooklinesinker_isolated(&temp)
@@ -2999,7 +2992,7 @@ fn sessions_reset_json_reports_the_versioned_envelope() {
 
 #[test]
 fn sessions_reset_keeps_consumer_registrations_and_the_active_binary() {
-    let temp = unique_temp_dir("sessions-reset-keeps");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset-keeps");
     install_isolated(&temp);
     status_dir_with_records(&temp, &["kept-around"]);
 
@@ -3020,7 +3013,7 @@ fn sessions_reset_keeps_consumer_registrations_and_the_active_binary() {
 
 #[test]
 fn sessions_reset_on_a_fresh_state_dir_reports_zero() {
-    let temp = unique_temp_dir("sessions-reset-fresh");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset-fresh");
 
     let output = hooklinesinker_isolated(&temp)
         .args(["sessions", "reset", "--json"])
@@ -3034,7 +3027,7 @@ fn sessions_reset_on_a_fresh_state_dir_reports_zero() {
 
 #[test]
 fn sessions_reset_fails_when_a_record_cannot_be_removed() {
-    let temp = unique_temp_dir("sessions-reset-stuck");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset-stuck");
     let status_dir = status_dir_with_records(&temp, &["removable"]);
     std::fs::create_dir(status_dir.join("stuck.json")).unwrap();
 
@@ -3061,7 +3054,7 @@ fn sessions_reset_fails_when_a_record_cannot_be_removed() {
 
 #[test]
 fn sessions_reset_reports_a_single_record_in_the_singular() {
-    let temp = unique_temp_dir("sessions-reset-one");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset-one");
     status_dir_with_records(&temp, &["only"]);
 
     let output = hooklinesinker_isolated(&temp)
@@ -3078,7 +3071,7 @@ fn sessions_reset_reports_a_single_record_in_the_singular() {
 
 #[test]
 fn sessions_reset_fails_when_the_state_store_cannot_be_opened() {
-    let temp = unique_temp_dir("sessions-reset-unopenable");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset-unopenable");
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::write(temp.join("hooklinesinker"), "not a directory").unwrap();
 
@@ -3105,7 +3098,7 @@ fn sessions_reset_fails_when_the_state_store_cannot_be_opened() {
 
 #[test]
 fn sessions_reset_prints_no_count_when_the_state_store_cannot_be_opened() {
-    let temp = unique_temp_dir("sessions-reset-unopenable-plain");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset-unopenable-plain");
     std::fs::create_dir_all(&temp).unwrap();
     std::fs::write(temp.join("hooklinesinker"), "not a directory").unwrap();
 
@@ -3125,7 +3118,7 @@ fn sessions_reset_prints_no_count_when_the_state_store_cannot_be_opened() {
 
 #[test]
 fn sessions_reset_plain_fails_when_a_record_cannot_be_removed() {
-    let temp = unique_temp_dir("sessions-reset-stuck-plain");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-reset-stuck-plain");
     let status_dir = status_dir_with_records(&temp, &["removable"]);
     std::fs::create_dir(status_dir.join("stuck.json")).unwrap();
 
@@ -3148,7 +3141,7 @@ fn sessions_reset_plain_fails_when_a_record_cannot_be_removed() {
 
 #[test]
 fn sessions_json_before_reset_emits_the_envelope() {
-    let temp = unique_temp_dir("sessions-json-reset");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-json-reset");
     let status_dir = status_dir_with_records(&temp, &["only"]);
 
     let output = hooklinesinker_isolated(&temp)
@@ -3182,7 +3175,7 @@ fn sessions_help_lists_the_reset_subcommand() {
 
 #[test]
 fn devin_installed_command_records_with_project_root_and_preserves_native_policy() {
-    let temp = unique_temp_dir("devin quoted ' path");
+    let (temp, _temp_dir) = unique_temp_dir("devin quoted ' path");
     install_isolated(&temp);
     hooklinesinker_isolated(&temp)
         .env("XDG_CONFIG_HOME", temp.join("different-config"))
@@ -3245,12 +3238,11 @@ fn devin_installed_command_records_with_project_root_and_preserves_native_policy
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["state"],
         "missing"
     );
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn goose_installed_commands_honor_native_root_and_directory() {
-    let temp = unique_temp_dir("goose quoted ' path");
+    let (temp, _temp_dir) = unique_temp_dir("goose quoted ' path");
     install_isolated(&temp);
     let root = temp.join("goose-root");
     hooklinesinker_isolated(&temp)
@@ -3301,12 +3293,11 @@ fn goose_installed_commands_honor_native_root_and_directory() {
     }
     let remaining: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(remaining["hooks"], serde_json::json!({}));
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn goose_relative_path_root_falls_back_to_home() {
-    let temp = unique_temp_dir("goose-relative-root");
+    let (temp, _temp_dir) = unique_temp_dir("goose-relative-root");
     install_isolated(&temp);
     hooklinesinker_isolated(&temp)
         .env("GOOSE_PATH_ROOT", "relative")
@@ -3317,12 +3308,11 @@ fn goose_relative_path_root_falls_back_to_home() {
         temp.join("home/.agents/plugins/hooklinesinker/hooks/hooks.json")
             .is_file()
     );
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn copilot_generated_commands_are_silent_and_telemetry_errors_exit_zero() {
-    let temp = unique_temp_dir("copilot quoted ' path");
+    let (temp, _temp_dir) = unique_temp_dir("copilot quoted ' path");
     install_isolated(&temp);
     std::fs::create_dir_all(temp.join("home")).unwrap();
     let copilot_home = temp.join("copilot-home");
@@ -3389,12 +3379,11 @@ fn copilot_generated_commands_are_silent_and_telemetry_errors_exit_zero() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()["state"],
         "missing"
     );
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn antigravity_controlled_exits_return_neutral_json() {
-    let temp = unique_temp_dir("antigravity-neutral");
+    let (temp, _temp_dir) = unique_temp_dir("antigravity-neutral");
     for (event, expected) in [
         ("Stop", "{\"decision\":\"allow\"}\n"),
         ("SessionStart", "{}\n"),
@@ -3436,12 +3425,11 @@ fn antigravity_controlled_exits_return_neutral_json() {
         .unwrap();
     assert!(output.status.success());
     assert_eq!(output.stdout, b"{\"decision\":\"allow\"}\n");
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn cursor_generated_commands_and_handled_failures_return_neutral_json() {
-    let temp = unique_temp_dir("cursor quoted ' path");
+    let (temp, _temp_dir) = unique_temp_dir("cursor quoted ' path");
     install_isolated(&temp);
     hooklinesinker_isolated(&temp)
         .args(["hooks", "install", "--agent", "cursor"])
@@ -3491,7 +3479,6 @@ fn cursor_generated_commands_and_handled_failures_return_neutral_json() {
         .success();
     let remaining: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     assert_eq!(remaining, serde_json::json!({"version":1,"hooks":{}}));
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 fn cursor_owner_output(temp: &std::path::Path, script_body: &str) -> Value {
@@ -3523,7 +3510,7 @@ fn cursor_owner_output(temp: &std::path::Path, script_body: &str) -> Value {
 
 #[test]
 fn cursor_generated_command_records_the_live_owner_and_reports_malformed_json() {
-    let temp = unique_temp_dir("cursor owner ' path");
+    let (temp, _temp_dir) = unique_temp_dir("cursor owner ' path");
     install_isolated(&temp);
     hooklinesinker_isolated(&temp)
         .args(["hooks", "install", "--agent", "cursor"])
@@ -3576,12 +3563,11 @@ console.log(JSON.stringify({{pid:process.pid, valid, malformed, sessions:JSON.pa
                 .unwrap()
                 .contains("invalid native event JSON"))
     );
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn cursor_held_status_lock_keeps_valid_and_invalid_input_responses_within_the_host_timeout() {
-    let temp = unique_temp_dir("cursor-lock-deadline");
+    let (temp, _temp_dir) = unique_temp_dir("cursor-lock-deadline");
     install_isolated(&temp);
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -3621,7 +3607,6 @@ console.log(JSON.stringify({{...result, elapsed:Date.now()-started}}));
             .stdout(response);
     }
     drop(lock);
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 fn rfc3339(epoch_seconds: u64) -> String {
@@ -3729,7 +3714,7 @@ fn sweep_ledger(temp: &std::path::Path) {
 
 #[test]
 fn sessions_retain_keeps_live_roots_past_the_sweep_until_their_processes_exit() {
-    let temp = unique_temp_dir("sessions-retain-sweep");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-retain-sweep");
     let status_dir = private_state_dir(&temp).join("status");
     std::fs::create_dir_all(&status_dir).unwrap();
     let kept_codex = Sleeper::start();
@@ -3795,12 +3780,11 @@ fn sessions_retain_keeps_live_roots_past_the_sweep_until_their_processes_exit() 
         "{listed:?}"
     );
     assert!(!status_dir.join(format!("{kept_codex_id}.json")).exists());
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn sessions_retain_reports_a_refusal_in_the_json_envelope_and_exits_nonzero() {
-    let temp = unique_temp_dir("sessions-retain-missing");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-retain-missing");
     let binding_id = format!("{:064x}", 9);
 
     let output = hooklinesinker_isolated(&temp)
@@ -3818,7 +3802,6 @@ fn sessions_retain_reports_a_refusal_in_the_json_envelope_and_exits_nonzero() {
             .unwrap()
             .contains("no status record")
     );
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 fn setup_fake_tmux(temp: &std::path::Path) -> String {
@@ -3859,7 +3842,7 @@ fn seed_tmux_record(status_dir: &std::path::Path, sleeper: &Sleeper, socket_str:
 
 #[test]
 fn sessions_refresh_tmux_cli_contract_and_error_handling() {
-    let temp = unique_temp_dir("sessions-refresh-tmux-cli");
+    let (temp, _temp_dir) = unique_temp_dir("sessions-refresh-tmux-cli");
     let state_dir = private_state_dir(&temp);
     let status_dir = state_dir.join("status");
     std::fs::create_dir_all(&status_dir).unwrap();
@@ -3966,13 +3949,12 @@ fn sessions_refresh_tmux_cli_contract_and_error_handling() {
     assert_eq!(sessions["problems"], serde_json::json!([]));
 
     drop(sleeper);
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn ingest_and_reset_isolate_consumer_store_open_failures_as_sink_fanout() {
     for mode in ["ingest", "reset"] {
-        let temp = unique_temp_dir(&format!("consumer-store-open-{mode}"));
+        let (temp, _temp_dir) = unique_temp_dir(&format!("consumer-store-open-{mode}"));
         let state_dir = temp.join("hooklinesinker");
         std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::write(state_dir.join("consumers"), "not a directory").unwrap();
@@ -4035,14 +4017,12 @@ fn ingest_and_reset_isolate_consumer_store_open_failures_as_sink_fanout() {
                 .any(|c| c["name"] == "ingest_problems" && c["ok"] == true),
             "{mode}: ingest_problems should stay ok: {checks:?}"
         );
-
-        std::fs::remove_dir_all(temp).unwrap();
     }
 }
 
 #[test]
 fn uninstall_non_last_consumer_ignores_corrupt_declaration_and_invalid_agent_env() {
-    let temp = unique_temp_dir("uninstall-non-last-corrupt-decl");
+    let (temp, _temp_dir) = unique_temp_dir("uninstall-non-last-corrupt-decl");
     for consumer in ["alpha", "beta"] {
         let output = hooklinesinker_isolated(&temp)
             .args(["install", "--consumer", consumer])
@@ -4084,13 +4064,11 @@ fn uninstall_non_last_consumer_ignores_corrupt_declaration_and_invalid_agent_env
         .map(|c| c["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, vec!["beta"]);
-
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn uninstall_last_consumer_recovers_from_corrupt_declaration() {
-    let temp = unique_temp_dir("uninstall-last-corrupt-decl");
+    let (temp, _temp_dir) = unique_temp_dir("uninstall-last-corrupt-decl");
     install_isolated(&temp);
     let install_hooks = hooklinesinker_isolated(&temp)
         .args(["hooks", "install", "--agent", "claude"])
@@ -4125,13 +4103,11 @@ fn uninstall_last_consumer_recovers_from_corrupt_declaration() {
     )
     .unwrap();
     assert_eq!(hook_status["state"], "missing");
-
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[test]
 fn hooks_install_uninstall_and_last_consumer_uninstall_include_unsupported_reason() {
-    let temp = unique_temp_dir("hooks-unsupported-reason");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-unsupported-reason");
     install_isolated(&temp);
 
     let plugin = temp.join("home/.config/opencode/plugins/hooklinesinker-opencode.ts");
@@ -4172,8 +4148,6 @@ fn hooks_install_uninstall_and_last_consumer_uninstall_include_unsupported_reaso
         ),
         "stderr: {leftover_stderr}"
     );
-
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[cfg(unix)]
@@ -4181,7 +4155,7 @@ fn hooks_install_uninstall_and_last_consumer_uninstall_include_unsupported_reaso
 fn cli_symlinked_configs_accept_matching_readonly_install_and_refuse_dangling() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let temp = unique_temp_dir("hooks-symlinks-readonly");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-symlinks-readonly");
     install_isolated(&temp);
 
     for agent in ["claude", "pi"] {
@@ -4213,9 +4187,8 @@ fn cli_symlinked_configs_accept_matching_readonly_install_and_refuse_dangling() 
     for file in [&claude_source, &pi_source] {
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444)).unwrap();
     }
-    for dir in [claude_path.parent().unwrap(), pi_path.parent().unwrap()] {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-    }
+    let _readonly = [claude_path.parent().unwrap(), pi_path.parent().unwrap()]
+        .map(|dir| dir_permissions::DirectoryPermissions::set_mode(dir, 0o500));
 
     for (agent, source) in [("claude", &claude_source), ("pi", &pi_source)] {
         let status = hooklinesinker_isolated(&temp)
@@ -4276,14 +4249,6 @@ fn cli_symlinked_configs_accept_matching_readonly_install_and_refuse_dangling() 
             .is_symlink()
     );
     assert!(!kimi_missing.exists());
-
-    for dir in [claude_path.parent().unwrap(), pi_path.parent().unwrap()] {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    for file in [&claude_source, &pi_source] {
-        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[cfg(unix)]
@@ -4291,7 +4256,7 @@ fn cli_symlinked_configs_accept_matching_readonly_install_and_refuse_dangling() 
 fn cli_last_consumer_uninstall_reports_remaining_symlinked_hooks_and_cleans_regular_files() {
     use std::os::unix::fs::symlink;
 
-    let temp = unique_temp_dir("hooks-symlinks-last-consumer");
+    let (temp, _temp_dir) = unique_temp_dir("hooks-symlinks-last-consumer");
     install_isolated(&temp);
 
     for agent in ["claude", "pi"] {
@@ -4385,8 +4350,6 @@ fn cli_last_consumer_uninstall_reports_remaining_symlinked_hooks_and_cleans_regu
     let codex_after: Value = serde_json::from_slice(&std::fs::read(&codex_path).unwrap()).unwrap();
     assert_eq!(codex_after["unrelated"], Value::Bool(true));
     assert_eq!(codex_after["hooks"], serde_json::json!({}));
-
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[cfg(unix)]
@@ -4453,7 +4416,7 @@ fn assert_clean_ingest_health(temp: &std::path::Path) {
 #[cfg(unix)]
 #[test]
 fn slow_git_and_tmux_probes_still_commit_and_deliver_within_ingest_budget() {
-    let temp = unique_temp_dir("slow-probes-loopback");
+    let (temp, _temp_dir) = unique_temp_dir("slow-probes-loopback");
     let listener = install_loopback_sink(&temp);
     let probes = setup_slow_probes(&temp, "0.3");
     let work_dir = temp.join("repo");
@@ -4507,14 +4470,12 @@ fn slow_git_and_tmux_probes_still_commit_and_deliver_within_ingest_budget() {
     assert_eq!(record["session"]["id"], "slow-probe-session");
     assert_eq!(record["tmux"]["pane"], "%0");
     assert_clean_ingest_health(&temp);
-
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
 fn ignored_hooks_skip_all_git_and_tmux_probes_and_preserve_neutral_responses() {
-    let temp = unique_temp_dir("ignored-zero-probes");
+    let (temp, _temp_dir) = unique_temp_dir("ignored-zero-probes");
     install_isolated(&temp);
     let probes = setup_slow_probes(&temp, "0.3");
     let work_dir = temp.join("repo");
@@ -4610,14 +4571,12 @@ fn ignored_hooks_skip_all_git_and_tmux_probes_and_preserve_neutral_responses() {
     let record_count = std::fs::read_dir(&status_dir).map_or(0, Iterator::count);
     assert_eq!(record_count, 0);
     assert_clean_ingest_health(&temp);
-
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[cfg(unix)]
 #[test]
 fn delayed_stdin_past_probe_reserve_skips_probes_and_still_delivers_within_budget() {
-    let temp = unique_temp_dir("delayed-stdin-skip-probes");
+    let (temp, _temp_dir) = unique_temp_dir("delayed-stdin-skip-probes");
     let listener = install_loopback_sink(&temp);
     let probes = setup_slow_probes(&temp, "0.3");
     let work_dir = temp.join("repo");
@@ -4683,8 +4642,6 @@ fn delayed_stdin_past_probe_reserve_skips_probes_and_still_delivers_within_budge
     assert_eq!(record["session"]["id"], "delayed-stdin-session");
     assert_eq!(record["tmux"]["pane"], "%0");
     assert_clean_ingest_health(&temp);
-
-    std::fs::remove_dir_all(temp).unwrap();
 }
 
 #[cfg(unix)]
@@ -4769,7 +4726,7 @@ impl Drop for FakeCodexHost {
 #[cfg(unix)]
 #[test]
 fn sessions_json_reports_last_prompt_at_awaiting_user_and_omits_them_for_legacy_records() {
-    let temp = unique_temp_dir("prompt-and-awaiting-user");
+    let (temp, _temp_dir) = unique_temp_dir("prompt-and-awaiting-user");
     install_isolated(&temp);
 
     let status_dir = temp.join("hooklinesinker/status");
@@ -4876,6 +4833,4 @@ fn sessions_json_reports_last_prompt_at_awaiting_user_and_omits_them_for_legacy_
         .unwrap();
     assert!(reset.status.success());
     assert!(!prompt_times_path.exists());
-
-    std::fs::remove_dir_all(temp).unwrap();
 }

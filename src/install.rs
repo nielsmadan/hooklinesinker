@@ -1088,39 +1088,34 @@ mod tests {
     use super::*;
     use crate::hooks::{HookManager, HookRoots, HookState};
 
-    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-    fn temp_root(label: &str) -> PathBuf {
-        let id = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+    fn temp_root(fixture: &Path, label: &str) -> PathBuf {
+        tempfile::Builder::new()
+            .prefix(&format!("{label}-"))
+            .tempdir_in(fixture)
             .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "hooklinesinker-install-test-{label}-{}-{nanos}-{id}",
-            std::process::id()
-        ))
+            .keep()
+            .join("root")
     }
 
-    fn fake_binary(version: &str) -> PathBuf {
-        let path = temp_root(&format!("candidate-{version}")).join("hooklinesinker-src");
+    fn fake_binary(fixture: &Path, version: &str) -> PathBuf {
+        let path = temp_root(fixture, &format!("candidate-{version}")).join("hooklinesinker-src");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, format!("#!/bin/sh\n# candidate {version}\n")).unwrap();
         path
     }
 
-    fn candidate(version: &str, protocol_major: u16) -> Candidate {
+    fn candidate(fixture: &Path, version: &str, protocol_major: u16) -> Candidate {
         Candidate {
             version: SemVer::parse(version).unwrap(),
             protocol_major,
-            binary_path: fake_binary(version),
+            binary_path: fake_binary(fixture, version),
         }
     }
 
-    fn installation() -> Installer {
+    fn installation(fixture: &Path) -> Installer {
         Installer::open(InstallRoots {
-            data: temp_root("installer"),
-            state: temp_root("installer-state"),
+            data: temp_root(fixture, "installer"),
+            state: temp_root(fixture, "installer-state"),
         })
         .unwrap()
     }
@@ -1137,16 +1132,16 @@ mod tests {
         }
     }
 
-    fn installation_with_active(version: &str, protocol_major: u16) -> Installer {
-        let install = installation();
+    fn installation_with_active(fixture: &Path, version: &str, protocol_major: u16) -> Installer {
+        let install = installation(fixture);
         install
-            .install_candidate(&candidate(version, protocol_major))
+            .install_candidate(&candidate(fixture, version, protocol_major))
             .unwrap();
         install
     }
 
-    fn hook_manager_for(install: &Installer) -> HookManager {
-        hook_manager_in(&temp_root("hooks-for-uninstall"), install)
+    fn hook_manager_for(fixture: &Path, install: &Installer) -> HookManager {
+        hook_manager_in(&temp_root(fixture, "hooks-for-uninstall"), install)
     }
 
     fn hook_manager_in(base: &Path, install: &Installer) -> HookManager {
@@ -1168,23 +1163,24 @@ mod tests {
         .with_prior_executables(executables.prior)
     }
 
-    fn deployed_binary(version: &str, protocol: u16) -> PathBuf {
-        deployed_binary_named("hooklinesinker", version, protocol)
+    fn deployed_binary(fixture: &Path, version: &str, protocol: u16) -> PathBuf {
+        deployed_binary_named(fixture, "hooklinesinker", version, protocol)
     }
 
-    fn deployed_binary_named(name: &str, version: &str, protocol: u16) -> PathBuf {
+    fn deployed_binary_named(fixture: &Path, name: &str, version: &str, protocol: u16) -> PathBuf {
         deployed_script_named(
+            fixture,
             name,
             &format!("echo '{{\"protocol\":{protocol},\"version\":\"{version}\"}}'"),
         )
     }
 
-    fn deployed_script(body: &str) -> PathBuf {
-        deployed_script_named("hooklinesinker", body)
+    fn deployed_script(fixture: &Path, body: &str) -> PathBuf {
+        deployed_script_named(fixture, "hooklinesinker", body)
     }
 
-    fn deployed_script_named(name: &str, body: &str) -> PathBuf {
-        let path = temp_root("deployed").join("opt/bin").join(name);
+    fn deployed_script_named(fixture: &Path, name: &str, body: &str) -> PathBuf {
+        let path = temp_root(fixture, "deployed").join("opt/bin").join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         set_mode(&path, 0o755);
@@ -1199,9 +1195,9 @@ mod tests {
         }
     }
 
-    fn declare(install: &Installer, path: &Path) -> io::Result<InstalledVersion> {
+    fn declare(fixture: &Path, install: &Installer, path: &Path) -> io::Result<InstalledVersion> {
         install.select_executable_locked(
-            &candidate("0.1.0", 1),
+            &candidate(fixture, "0.1.0", 1),
             &ExecutableChoice::Declare(path.to_path_buf()),
             None,
         )
@@ -1209,7 +1205,9 @@ mod tests {
 
     #[test]
     fn without_a_declaration_the_private_copy_is_active() {
-        let install = installation_with_active("0.2.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.2.0", 1);
         assert_eq!(
             install.active_executable().unwrap(),
             ActiveExecutable {
@@ -1221,11 +1219,13 @@ mod tests {
 
     #[test]
     fn a_declared_executable_becomes_active_without_a_private_copy() {
-        let install = installation();
-        let deployed = deployed_binary("1.6.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let deployed = deployed_binary(fixture, "1.6.0", 1);
         let owner_uid = metadata_uid(&fs::metadata(&deployed).unwrap());
 
-        let installed = declare(&install, &deployed).unwrap();
+        let installed = declare(fixture, &install, &deployed).unwrap();
 
         assert_eq!(installed.executable, deployed);
         assert_eq!(installed.active_version, "1.6.0");
@@ -1250,12 +1250,18 @@ mod tests {
 
     #[test]
     fn a_later_install_keeps_the_declared_executable() {
-        let install = installation();
-        let deployed = deployed_binary("1.6.0", 1);
-        declare(&install, &deployed).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let deployed = deployed_binary(fixture, "1.6.0", 1);
+        declare(fixture, &install, &deployed).unwrap();
 
         let installed = install
-            .select_executable_locked(&candidate("9.0.0", 1), &ExecutableChoice::Keep, None)
+            .select_executable_locked(
+                &candidate(fixture, "9.0.0", 1),
+                &ExecutableChoice::Keep,
+                None,
+            )
             .unwrap();
 
         assert_eq!(installed.executable, deployed);
@@ -1265,11 +1271,17 @@ mod tests {
 
     #[test]
     fn choosing_the_private_copy_drops_the_declaration() {
-        let install = installation();
-        declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        declare(fixture, &install, &deployed_binary(fixture, "1.6.0", 1)).unwrap();
 
         let installed = install
-            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private, None)
+            .select_executable_locked(
+                &candidate(fixture, "0.3.0", 1),
+                &ExecutableChoice::Private,
+                None,
+            )
             .unwrap();
 
         assert_eq!(installed.active_version, "0.3.0");
@@ -1284,14 +1296,16 @@ mod tests {
 
     #[test]
     fn an_incompatible_or_unusable_executable_is_not_declared() {
-        let install = installation();
-        let incompatible = deployed_binary("2.0.0", 2);
-        let missing = temp_root("missing").join("hooklinesinker");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let incompatible = deployed_binary(fixture, "2.0.0", 2);
+        let missing = temp_root(fixture, "missing").join("hooklinesinker");
 
         let refused = [
-            declare(&install, &incompatible).unwrap_err(),
-            declare(&install, &missing).unwrap_err(),
-            declare(&install, Path::new("relative/hooklinesinker")).unwrap_err(),
+            declare(fixture, &install, &incompatible).unwrap_err(),
+            declare(fixture, &install, &missing).unwrap_err(),
+            declare(fixture, &install, Path::new("relative/hooklinesinker")).unwrap_err(),
         ];
 
         assert!(refused[0].to_string().contains("speaks protocol 2"));
@@ -1305,28 +1319,36 @@ mod tests {
 
     #[test]
     fn a_declared_executable_that_disappears_fails_the_active_version() {
-        let install = installation();
-        let deployed = deployed_binary("1.6.0", 1);
-        declare(&install, &deployed).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let deployed = deployed_binary(fixture, "1.6.0", 1);
+        declare(fixture, &install, &deployed).unwrap();
         fs::remove_file(&deployed).unwrap();
 
         let error = install.active_version_summary().unwrap_err();
 
         assert!(error.to_string().contains("not usable"), "{error}");
         let refused = install
-            .select_executable_locked(&candidate("9.0.0", 1), &ExecutableChoice::Keep, None)
+            .select_executable_locked(
+                &candidate(fixture, "9.0.0", 1),
+                &ExecutableChoice::Keep,
+                None,
+            )
             .unwrap_err();
         assert!(refused.to_string().contains("not usable"), "{refused}");
     }
 
     #[test]
     fn hooks_pointing_at_the_declared_executable_are_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
         for agent in [Agent::Claude, Agent::Kimi] {
-            let install = installation();
-            let deployed = deployed_binary("1.6.0", 1);
-            let base = temp_root("hooks-declared");
+            let install = installation(fixture);
+            let deployed = deployed_binary(fixture, "1.6.0", 1);
+            let base = temp_root(fixture, "hooks-declared");
             hook_manager_in(&base, &install).install(agent).unwrap();
-            declare(&install, &deployed).unwrap();
+            declare(fixture, &install, &deployed).unwrap();
             let hooks = hook_manager_in(&base, &install);
 
             let before = hooks.status(agent).unwrap();
@@ -1351,14 +1373,20 @@ mod tests {
 
     #[test]
     fn switching_back_to_the_private_copy_leaves_one_kimi_hook_per_event() {
-        let install = installation_with_active("0.2.0", 1);
-        let base = temp_root("hooks-kimi-switch");
-        declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.2.0", 1);
+        let base = temp_root(fixture, "hooks-kimi-switch");
+        declare(fixture, &install, &deployed_binary(fixture, "1.6.0", 1)).unwrap();
         hook_manager_in(&base, &install)
             .install(Agent::Kimi)
             .unwrap();
         install
-            .select_executable_locked(&candidate("0.2.0", 1), &ExecutableChoice::Private, None)
+            .select_executable_locked(
+                &candidate(fixture, "0.2.0", 1),
+                &ExecutableChoice::Private,
+                None,
+            )
             .unwrap();
         let hooks = hook_manager_in(&base, &install);
 
@@ -1375,15 +1403,20 @@ mod tests {
 
     #[test]
     fn a_broken_declared_binary_names_why_it_is_unusable() {
-        let not_executable = deployed_binary("1.6.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let not_executable = deployed_binary(fixture, "1.6.0", 1);
         set_mode(&not_executable, 0o644);
         let cases = [
             (not_executable, "missing or not an executable file"),
-            (deployed_script("exit 3"), "exited with"),
-            (deployed_script("echo nope"), "printed no version envelope"),
+            (deployed_script(fixture, "exit 3"), "exited with"),
+            (
+                deployed_script(fixture, "echo nope"),
+                "printed no version envelope",
+            ),
         ];
         for (path, cause) in cases {
-            let error = declare(&installation(), &path).unwrap_err();
+            let error = declare(fixture, &installation(fixture), &path).unwrap_err();
             assert!(error.to_string().contains("not usable"), "{error}");
             assert!(error.to_string().contains(cause), "{error}");
         }
@@ -1391,9 +1424,13 @@ mod tests {
 
     #[test]
     fn the_probe_gives_up_at_its_deadline_even_when_a_child_keeps_stdout_open() {
-        let hung = deployed_script("sleep 5");
-        let lingering =
-            deployed_script("(sleep 5) &\necho '{\"protocol\":1,\"version\":\"1.6.0\"}'");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let hung = deployed_script(fixture, "sleep 5");
+        let lingering = deployed_script(
+            fixture,
+            "(sleep 5) &\necho '{\"protocol\":1,\"version\":\"1.6.0\"}'",
+        );
         for path in [hung, lingering] {
             let started = Instant::now();
             let error = probe_declared_within(&path, None, Duration::from_millis(300)).unwrap_err();
@@ -1405,7 +1442,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_probe_retries_a_busy_executable_within_its_deadline() {
-        let binary = deployed_binary("1.6.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let binary = deployed_binary(fixture, "1.6.0", 1);
         let writer = fs::OpenOptions::new().write(true).open(&binary).unwrap();
         let timeout = Duration::from_millis(100);
         let started = Instant::now();
@@ -1437,12 +1476,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_declared_binary_others_can_replace_is_refused() {
-        let deployed = deployed_binary("1.6.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let deployed = deployed_binary(fixture, "1.6.0", 1);
         let bin_dir = deployed.parent().unwrap().to_path_buf();
         set_mode(&bin_dir, 0o775);
-        let install = installation();
+        let install = installation(fixture);
 
-        let error = declare(&install, &deployed).unwrap_err();
+        let error = declare(fixture, &install, &deployed).unwrap_err();
 
         assert!(
             error.to_string().contains("writable by other users"),
@@ -1454,7 +1495,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn multi_hop_symlink_through_writable_directory_is_refused() {
-        let base = temp_root("multihop-writable");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let base = temp_root(fixture, "multihop-writable");
         let safe_dir = base.join("safe");
         let writable_dir = base.join("writable");
         fs::create_dir_all(&safe_dir).unwrap();
@@ -1462,14 +1505,14 @@ mod tests {
         set_mode(&safe_dir, 0o755);
         set_mode(&writable_dir, 0o777);
 
-        let target = deployed_binary("1.6.0", 1);
+        let target = deployed_binary(fixture, "1.6.0", 1);
         let hop_b = writable_dir.join("hop-b");
         let hop_a = safe_dir.join("hop-a");
         symlink(&target, &hop_b).unwrap();
         symlink(&hop_b, &hop_a).unwrap();
 
-        let install = installation();
-        let error = declare(&install, &hop_a).unwrap_err();
+        let install = installation(fixture);
+        let error = declare(fixture, &install, &hop_a).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(
             error.to_string().contains("writable by other users"),
@@ -1484,14 +1527,16 @@ mod tests {
 
         // Tightening the intermediate directory lets the clean multi-hop chain succeed.
         set_mode(&writable_dir, 0o755);
-        let installed = declare(&install, &hop_a).unwrap();
+        let installed = declare(fixture, &install, &hop_a).unwrap();
         assert_eq!(installed.executable, hop_a);
     }
 
     #[cfg(unix)]
     #[test]
     fn the_recorded_owner_matches_the_resolved_symlink_target() {
-        let base = temp_root("symlink-owner");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let base = temp_root(fixture, "symlink-owner");
         fs::create_dir_all(&base).unwrap();
         let link = base.join("hooklinesinker");
         let target = Path::new("/bin/sh");
@@ -1504,7 +1549,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn foreign_uid_entries_in_sticky_directory_are_rejected() {
-        let base = temp_root("sticky-foreign-uid");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let base = temp_root(fixture, "sticky-foreign-uid");
         let sticky_dir = base.join("sticky");
         fs::create_dir_all(&sticky_dir).unwrap();
         set_mode(&sticky_dir, 0o1777);
@@ -1532,7 +1579,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn symlink_loop_is_bounded_and_rejected() {
-        let base = temp_root("symlink-loop");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let base = temp_root(fixture, "symlink-loop");
         fs::create_dir_all(&base).unwrap();
         let a = base.join("a");
         let b = base.join("b");
@@ -1546,8 +1595,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_declaration_others_can_write_is_not_followed() {
-        let install = installation();
-        declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        declare(fixture, &install, &deployed_binary(fixture, "1.6.0", 1)).unwrap();
         set_mode(&install.declaration_path, 0o622);
 
         let error = install.active_executable().unwrap_err();
@@ -1558,17 +1609,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn declaring_under_a_writable_state_ancestor_is_refused_without_writing_declaration() {
-        let state_parent = temp_root("writable-state-parent").join("state-parent");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let state_parent = temp_root(fixture, "writable-state-parent").join("state-parent");
         fs::create_dir_all(&state_parent).unwrap();
         set_mode(&state_parent, 0o775);
         let install = Installer::open(InstallRoots {
-            data: temp_root("writable-state-data"),
+            data: temp_root(fixture, "writable-state-data"),
             state: state_parent.join("hooklinesinker"),
         })
         .unwrap();
-        let deployed = deployed_binary("1.6.0", 1);
+        let deployed = deployed_binary(fixture, "1.6.0", 1);
 
-        let error = declare(&install, &deployed).unwrap_err();
+        let error = declare(fixture, &install, &deployed).unwrap_err();
 
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(
@@ -1589,21 +1642,25 @@ mod tests {
 
     #[test]
     fn a_refused_declaration_keeps_the_earlier_one() {
-        let install = installation();
-        let first = deployed_binary("1.6.0", 1);
-        declare(&install, &first).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let first = deployed_binary(fixture, "1.6.0", 1);
+        declare(fixture, &install, &first).unwrap();
 
-        declare(&install, &deployed_binary("2.0.0", 2)).unwrap_err();
+        declare(fixture, &install, &deployed_binary(fixture, "2.0.0", 2)).unwrap_err();
 
         assert_eq!(install.active_executable().unwrap().path, first);
     }
 
     #[test]
     fn declaring_an_executable_refuses_an_existing_incompatible_private_installation() {
-        let install = installation_with_active("2.0.0", 2);
-        let compatible = deployed_binary("1.6.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "2.0.0", 2);
+        let compatible = deployed_binary(fixture, "1.6.0", 1);
 
-        let error = declare(&install, &compatible).unwrap_err();
+        let error = declare(fixture, &install, &compatible).unwrap_err();
 
         assert!(
             error
@@ -1631,20 +1688,27 @@ mod tests {
 
     #[test]
     fn declaring_or_switching_to_private_refuses_an_existing_incompatible_declaration() {
-        let install = installation();
-        let proto2 = deployed_binary("2.0.0", 2);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let proto2 = deployed_binary(fixture, "2.0.0", 2);
         let owner_uid = metadata_uid(&fs::metadata(&proto2).unwrap());
         install
             .select_executable_locked(
-                &candidate("2.0.0", 2),
+                &candidate(fixture, "2.0.0", 2),
                 &ExecutableChoice::Declare(proto2.clone()),
                 None,
             )
             .unwrap();
 
-        let declare_err = declare(&install, &deployed_binary("1.6.0", 1)).unwrap_err();
+        let declare_err =
+            declare(fixture, &install, &deployed_binary(fixture, "1.6.0", 1)).unwrap_err();
         let private_err = install
-            .select_executable_locked(&candidate("1.6.0", 1), &ExecutableChoice::Private, None)
+            .select_executable_locked(
+                &candidate(fixture, "1.6.0", 1),
+                &ExecutableChoice::Private,
+                None,
+            )
             .unwrap_err();
 
         assert!(
@@ -1671,9 +1735,11 @@ mod tests {
 
     #[test]
     fn inactive_private_copy_is_not_mistaken_for_the_declared_executable() {
-        let install = installation_with_active("2.0.0", 2);
-        let first = deployed_binary("1.6.0", 1);
-        let second = deployed_binary("1.7.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "2.0.0", 2);
+        let first = deployed_binary(fixture, "1.6.0", 1);
+        let second = deployed_binary(fixture, "1.7.0", 1);
         fs::create_dir_all(install.declaration_path.parent().unwrap()).unwrap();
         write_json_private(
             &install.declaration_path,
@@ -1683,7 +1749,8 @@ mod tests {
             },
         )
         .unwrap();
-        let consumers = ConsumerStore::open(temp_root("consumers-inactive-private")).unwrap();
+        let consumers =
+            ConsumerStore::open(temp_root(fixture, "consumers-inactive-private")).unwrap();
         consumers
             .register(&Consumer {
                 name: "rollout".into(),
@@ -1695,7 +1762,7 @@ mod tests {
 
         let installed = install
             .select_executable_locked(
-                &candidate("1.7.0", 1),
+                &candidate(fixture, "1.7.0", 1),
                 &ExecutableChoice::Declare(second.clone()),
                 Some(&consumers),
             )
@@ -1706,7 +1773,7 @@ mod tests {
 
         let private = install
             .select_executable_locked(
-                &candidate("1.7.0", 1),
+                &candidate(fixture, "1.7.0", 1),
                 &ExecutableChoice::Private,
                 Some(&consumers),
             )
@@ -1729,9 +1796,11 @@ mod tests {
 
     #[test]
     fn compatible_declaration_repairs_missing_broken_and_repointed_declarations() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
         for mode in ["missing", "broken", "repointed"] {
-            let install = installation();
-            let state_root = temp_root(&format!("repair-{mode}"));
+            let install = installation(fixture);
+            let state_root = temp_root(fixture, &format!("repair-{mode}"));
             let consumers = ConsumerStore::open(&state_root).unwrap();
             let consumer = Consumer {
                 name: "rollout".into(),
@@ -1739,7 +1808,7 @@ mod tests {
                 capabilities: vec![Capability::Status],
                 sink: None,
             };
-            let initial = deployed_binary("1.6.0", 1);
+            let initial = deployed_binary(fixture, "1.6.0", 1);
             install
                 .install_current(
                     &consumers,
@@ -1765,7 +1834,7 @@ mod tests {
                 _ => unreachable!(),
             }
 
-            let replacement = deployed_binary("1.8.0", 1);
+            let replacement = deployed_binary(fixture, "1.8.0", 1);
             let repaired = install
                 .install_current(
                     &consumers,
@@ -1785,8 +1854,10 @@ mod tests {
 
     #[test]
     fn registered_incompatible_consumer_blocks_declaration_and_private_switch() {
-        let install = installation();
-        let state_root = temp_root("consumers-proto2-block");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let state_root = temp_root(fixture, "consumers-proto2-block");
         let consumers = ConsumerStore::open(&state_root).unwrap();
         let proto2_consumer = state_root.join("consumers/proto2.json");
         fs::write(
@@ -1800,7 +1871,7 @@ mod tests {
             capabilities: vec![Capability::Status],
             sink: None,
         };
-        let compatible = deployed_binary("1.8.0", 1);
+        let compatible = deployed_binary(fixture, "1.8.0", 1);
 
         let declare_err = install
             .install_current(
@@ -1833,11 +1904,13 @@ mod tests {
 
     #[test]
     fn removing_one_of_two_consumers_keeps_the_declaration() {
-        let install = installation();
-        let deployed = deployed_binary("1.6.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let deployed = deployed_binary(fixture, "1.6.0", 1);
         let owner_uid = metadata_uid(&fs::metadata(&deployed).unwrap());
-        declare(&install, &deployed).unwrap();
-        let consumers = ConsumerStore::open(temp_root("consumers-declared-two")).unwrap();
+        declare(fixture, &install, &deployed).unwrap();
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-declared-two")).unwrap();
         for name in ["rollout", "ringleader"] {
             consumers
                 .register(&Consumer {
@@ -1850,7 +1923,7 @@ mod tests {
         }
 
         install
-            .uninstall_consumer(&consumers, &hook_manager_for(&install), "rollout")
+            .uninstall_consumer(&consumers, &hook_manager_for(fixture, &install), "rollout")
             .unwrap();
 
         assert_eq!(
@@ -1864,9 +1937,11 @@ mod tests {
 
     #[test]
     fn last_consumer_uninstall_drops_the_declaration() {
-        let install = installation();
-        declare(&install, &deployed_binary("1.6.0", 1)).unwrap();
-        let consumers = ConsumerStore::open(temp_root("consumers-declared")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        declare(fixture, &install, &deployed_binary(fixture, "1.6.0", 1)).unwrap();
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-declared")).unwrap();
         consumers
             .register(&Consumer {
                 name: "rollout".into(),
@@ -1875,7 +1950,7 @@ mod tests {
                 sink: None,
             })
             .unwrap();
-        let hooks = hook_manager_for(&install);
+        let hooks = hook_manager_for(fixture, &install);
 
         install
             .uninstall_consumer(&consumers, &hooks, "rollout")
@@ -1889,16 +1964,18 @@ mod tests {
 
     #[test]
     fn switching_declared_executables_across_backends_and_staggered_refreshes() {
-        let install = installation();
-        let base = temp_root("hooks-declared-staggered");
-        let first = deployed_binary_named("hls-alpha", "1.6.0", 1);
-        let second = deployed_binary_named("hls-beta", "1.7.0", 1);
-        let third = deployed_binary_named("hls-gamma", "1.8.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let base = temp_root(fixture, "hooks-declared-staggered");
+        let first = deployed_binary_named(fixture, "hls-alpha", "1.6.0", 1);
+        let second = deployed_binary_named(fixture, "hls-beta", "1.7.0", 1);
+        let third = deployed_binary_named(fixture, "hls-gamma", "1.8.0", 1);
 
         let wave_one = [Agent::Claude, Agent::Cursor, Agent::Kimi];
         let wave_two = [Agent::Droid, Agent::Copilot, Agent::Antigravity];
 
-        declare(&install, &first).unwrap();
+        declare(fixture, &install, &first).unwrap();
         for agent in wave_one {
             assert_eq!(
                 hook_manager_in(&base, &install)
@@ -1910,7 +1987,7 @@ mod tests {
             );
         }
 
-        declare(&install, &second).unwrap();
+        declare(fixture, &install, &second).unwrap();
         for agent in wave_two {
             assert_eq!(
                 hook_manager_in(&base, &install)
@@ -1922,7 +1999,7 @@ mod tests {
             );
         }
 
-        declare(&install, &third).unwrap();
+        declare(fixture, &install, &third).unwrap();
         fs::remove_file(&first).unwrap();
         fs::remove_file(&second).unwrap();
 
@@ -1945,16 +2022,22 @@ mod tests {
 
     #[test]
     fn returning_to_private_removes_declaration_for_older_readers_while_keeping_history() {
-        let install = installation();
-        let base = temp_root("hooks-return-private");
-        let deployed = deployed_binary_named("hls-alpha", "1.6.0", 1);
-        declare(&install, &deployed).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let base = temp_root(fixture, "hooks-return-private");
+        let deployed = deployed_binary_named(fixture, "hls-alpha", "1.6.0", 1);
+        declare(fixture, &install, &deployed).unwrap();
         hook_manager_in(&base, &install)
             .install(Agent::Claude)
             .unwrap();
 
         install
-            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private, None)
+            .select_executable_locked(
+                &candidate(fixture, "0.3.0", 1),
+                &ExecutableChoice::Private,
+                None,
+            )
             .unwrap();
 
         assert!(
@@ -1984,11 +2067,13 @@ mod tests {
 
     #[test]
     fn last_consumer_uninstall_removes_prior_and_active_declared_hooks_and_clears_history() {
-        let install = installation();
-        let base = temp_root("hooks-last-consumer-prior");
-        let first = deployed_binary_named("hls-alpha", "1.6.0", 1);
-        let second = deployed_binary_named("hls-beta", "1.7.0", 1);
-        let consumers = ConsumerStore::open(temp_root("consumers-last-prior")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let base = temp_root(fixture, "hooks-last-consumer-prior");
+        let first = deployed_binary_named(fixture, "hls-alpha", "1.6.0", 1);
+        let second = deployed_binary_named(fixture, "hls-beta", "1.7.0", 1);
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-last-prior")).unwrap();
         consumers
             .register(&Consumer {
                 name: "rollout".into(),
@@ -1998,7 +2083,7 @@ mod tests {
             })
             .unwrap();
 
-        declare(&install, &first).unwrap();
+        declare(fixture, &install, &first).unwrap();
         let claude_path = base.join("claude/settings.json");
         fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
         let foreign_same_basename = serde_json::json!({
@@ -2017,7 +2102,7 @@ mod tests {
             .install(Agent::Claude)
             .unwrap();
 
-        declare(&install, &second).unwrap();
+        declare(fixture, &install, &second).unwrap();
         hook_manager_in(&base, &install)
             .install(Agent::Kimi)
             .unwrap();
@@ -2047,11 +2132,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_writable_or_relative_history_file_is_refused() {
-        let install = installation();
-        let first = deployed_binary_named("hls-alpha", "1.6.0", 1);
-        let second = deployed_binary_named("hls-beta", "1.7.0", 1);
-        declare(&install, &first).unwrap();
-        declare(&install, &second).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let first = deployed_binary_named(fixture, "hls-alpha", "1.6.0", 1);
+        let second = deployed_binary_named(fixture, "hls-beta", "1.7.0", 1);
+        declare(fixture, &install, &first).unwrap();
+        declare(fixture, &install, &second).unwrap();
         set_mode(&install.history_path, 0o622);
 
         let err = install.hook_executables().unwrap_err();
@@ -2065,12 +2152,14 @@ mod tests {
 
     #[test]
     fn unreadable_declaration_still_recovers_on_return_to_private_or_explicit_declare() {
-        let install = installation();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
         fs::create_dir_all(install.declaration_path.parent().unwrap()).unwrap();
         fs::write(&install.declaration_path, "{").unwrap();
 
-        let deployed = deployed_binary_named("hls-recovered", "1.6.0", 1);
-        let declared = declare(&install, &deployed).unwrap();
+        let deployed = deployed_binary_named(fixture, "hls-recovered", "1.6.0", 1);
+        let declared = declare(fixture, &install, &deployed).unwrap();
         assert_eq!(declared.executable, deployed);
         assert_eq!(install.active_executable().unwrap().path, deployed);
         assert_eq!(
@@ -2080,7 +2169,11 @@ mod tests {
 
         fs::write(&install.declaration_path, "{").unwrap();
         let installed = install
-            .select_executable_locked(&candidate("0.3.0", 1), &ExecutableChoice::Private, None)
+            .select_executable_locked(
+                &candidate(fixture, "0.3.0", 1),
+                &ExecutableChoice::Private,
+                None,
+            )
             .unwrap();
 
         assert_eq!(installed.active_version, "0.3.0");
@@ -2089,8 +2182,12 @@ mod tests {
 
     #[test]
     fn missing_install_activates_the_candidate() {
-        let install = installation();
-        let result = install.install_candidate(&candidate("0.1.0", 1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let result = install
+            .install_candidate(&candidate(fixture, "0.1.0", 1))
+            .unwrap();
         assert_eq!(result.active_version, "0.1.0");
         assert_eq!(result.protocol_major, 1);
         assert!(install.private_binary_path().exists());
@@ -2098,22 +2195,32 @@ mod tests {
 
     #[test]
     fn installing_the_same_version_again_is_a_no_op() {
-        let install = installation_with_active("0.2.0", 1);
-        let result = install.install_candidate(&candidate("0.2.0", 1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.2.0", 1);
+        let result = install
+            .install_candidate(&candidate(fixture, "0.2.0", 1))
+            .unwrap();
         assert_eq!(result.active_version, "0.2.0");
     }
 
     #[test]
     fn older_bundled_binary_never_downgrades_compatible_active_version() {
-        let install = installation_with_active("0.2.0", 1);
-        let result = install.install_candidate(&candidate("0.1.0", 1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.2.0", 1);
+        let result = install
+            .install_candidate(&candidate(fixture, "0.1.0", 1))
+            .unwrap();
         assert_eq!(result.active_version, "0.2.0");
     }
 
     #[test]
     fn a_damaged_active_binary_is_repaired_from_the_candidate() {
-        let install = installation_with_active("0.2.0", 1);
-        let candidate = candidate("0.1.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.2.0", 1);
+        let candidate = candidate(fixture, "0.1.0", 1);
         let active_target = install.versions_dir().join("0.2.0").join("hooklinesinker");
         fs::remove_file(&active_target).unwrap();
 
@@ -2127,15 +2234,17 @@ mod tests {
 
     #[test]
     fn missing_version_dir_or_protocol_marker_is_repaired_from_the_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
         for remove_whole_dir in [true, false] {
-            let install = installation_with_active("0.2.0", 1);
+            let install = installation_with_active(fixture, "0.2.0", 1);
             let version_dir = install.versions_dir().join("0.2.0");
             if remove_whole_dir {
                 fs::remove_dir_all(&version_dir).unwrap();
             } else {
                 fs::remove_file(version_dir.join("protocol")).unwrap();
             }
-            let replacement = candidate("0.1.0", 1);
+            let replacement = candidate(fixture, "0.1.0", 1);
 
             let result = install
                 .select_executable_locked(&replacement, &ExecutableChoice::Keep, None)
@@ -2150,12 +2259,14 @@ mod tests {
 
     #[test]
     fn missing_active_binary_still_rejects_incompatible_protocol_major() {
-        let install = installation_with_active("0.2.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.2.0", 1);
         let active_target = install.versions_dir().join("0.2.0").join("hooklinesinker");
         fs::remove_file(&active_target).unwrap();
 
         let error = install
-            .install_candidate(&candidate("0.3.0", 2))
+            .install_candidate(&candidate(fixture, "0.3.0", 2))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("incompatible"), "{error}");
@@ -2164,17 +2275,25 @@ mod tests {
 
     #[test]
     fn newer_compatible_candidate_replaces_the_active_version() {
-        let install = installation_with_active("0.2.0", 1);
-        let result = install.install_candidate(&candidate("0.3.0", 1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.2.0", 1);
+        let result = install
+            .install_candidate(&candidate(fixture, "0.3.0", 1))
+            .unwrap();
         assert_eq!(result.active_version, "0.3.0");
     }
 
     #[test]
     fn incompatible_protocol_major_is_rejected() {
-        let install = installation_with_active("0.2.0", 1);
-        let result = install.install_candidate(&candidate("0.3.0", 2));
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.2.0", 1);
+        let result = install.install_candidate(&candidate(fixture, "0.3.0", 2));
         assert!(result.is_err());
-        let active = install.install_candidate(&candidate("0.2.0", 1)).unwrap();
+        let active = install
+            .install_candidate(&candidate(fixture, "0.2.0", 1))
+            .unwrap();
         assert_eq!(active.active_version, "0.2.0");
     }
 
@@ -2182,7 +2301,10 @@ mod tests {
     fn copy_executable_and_fsync_replaces_atomically_and_leaves_no_temp_files() {
         use std::io::Read;
 
-        let dir = temp_root("atomic-copy");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+
+        let dir = temp_root(fixture, "atomic-copy");
         fs::create_dir_all(&dir).unwrap();
         let src1 = dir.join("src1");
         let src2 = dir.join("src2");
@@ -2233,7 +2355,9 @@ mod tests {
 
     #[test]
     fn activation_switches_a_relative_symlink_atomically() {
-        let install = installation_with_active("0.4.0", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.4.0", 1);
         let link_meta = fs::symlink_metadata(install.private_binary_path()).unwrap();
         assert!(link_meta.file_type().is_symlink());
         let target = fs::read_link(install.private_binary_path()).unwrap();
@@ -2246,7 +2370,9 @@ mod tests {
                 .join("hooklinesinker")
         );
 
-        install.install_candidate(&candidate("0.5.0", 1)).unwrap();
+        install
+            .install_candidate(&candidate(fixture, "0.5.0", 1))
+            .unwrap();
         let target = fs::read_link(install.private_binary_path()).unwrap();
         assert_eq!(
             target,
@@ -2267,8 +2393,10 @@ mod tests {
 
     #[test]
     fn install_current_registers_the_consumer_only_after_activation() {
-        let install = installation();
-        let consumers = ConsumerStore::open(temp_root("consumers-first")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-first")).unwrap();
         let consumer = Consumer {
             name: "juggler".to_string(),
             protocol: crate::protocol::PROTOCOL_VERSION,
@@ -2284,8 +2412,10 @@ mod tests {
 
     #[test]
     fn install_current_validates_the_consumer_before_activation() {
-        let install = installation();
-        let consumers = ConsumerStore::open(temp_root("consumers-invalid")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-invalid")).unwrap();
         let consumer = Consumer {
             name: "Invalid".to_string(),
             protocol: crate::protocol::PROTOCOL_VERSION,
@@ -2302,8 +2432,10 @@ mod tests {
 
     #[test]
     fn a_second_consumer_can_register_without_reactivating() {
-        let install = installation();
-        let consumers = ConsumerStore::open(temp_root("consumers-second")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation(fixture);
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-second")).unwrap();
         install
             .install_current(
                 &consumers,
@@ -2333,8 +2465,10 @@ mod tests {
 
     #[test]
     fn uninstalling_one_of_two_consumers_keeps_the_active_symlink() {
-        let install = installation_with_active("0.6.0", 1);
-        let consumers = ConsumerStore::open(temp_root("consumers-uninstall-one")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.6.0", 1);
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-uninstall-one")).unwrap();
         consumers
             .register(&Consumer {
                 name: "juggler".to_string(),
@@ -2351,7 +2485,7 @@ mod tests {
                 sink: None,
             })
             .unwrap();
-        let hooks = hook_manager_for(&install);
+        let hooks = hook_manager_for(fixture, &install);
 
         let outcome = install
             .uninstall_consumer(&consumers, &hooks, "juggler")
@@ -2362,8 +2496,10 @@ mod tests {
 
     #[test]
     fn uninstalling_the_last_consumer_removes_hooks_then_the_symlink_but_keeps_versions() {
-        let install = installation_with_active("0.7.0", 1);
-        let consumers = ConsumerStore::open(temp_root("consumers-last")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.7.0", 1);
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-last")).unwrap();
         consumers
             .register(&Consumer {
                 name: "juggler".to_string(),
@@ -2372,7 +2508,7 @@ mod tests {
                 sink: None,
             })
             .unwrap();
-        let hooks = hook_manager_for(&install);
+        let hooks = hook_manager_for(fixture, &install);
         hooks.install(Agent::Claude).unwrap();
 
         let outcome = install
@@ -2394,8 +2530,10 @@ mod tests {
 
     #[test]
     fn last_consumer_uninstall_removes_hooks_for_every_agent() {
-        let install = installation_with_active("0.7.0", 1);
-        let consumers = ConsumerStore::open(temp_root("consumers-all-hooks")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "0.7.0", 1);
+        let consumers = ConsumerStore::open(temp_root(fixture, "consumers-all-hooks")).unwrap();
         consumers
             .register(&Consumer {
                 name: "juggler".to_string(),
@@ -2404,7 +2542,7 @@ mod tests {
                 sink: None,
             })
             .unwrap();
-        let hooks = hook_manager_for(&install);
+        let hooks = hook_manager_for(fixture, &install);
         let agents = [
             Agent::Claude,
             Agent::Codex,
@@ -2430,9 +2568,11 @@ mod tests {
 
     #[test]
     fn damaged_remaining_registration_preserves_shared_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
         for unreadable in [false, true] {
-            let install = installation_with_active("0.7.0", 1);
-            let root = temp_root("damaged-consumer");
+            let install = installation_with_active(fixture, "0.7.0", 1);
+            let root = temp_root(fixture, "damaged-consumer");
             let consumers = ConsumerStore::open(root.clone()).unwrap();
             consumers
                 .register(&Consumer {
@@ -2448,7 +2588,7 @@ mod tests {
             } else {
                 fs::write(&remaining, "{").unwrap();
             }
-            let hooks = hook_manager_for(&install);
+            let hooks = hook_manager_for(fixture, &install);
             hooks.install(Agent::Claude).unwrap();
             let error = install
                 .uninstall_consumer(&consumers, &hooks, "one")
@@ -2474,9 +2614,12 @@ mod tests {
     fn waiting_installer_rechecks_the_version_after_acquiring_the_lock() {
         use std::sync::mpsc;
         use std::time::Duration;
-        let install = installation_with_active("1.0.2", 1);
-        let older = candidate("1.0.3", 1);
-        let newer = candidate("1.0.4", 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "1.0.2", 1);
+        let older = candidate(fixture, "1.0.3", 1);
+        let newer = candidate(fixture, "1.0.4", 1);
         let guard = install.lock().unwrap();
         let open = reopen(&install);
         let (started_tx, started_rx) = mpsc::channel();
@@ -2505,8 +2648,11 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let install = installation_with_active("1.0.2", 1);
-        let newer = candidate("1.0.3", 1);
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+
+        let install = installation_with_active(fixture, "1.0.2", 1);
+        let newer = candidate(fixture, "1.0.3", 1);
         let guard = install.lock().unwrap();
         let open = reopen(&install);
         let (started_tx, started_rx) = mpsc::channel();
@@ -2537,8 +2683,11 @@ mod tests {
     fn install_current_keeps_registration_inside_the_uninstall_transaction() {
         use std::time::{Duration, Instant};
 
-        let install = installation_with_active("0.0.1", crate::protocol::PROTOCOL_VERSION);
-        let state_root = temp_root("blocked-registration");
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+
+        let install = installation_with_active(fixture, "0.0.1", crate::protocol::PROTOCOL_VERSION);
+        let state_root = temp_root(fixture, "blocked-registration");
         let consumers = ConsumerStore::open(&state_root).unwrap();
         let existing = Consumer {
             name: "existing".into(),
@@ -2551,9 +2700,9 @@ mod tests {
             name: "registering".into(),
             ..existing
         };
-        let hooks = hook_manager_for(&install);
+        let hooks = hook_manager_for(fixture, &install);
         hooks.install(Agent::Claude).unwrap();
-        let upgrade = candidate("1.0.0", crate::protocol::PROTOCOL_VERSION);
+        let upgrade = candidate(fixture, "1.0.0", crate::protocol::PROTOCOL_VERSION);
         let expected_binary = fs::read(&upgrade.binary_path).unwrap();
         let registration_guard = LockGuard::acquire(&state_root.join("consumers.lock")).unwrap();
         let open = reopen(&install);
@@ -2620,8 +2769,11 @@ mod tests {
     fn uninstall_rechecks_consumers_after_acquiring_the_installation_lock() {
         use std::sync::mpsc;
         use std::time::Duration;
-        let install = installation_with_active("1.0.2", 1);
-        let state_root = temp_root("waiting-uninstall");
+
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path();
+        let install = installation_with_active(fixture, "1.0.2", 1);
+        let state_root = temp_root(fixture, "waiting-uninstall");
         let consumers = ConsumerStore::open(state_root.clone()).unwrap();
         consumers
             .register(&Consumer {
@@ -2631,7 +2783,7 @@ mod tests {
                 sink: None,
             })
             .unwrap();
-        let hooks = hook_manager_for(&install);
+        let hooks = hook_manager_for(fixture, &install);
         hooks.install(Agent::Claude).unwrap();
         let guard = install.lock().unwrap();
         let open = reopen(&install);

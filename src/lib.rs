@@ -30,3 +30,7 @@ mod integration_tests;
 #[cfg(test)]
 #[path = "../tests/lifecycle.rs"]
 mod lifecycle_tests;
+
+#[cfg(all(test, unix))]
+#[path = "../tests/dir_permissions.rs"]
+mod dir_permissions;

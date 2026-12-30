@@ -10,10 +10,8 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+use tempfile::TempDir;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -31,18 +29,11 @@ fn sink_server_script() -> PathBuf {
     repo_root().join("examples/sink-server/sink-server.mjs")
 }
 
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+fn unique_temp_dir(label: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("hooklinesinker-examples-{label}-"))
+        .tempdir()
         .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "hooklinesinker-examples-{label}-{}-{nanos}-{id}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 fn usable_node() -> bool {
@@ -58,13 +49,7 @@ fn usable_node() -> bool {
 }
 
 struct IsolatedHome {
-    root: PathBuf,
-}
-
-impl Drop for IsolatedHome {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.root);
-    }
+    root: TempDir,
 }
 
 struct ChildGuard(Option<Child>);
@@ -95,14 +80,14 @@ impl Drop for ChildGuard {
 impl IsolatedHome {
     fn new(label: &str) -> Self {
         let root = unique_temp_dir(label);
-        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.path().join("home")).unwrap();
         Self { root }
     }
 
     fn apply(&self, cmd: &mut Command) {
-        cmd.env("XDG_STATE_HOME", &self.root)
-            .env("XDG_DATA_HOME", self.root.join("data"))
-            .env("HOME", self.root.join("home"))
+        cmd.env("XDG_STATE_HOME", self.root.path())
+            .env("XDG_DATA_HOME", self.root.path().join("data"))
+            .env("HOME", self.root.path().join("home"))
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("OPENCODE_CONFIG_DIR")
@@ -245,9 +230,10 @@ fn example_files_exist_and_are_executable() {
 
 #[test]
 fn poll_sh_refuses_an_envelope_with_an_unsupported_protocol() {
-    let temp = unique_temp_dir("poll-protocol-refuse");
+    let fixture = unique_temp_dir("poll-protocol-refuse");
+    let temp = fixture.path();
     let stub = write_stub_bin(
-        &temp,
+        temp,
         "stub-hooklinesinker",
         r#"{"protocol":2,"sessions":[],"problems":[]}"#,
     );
@@ -271,9 +257,10 @@ fn poll_sh_refuses_an_envelope_with_an_unsupported_protocol() {
 
 #[test]
 fn poll_sh_surfaces_reported_problems() {
-    let temp = unique_temp_dir("poll-problems");
+    let fixture = unique_temp_dir("poll-problems");
+    let temp = fixture.path();
     let stub = write_stub_bin(
-        &temp,
+        temp,
         "stub-hooklinesinker",
         r#"{"protocol":1,"sessions":[],"problems":[{"observedAt":"2026-09-04T00:00:00Z","message":"disk full"}]}"#,
     );
@@ -290,11 +277,12 @@ fn poll_sh_surfaces_reported_problems() {
 
 #[test]
 fn poll_sh_falls_back_to_the_raw_envelope_without_jq() {
-    let temp = unique_temp_dir("poll-no-jq");
-    let narrow_path = narrow_path_without_jq(&temp);
+    let fixture = unique_temp_dir("poll-no-jq");
+    let temp = fixture.path();
+    let narrow_path = narrow_path_without_jq(temp);
 
     let stub = write_stub_bin(
-        &temp,
+        temp,
         "stub-hooklinesinker",
         r#"{"protocol":1,"sessions":[{"protocol":1,"bindingId":"abc123","agent":"qwen","session":{"id":"fallback-session","cwd":"/tmp/fallback"}}],"problems":[]}"#,
     );
@@ -316,7 +304,7 @@ fn poll_sh_falls_back_to_the_raw_envelope_without_jq() {
 
     // The protocol refusal must not depend on jq being present.
     let stub2 = write_stub_bin(
-        &temp,
+        temp,
         "stub-hooklinesinker",
         r#"{"protocol":2,"sessions":[],"problems":[]}"#,
     );
@@ -340,14 +328,14 @@ fn poll_and_sink_server_track_a_live_session_end_to_end() {
     }
 
     let home = IsolatedHome::new("live");
-    let agents_dir = home.root.join("agents");
+    let agents_dir = home.root.path().join("agents");
     std::fs::create_dir_all(&agents_dir).unwrap();
 
     let fixture = repo_root().join("tests/fixtures/claude-start.json");
     let claude_script = agents_dir.join("claude");
-    let ready1 = home.root.join("ready1");
-    let cont = home.root.join("continue");
-    let ready2 = home.root.join("ready2");
+    let ready1 = home.root.path().join("ready1");
+    let cont = home.root.path().join("continue");
+    let ready2 = home.root.path().join("ready2");
     std::fs::write(
         &claude_script,
         fake_claude_agent_script(&fixture, &ready1, &cont, &ready2),
@@ -374,7 +362,7 @@ fn poll_and_sink_server_track_a_live_session_end_to_end() {
     assert_poll_shows_live_session(&home);
 
     // The sink must hydrate the session created before it started.
-    let sink_log = home.root.join("sink.log");
+    let sink_log = home.root.path().join("sink.log");
     let mut sink_cmd = Command::new("node");
     sink_cmd.arg(sink_server_script());
     home.apply(&mut sink_cmd);
@@ -383,7 +371,7 @@ fn poll_and_sink_server_track_a_live_session_end_to_end() {
         .env("HOOKLINESINKER_CONSUMER", "examples-test-sink")
         .env("PORT", "0")
         .stdout(std::fs::File::create(&sink_log).unwrap())
-        .stderr(std::fs::File::create(home.root.join("sink.err")).unwrap());
+        .stderr(std::fs::File::create(home.root.path().join("sink.err")).unwrap());
     let mut sink = ChildGuard::new(sink_cmd.spawn().expect("failed to spawn sink-server.mjs"));
 
     assert!(
@@ -492,8 +480,8 @@ fn sink_server_registers_bracketed_ipv6_loopback_url() {
     }
 
     let home = IsolatedHome::new("sink-ipv6");
-    let sink_log = home.root.join("sink.log");
-    let sink_err = home.root.join("sink.err");
+    let sink_log = home.root.path().join("sink.log");
+    let sink_err = home.root.path().join("sink.err");
     let mut cmd = Command::new("node");
     cmd.arg(sink_server_script());
     home.apply(&mut cmd);
@@ -535,12 +523,12 @@ fn sink_server_handles_non_object_json_missing_binding_404_and_multichunk_413() 
 
     let home = IsolatedHome::new("sink-edge-bodies");
     let stub = write_stub_bin(
-        &home.root,
+        home.root.path(),
         "stub-hooklinesinker",
         r#"{"protocol":1,"sessions":[],"problems":[]}"#,
     );
-    let sink_log = home.root.join("sink.log");
-    let sink_err = home.root.join("sink.err");
+    let sink_log = home.root.path().join("sink.log");
+    let sink_err = home.root.path().join("sink.err");
     let mut cmd = Command::new("node");
     cmd.arg(sink_server_script());
     home.apply(&mut cmd);
@@ -646,11 +634,11 @@ fn sink_server_closes_cleanly_on_startup_error_and_rejects_bad_config() {
         );
     }
 
-    let failing_bin = home.root.join("fail-bin");
+    let failing_bin = home.root.path().join("fail-bin");
     std::fs::write(&failing_bin, "#!/bin/sh\necho 'install boom' >&2\nexit 1\n").unwrap();
     std::fs::set_permissions(&failing_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let sink_log = home.root.join("startup-fail.log");
+    let sink_log = home.root.path().join("startup-fail.log");
     let mut cmd = Command::new("node");
     cmd.arg(sink_server_script());
     home.apply(&mut cmd);

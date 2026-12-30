@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn cursor_hooks_preserve_foreign_policy_and_repair_owned_drift() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Cursor);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = serde_json::json!({"version":1,"custom":true,"hooks":{
@@ -301,12 +301,11 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         manager.uninstall(Agent::Cursor).unwrap();
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn cursor_handlers_with_a_null_loop_limit_stay_installed() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Cursor);
         manager.install(Agent::Cursor).unwrap();
         let mut rendered: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -326,12 +325,11 @@ mod tests {
             HookState::Installed
         );
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn unsupported_cursor_configs_are_left_untouched() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Cursor);
         manager.install(Agent::Cursor).unwrap();
         let mut override_config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -358,12 +356,11 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn direct_hooks_preserve_foreign_entries_and_reconcile_duplicates() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Copilot);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let foreign = serde_json::json!({"type":"command","bash":"echo foreign","timeoutSec":9});
@@ -414,12 +411,11 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             r#"{"version":1,"hooks":{"Stop":[]}}"#
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn ambiguous_overrides_and_structural_errors_are_unchanged() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Copilot);
         manager.install(Agent::Copilot).unwrap();
         let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -453,12 +449,11 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), bytes);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn owned_entry_shape_and_binary_path_drift_are_repaired() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Copilot);
         manager.install(Agent::Copilot).unwrap();
         let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -483,13 +478,12 @@ mod tests {
                 HookState::Installed
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn home_relative_commands_preserve_bytes_and_file_mode() {
         use std::os::unix::fs::PermissionsExt;
-        let (mut manager, root) = manager();
-        manager.roots.home = root.clone();
+        let (mut manager, root, _root_dir) = manager();
+        manager.roots.home = root;
         let path = config_path(&manager, Agent::Copilot);
         manager.install(Agent::Copilot).unwrap();
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -518,11 +512,10 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o640
         );
-        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn foreign_handler_types_with_a_command_field_are_preserved() {
-        let (manager, root) = manager();
+        let (manager, _, _root_dir) = manager();
         let path = config_path(&manager, Agent::Copilot);
         manager.install(Agent::Copilot).unwrap();
         let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -541,6 +534,5 @@ mod tests {
         manager.uninstall(Agent::Copilot).unwrap();
         let remaining: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(remaining["hooks"]["Stop"], serde_json::json!([foreign]));
-        fs::remove_dir_all(root).unwrap();
     }
 }

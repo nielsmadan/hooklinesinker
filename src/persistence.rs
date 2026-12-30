@@ -288,23 +288,20 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier, mpsc};
     use std::thread;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
+    use tempfile::TempDir;
 
-    fn temp_root(label: &str) -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
+    fn temp_root(label: &str) -> TempDir {
+        tempfile::Builder::new()
+            .prefix(&format!("hooklinesinker-persistence-{label}-"))
+            .tempdir()
             .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "hooklinesinker-persistence-{label}-{}-{nanos}",
-            std::process::id()
-        ))
     }
 
     #[test]
     fn target_locks_serialize_independent_callers() {
-        let root = temp_root("locks");
-        let target = root.join("settings.json");
+        let fixture = temp_root("locks");
+        let target = fixture.path().join("nested/settings.json");
         let first = LockGuard::acquire_for(&target).unwrap();
         let (attempted_tx, attempted_rx) = mpsc::channel();
         let (acquired_tx, acquired_rx) = mpsc::channel();
@@ -324,13 +321,12 @@ mod tests {
         drop(first);
         acquired_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         handle.join().unwrap();
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn parallel_atomic_writes_use_independent_temporary_files() {
-        let root = temp_root("writes");
-        fs::create_dir_all(&root).unwrap();
+        let fixture = temp_root("writes");
+        let root = fixture.path();
         let target = root.join("settings.json");
         let writers = 16;
         let barrier = Arc::new(Barrier::new(writers));
@@ -353,13 +349,12 @@ mod tests {
         assert_eq!(final_bytes.len(), 128 * 1024);
         assert!(final_bytes.iter().all(|byte| *byte == final_bytes[0]));
         assert!((b'a'..=b'p').contains(&final_bytes[0]));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn conditional_atomic_write_rejects_a_changed_source() {
-        let root = temp_root("conditional-write");
-        fs::create_dir_all(&root).unwrap();
+        let fixture = temp_root("conditional-write");
+        let root = fixture.path();
         let target = root.join("settings.json");
         fs::write(&target, b"changed by another process").unwrap();
 
@@ -368,7 +363,6 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert_eq!(fs::read(&target).unwrap(), b"changed by another process");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -380,8 +374,8 @@ mod tests {
             return;
         }
         assert_eq!(parent_dir(Path::new("settings.json")), Path::new("."));
-        let root = temp_root("bare-lock");
-        fs::create_dir_all(&root).unwrap();
+        let fixture = temp_root("bare-lock");
+        let root = fixture.path();
         let exe = std::env::current_exe().unwrap();
         let output = std::process::Command::new(exe)
             .args([
@@ -389,7 +383,7 @@ mod tests {
                 "persistence::tests::acquire_for_handles_bare_filenames",
                 "--test-threads=1",
             ])
-            .current_dir(&root)
+            .current_dir(root)
             .env("HOOKLINESINKER_TEST_BARE_LOCK_CHILD", "1")
             .output()
             .unwrap();
@@ -399,15 +393,14 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(root.join(".settings.json.hooklinesinker.lock").exists());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn sibling_temp_files_start_0600_and_preserve_mode_only_for_live_targets() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = temp_root("modes");
-        fs::create_dir_all(&root).unwrap();
+        let fixture = temp_root("modes");
+        let root = fixture.path();
         let target = root.join("settings.json");
 
         let (tmp_path, tmp_file) = create_unique_sibling(&target).unwrap();
@@ -444,18 +437,16 @@ mod tests {
             fs::metadata(&dangling).unwrap().permissions().mode() & 0o777,
             0o600
         );
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn json_record_paths_returns_sorted_json_files() {
-        let root = temp_root("sorted-paths");
-        fs::create_dir_all(&root).unwrap();
+        let fixture = temp_root("sorted-paths");
+        let root = fixture.path();
         for name in ["z.json", "a.json", "m.json", "ignore.txt"] {
             fs::write(root.join(name), b"{}").unwrap();
         }
-        let listed = json_record_paths(&root, "test").unwrap();
+        let listed = json_record_paths(root, "test").unwrap();
         assert_eq!(listed.problems, Vec::<String>::new());
         let names: Vec<_> = listed
             .paths
@@ -463,15 +454,14 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect();
         assert_eq!(names, ["a.json", "m.json", "z.json"]);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn acquire_until_rejects_symlinks_and_tightens_loose_lock_permissions() {
         use std::os::unix::fs::{PermissionsExt, symlink};
-        let root = temp_root("lock-hardening");
-        fs::create_dir_all(&root).unwrap();
+        let fixture = temp_root("lock-hardening");
+        let root = fixture.path();
 
         let target = root.join("target.txt");
         fs::write(&target, b"keep").unwrap();
@@ -497,14 +487,12 @@ mod tests {
             0o600
         );
         drop(guard);
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn acquire_until_attempts_once_at_zero_budget_and_retries_interrupted() {
-        let root = temp_root("lock-budget");
-        fs::create_dir_all(&root).unwrap();
+        let fixture = temp_root("lock-budget");
+        let root = fixture.path();
         let lock_path = root.join("test.lock");
 
         // Zero remaining time still succeeds if the lock is immediately available.
@@ -532,7 +520,5 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls, 3);
-
-        fs::remove_dir_all(root).unwrap();
     }
 }

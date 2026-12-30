@@ -12,9 +12,8 @@ use hooklinesinker::state::StatusStore;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::TempDir;
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 const LAST_SAFE_JSON_INTEGER: u64 = 9_007_199_254_740_991;
 
 #[test]
@@ -269,10 +268,10 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
         assert_eq!(f.store.reset(&f.owner).unwrap().removed, 1);
         let delivered_before = f.bodies().len();
         let held = Arc::new(Mutex::new(None));
-        let path = f.root.join(lock);
+        let path = f.root.path().join(lock);
         if after_delivery {
             let held = Arc::clone(&held);
-            let records = f.root.join("status");
+            let records = f.root.path().join("status");
             *f.sink.1.lock().unwrap() = Some(Box::new(move || {
                 let record_path = std::fs::read_dir(records)
                     .unwrap()
@@ -290,7 +289,7 @@ fn cursor_ingest_lock_waits_share_the_deadline_including_error_reporting() {
         } else {
             *held.lock().unwrap() = Some(LockGuard::acquire(&path).unwrap());
         }
-        let store = StatusStore::open(&f.root).unwrap();
+        let store = StatusStore::open(f.root.path()).unwrap();
         let started = Instant::now();
         let store = store.with_deadline(started + Duration::from_millis(600));
         let outcome = handle_ingest(
@@ -402,26 +401,21 @@ impl HttpClient for Sink {
 }
 
 struct Fixture {
-    root: PathBuf,
     store: StatusStore,
     consumers: ConsumerStore,
     owner: Owner,
     sink: Sink,
+    root: TempDir,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "hls-lifecycle-{}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed),
-        ));
-        let store = StatusStore::open(&root).unwrap();
-        let consumers = ConsumerStore::open(&root).unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("hooklinesinker-lifecycle-")
+            .tempdir()
+            .unwrap();
+        let store = StatusStore::open(root.path()).unwrap();
+        let consumers = ConsumerStore::open(root.path()).unwrap();
         consumers
             .register(&Consumer {
                 name: "monitor".into(),
@@ -431,7 +425,6 @@ impl Fixture {
             })
             .unwrap();
         Self {
-            root,
             store,
             consumers,
             owner: Owner {
@@ -444,6 +437,7 @@ impl Fixture {
                 nearest: None,
             },
             sink: Sink::default(),
+            root,
         }
     }
 
@@ -573,7 +567,7 @@ impl Fixture {
     }
 
     fn records(&self) -> Vec<(PathBuf, Value)> {
-        std::fs::read_dir(self.root.join("status"))
+        std::fs::read_dir(self.root.path().join("status"))
             .unwrap()
             .map(|entry| {
                 let path = entry.unwrap().path();
@@ -609,17 +603,12 @@ impl Fixture {
             .extend(metadata.as_object().unwrap().clone());
         std::fs::write(
             self.root
+                .path()
                 .join("status")
                 .join(format!("{}.json", event.binding_id)),
             serde_json::to_vec(&stored).unwrap(),
         )
         .unwrap();
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.root).unwrap();
     }
 }
 
@@ -681,7 +670,7 @@ fn exclusive_agents_replace_foreground_sessions_and_can_resume_them() {
         assert_eq!(bodies[3]["session"]["id"], "a");
         assert_eq!(bodies[3]["running"], false);
 
-        fixture.store = StatusStore::open(&fixture.root).unwrap();
+        fixture.store = StatusStore::open(fixture.root.path()).unwrap();
         fixture.send(agent, activity, &json!({"session_id": "a"}));
         fixture.send(agent, end, &json!({"session_id": "a"}));
         fixture.send(agent, begin, &start(agent, "a", "startup"));
@@ -1696,7 +1685,7 @@ fn ledger_revisions_survive_reset_and_reopen_without_colliding_with_another_ledg
     let reset = fixture.store.reset(&fixture.owner).unwrap();
     assert_eq!(reset.removed, 1);
     assert_eq!(reset.ended, [] as [StatusEvent; 0]);
-    fixture.store = StatusStore::open(&fixture.root).unwrap();
+    fixture.store = StatusStore::open(fixture.root.path()).unwrap();
     fixture.send(Agent::Claude, "Stop", &input);
     let after = last_body(&fixture);
     let (same_ledger, new_sequence) = revision_of(&after);
@@ -1781,9 +1770,9 @@ fn a_missing_clock_cannot_replace_the_ledger_with_or_without_live_records() {
         fixture.send(Agent::Claude, "SessionStart", &input);
         let before = last_body(&fixture);
         if !marker_survives {
-            std::fs::remove_file(fixture.root.join("revisions.initialized")).unwrap();
+            std::fs::remove_file(fixture.root.path().join("revisions.initialized")).unwrap();
         }
-        let path = fixture.root.join("revisions.json");
+        let path = fixture.root.path().join("revisions.json");
         let clock = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
@@ -1844,7 +1833,7 @@ fn reset_reports_the_dead_record_it_cannot_announce_and_recovers_on_retry() {
     );
     let before = last_body(&fixture);
     seed_dead(&fixture, "dead");
-    let path = fixture.root.join("revisions.json");
+    let path = fixture.root.path().join("revisions.json");
     let clock = std::fs::read(&path).unwrap();
     std::fs::write(&path, "{").unwrap();
     let ctx = IngestContext {
@@ -1925,7 +1914,7 @@ fn an_announced_reset_refills_a_reservation_and_reopen_advances() {
             .all(|pair| pair[0].sequence() < pair[1].sequence())
     );
 
-    fixture.store = StatusStore::open(&fixture.root).unwrap();
+    fixture.store = StatusStore::open(fixture.root.path()).unwrap();
     fixture.send(
         Agent::Claude,
         "SessionStart",
@@ -2877,7 +2866,7 @@ fn adoption_cannot_delete_a_stray_if_only_one_revision_is_left() {
     let stray = fixture.record("C");
     let (ledger, _) = revision_of(&stray);
     std::fs::write(
-        fixture.root.join("revisions.json"),
+        fixture.root.path().join("revisions.json"),
         json!({
             "ledgerId": ledger, "sequence": LAST_SAFE_JSON_INTEGER - 1,
         })
