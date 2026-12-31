@@ -1,7 +1,8 @@
 # Status lifecycle
 
 Hooklinesinker stores the latest status per agent/process binding and sends it to
-registered sinks. It has no daemon, event history, delivery queue, or retry worker.
+registered sinks. It has no daemon, event history, delivery queue, or retry worker. The Pi
+adapter alone repeats [an idle write that missed the ledger](hooks-and-adapters.md#pi).
 
 ## Ingest and identity
 
@@ -607,7 +608,8 @@ Live and swept events share a one-second fan-out budget, with the live event att
 first. Ingest also has a 1.5-second cooperative deadline from dispatch: storage lock
 waits, consumer lookup, delivery, convergence and health recording all use its remaining
 time, and delivery stops 100 ms before it so the sink state and health writes still fit.
-Error reporting cannot restart a wait after the budget expires. Deliveries skipped for
+Error reporting cannot restart a wait after the budget expires, except that recording a
+numbered Pi attempt may wait up to 50 ms for its own lock. Deliveries skipped for
 lack of budget are reported as health problems when the remaining time permits persistence.
 Environment probes (`gather_environment_until` / `gather_server_environment_until`) share that
 cooperative deadline: they are capped at 350 ms and stop whenever 1,000 ms or less remains,
@@ -650,7 +652,11 @@ silent. Store-open and stdin-read failures return before normalization and sweep
 The health log enforces independent 50-entry caps for sink failures (`sink`/`sinkFanout`) and
 non-sink problems (`ingest`/`sweep`/`other`), so a burst of sink failures cannot evict recent
 ingest or sweep diagnostics; a repeat of an identical `(kind, message)` problem refreshes its
-entry instead of consuming another slot. Each problem carries a `kind`. A `sink` failure
+entry instead of consuming another slot. Numbered Pi attempts that miss the ledger go to
+`ingest-failures.json` instead, under `ingest-failures.lock`, so they can be recorded while
+`status.lock` is held. That file keeps the newest 50, one entry per attempt, with fixed fields and
+no session ID, path or event content. `sessions --json` and `doctor` read both files, and
+`doctor` does not fail on an attempt that another one was due to follow. Each problem carries a `kind`. A `sink` failure
 identifies an individual consumer. `sinkFanout` covers consumer store open and lookup, retry state,
 the delivery budget, and post-delivery convergence failures. The remaining kinds are `ingest`,
 `sweep`, and `other`. Records written before the field read back as `other`.
@@ -665,8 +671,8 @@ Session envelopes retain valid records and report unreadable or malformed record
 Consumer lookup follows the same partial-read policy for sink delivery: valid sinks still
 receive events while damaged registrations produce health diagnostics.
 
-Unlike `revisions.json`, `health.json` and `sinks.json` hold only diagnostics and retry
-windows. If `doctor` reports either file as corrupt or unreadable, delete the damaged file
+Unlike `revisions.json`, `health.json`, `ingest-failures.json` and `sinks.json` hold only
+diagnostics and retry windows. If `doctor` reports one as corrupt or unreadable, delete it
 under `$XDG_STATE_HOME/hooklinesinker/` (clearing the health log or sink backoff state; the
 next write recreates it cleanly) and re-run `doctor` to confirm recovery.
 

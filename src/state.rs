@@ -72,11 +72,68 @@ pub(crate) enum HealthKind {
         agent: Option<Agent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event: Option<String>,
+        // Present when a numbered attempt did not reach the ledger.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<LedgerFailure>,
     },
     Sweep,
     #[default]
     #[serde(other)]
     Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum LedgerFailureCause {
+    // The lock was never taken, so the event is known not to have been committed.
+    Busy,
+    #[serde(other)]
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AttemptNumber {
+    attempt: u8,
+    max_attempts: u8,
+}
+
+impl AttemptNumber {
+    // "2/4": the caller's second of at most four tries.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let (attempt, max_attempts) = value.split_once('/')?;
+        let (attempt, max_attempts) = (attempt.parse().ok()?, max_attempts.parse().ok()?);
+        (1..=max_attempts).contains(&attempt).then_some(Self {
+            attempt,
+            max_attempts,
+        })
+    }
+
+    const fn is_last(self) -> bool {
+        self.attempt >= self.max_attempts
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LedgerFailure {
+    pub cause: LedgerFailureCause,
+    #[serde(flatten)]
+    pub number: AttemptNumber,
+}
+
+#[derive(Debug)]
+pub(crate) struct LedgerError {
+    pub cause: LedgerFailureCause,
+    pub source: io::Error,
+}
+
+impl From<io::Error> for LedgerError {
+    fn from(source: io::Error) -> Self {
+        Self {
+            cause: LedgerFailureCause::Error,
+            source,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,6 +153,43 @@ impl HealthProblem {
             message: message.into(),
             kind,
         }
+    }
+
+    pub(crate) fn missed_ledger(agent: Agent, event: Option<&str>, failure: LedgerFailure) -> Self {
+        let source = event.map_or_else(
+            || agent.as_str().to_string(),
+            |event| format!("{} {event}", agent.as_str()),
+        );
+        let cause = match failure.cause {
+            LedgerFailureCause::Busy => "status ledger stayed locked",
+            LedgerFailureCause::Error => "status ledger update failed",
+        };
+        let AttemptNumber {
+            attempt,
+            max_attempts,
+        } = failure.number;
+        Self::new(
+            HealthKind::Ingest {
+                agent: Some(agent),
+                event: event.map(str::to_string),
+                failure: Some(failure),
+            },
+            format!("{source}: {cause} (attempt {attempt} of at most {max_attempts})"),
+        )
+    }
+
+    // Another attempt follows unless newer activity made this one obsolete.
+    pub(crate) const fn is_retried(&self) -> bool {
+        matches!(
+            self.kind,
+            HealthKind::Ingest {
+                failure: Some(LedgerFailure {
+                    cause: LedgerFailureCause::Busy,
+                    number,
+                }),
+                ..
+            } if !number.is_last()
+        )
     }
 
     pub(crate) const fn is_sink_failure(&self) -> bool {
@@ -286,6 +380,8 @@ pub(crate) struct StatusStore {
     bindings_dir: PathBuf,
     lock_path: PathBuf,
     health_path: PathBuf,
+    ingest_failures_path: PathBuf,
+    ingest_failures_lock_path: PathBuf,
     sinks_path: PathBuf,
     revision_path: PathBuf,
     prompt_times_path: PathBuf,
@@ -301,6 +397,8 @@ impl StatusStore {
         Ok(Self {
             lock_path: root.join("status.lock"),
             health_path: root.join("health.json"),
+            ingest_failures_path: root.join("ingest-failures.json"),
+            ingest_failures_lock_path: root.join("ingest-failures.lock"),
             sinks_path: root.join("sinks.json"),
             revision_path: root.join("revisions.json"),
             prompt_times_path: root.join("prompt-times.json"),
@@ -369,8 +467,16 @@ impl StatusStore {
         event: &mut StatusEvent,
         signals: &IngestSignals<'_>,
         liveness: &(impl ProcessLiveness + ?Sized),
-    ) -> io::Result<IngestSessionOutcome> {
-        self.lock_ledger()?.ingest_session(event, signals, liveness)
+    ) -> Result<IngestSessionOutcome, LedgerError> {
+        let mut ledger = self.lock_ledger().map_err(|source| LedgerError {
+            cause: if source.kind() == io::ErrorKind::TimedOut {
+                LedgerFailureCause::Busy
+            } else {
+                LedgerFailureCause::Error
+            },
+            source,
+        })?;
+        Ok(ledger.ingest_session(event, signals, liveness)?)
     }
 
     pub(crate) fn reconcile_delivery(
@@ -1197,7 +1303,35 @@ impl StatusStore {
 
     pub(crate) fn health_problems(&self) -> io::Result<Vec<HealthProblem>> {
         let _guard = self.lock()?;
-        self.read_health_locked()
+        Ok(self.with_ingest_failures(self.read_health_locked()?))
+    }
+
+    // Kept apart from health.json, which every released binary updates under the ledger lock.
+    pub(crate) fn record_ingest_failure(
+        &self,
+        problem: HealthProblem,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let _guard = LockGuard::acquire_until(&self.ingest_failures_lock_path, deadline)?;
+        let mut problems = self.read_ingest_failures()?;
+        problems.push(problem);
+        cap_health_problems(&mut problems);
+        write_json_private(&self.ingest_failures_path, &problems)
+    }
+
+    fn read_ingest_failures(&self) -> io::Result<Vec<HealthProblem>> {
+        read_json_file(&self.ingest_failures_path).map(Option::unwrap_or_default)
+    }
+
+    fn with_ingest_failures(&self, mut problems: Vec<HealthProblem>) -> Vec<HealthProblem> {
+        problems.extend(self.read_ingest_failures().unwrap_or_else(|e| {
+            vec![HealthProblem::new(
+                HealthKind::Other,
+                format!("failed to read ingest failures: {e}"),
+            )]
+        }));
+        problems.sort_by_key(|problem| problem.observed_at);
+        problems
     }
 
     fn read_health_locked(&self) -> io::Result<Vec<HealthProblem>> {
@@ -1370,7 +1504,10 @@ impl StatusStore {
             .collect();
         // Sink failures belong to doctor's sink checks, not to every sessions caller.
         let now = Timestamp::now();
-        match self.read_health_locked() {
+        match self
+            .read_health_locked()
+            .map(|problems| self.with_ingest_failures(problems))
+        {
             Ok(recorded) => {
                 problems.extend(
                     recorded
@@ -2676,6 +2813,7 @@ mod tests {
                 HealthKind::Ingest {
                     agent: None,
                     event: None,
+                    failure: None,
                 },
                 "ingest-fault",
             ))
@@ -2700,7 +2838,8 @@ mod tests {
             after_sink_burst[0].kind,
             HealthKind::Ingest {
                 agent: None,
-                event: None
+                event: None,
+                failure: None,
             }
         );
         assert_eq!(after_sink_burst[0].message, "ingest-fault");
@@ -2716,6 +2855,7 @@ mod tests {
                     HealthKind::Ingest {
                         agent: None,
                         event: None,
+                        failure: None,
                     }
                 } else {
                     HealthKind::Sweep
@@ -2751,6 +2891,7 @@ mod tests {
         let plain = serde_json::to_value(HealthKind::Ingest {
             agent: None,
             event: None,
+            failure: None,
         })
         .unwrap();
         assert_eq!(plain, serde_json::json!({ "type": "ingest" }));
@@ -2758,6 +2899,7 @@ mod tests {
         let identified = serde_json::to_value(HealthKind::Ingest {
             agent: Some(Agent::Claude),
             event: Some("SessionStart".into()),
+            failure: None,
         })
         .unwrap();
         assert_eq!(
@@ -2771,7 +2913,8 @@ mod tests {
             legacy,
             HealthKind::Ingest {
                 agent: None,
-                event: None
+                event: None,
+                failure: None,
             }
         );
         assert!(
@@ -2784,6 +2927,7 @@ mod tests {
             HealthKind::Ingest {
                 agent: Some(Agent::Claude),
                 event: Some("SessionStart".into()),
+                failure: None,
             }
         );
     }
@@ -3502,6 +3646,44 @@ mod tests {
                     .iter()
                     .any(|p| p.contains("failed to invalidate stale prompt-time metadata")),
                 "expected invalidation problem: {both_problems:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ingest_failures_keep_only_the_newest_fifty() {
+        let dir = TempDir::new("ingest-failure-cap");
+        let store = StatusStore::open(&dir.0).unwrap();
+        for index in 0..=MAX_HEALTH_PROBLEMS {
+            store
+                .record_ingest_failure(
+                    HealthProblem::new(HealthKind::Other, format!("failure-{index:02}")),
+                    Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .unwrap();
+        }
+
+        let problems = store.health_problems().unwrap();
+        assert_eq!(problems.len(), MAX_HEALTH_PROBLEMS);
+        assert_eq!(problems[0].message, "failure-01");
+    }
+
+    #[test]
+    fn attempt_numbers_need_a_position_within_their_total() {
+        for (value, expected) in [
+            ("1/4", Some((1, 4))),
+            ("4/4", Some((4, 4))),
+            ("0/4", None),
+            ("5/4", None),
+            ("1", None),
+            ("one/4", None),
+            ("1/900", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                AttemptNumber::parse(value).map(|n| (n.attempt, n.max_attempts)),
+                expected,
+                "{value:?}"
             );
         }
     }

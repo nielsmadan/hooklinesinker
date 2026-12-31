@@ -7,11 +7,13 @@
 // lose events to a timeout that has nothing to do with the behaviour under test.
 //
 // Prints one JSON object on stdout, keyed by scenario:
-//   { "<scenario>": { invocations: [{ args, stdin }], registeredChannels,
+//   { "<scenario>": { invocations: [{ args, stdin, attempt }], registeredChannels,
 //                     subscribedChannels, elapsedMs } }
 
 import { mkdirSync, chmodSync, writeFileSync, readFileSync, existsSync, symlinkSync } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -35,10 +37,45 @@ mkdirSync(PI_EMPTY_ASYNC_ROOT, { recursive: true });
 process.env.PI_SUBAGENTS_TEMP_ROOT = PI_EMPTY_ASYNC_ROOT;
 
 function usesProductionBudget(scenario) {
-  return scenario.endsWith(":hang") || scenario.endsWith(":slow") || scenario.endsWith(":stubborn") || scenario.endsWith(":dispose-slow") || scenario.endsWith(":deletion-slow") || scenario.endsWith(":pi-quit-slow") || scenario.endsWith(":dispose_many_roots") || scenario.endsWith(":dispose_full_queue");
+  return scenario.endsWith(":busy-hangs") || scenario === "pi:switch_after_drain_deadline" || scenario.endsWith(":slow-record") || scenario.endsWith(":blocked-hook") || scenario.endsWith(":hang") || scenario.endsWith(":slow") || scenario.endsWith(":stubborn") || scenario.endsWith(":dispose-slow") || scenario.endsWith(":deletion-slow") || scenario.endsWith(":pi-quit-slow") || scenario.endsWith(":dispose_many_roots") || scenario.endsWith(":dispose_full_queue");
 }
 
-function recorderTail(scenario) {
+const FAST_IDLE_RETRY_DELAYS_MS = [100, 120, 140];
+
+function recorderTail(scenario, recordLog) {
+  const busy = scenario.match(/:busy-(\d+)$/)?.[1];
+  if (busy) {
+    return `if [[ -n "$HOOKLINESINKER_INGEST_ATTEMPT" ]] && (( \${HOOKLINESINKER_INGEST_ATTEMPT%%/*} <= ${busy} )); then echo '{"ledger":"busy"}'; fi`;
+  }
+  if (scenario.endsWith(":receipt-accepted")) return `echo '{"ledger":"accepted"}'`;
+  if (scenario.endsWith(":accepted-slow")) {
+    return `case "$HOOKLINESINKER_INGEST_ATTEMPT" in
+  1/*) echo '{"ledger":"busy"}';;
+  2/*) echo '{"ledger":"accepted"}'; sleep 0.5; printf '{"args":["delivered"],"stdin":null}\\n' >> ${JSON.stringify(recordLog)};;
+esac`;
+  }
+  if (scenario.endsWith(":busy-hangs")) {
+    return `case "$HOOKLINESINKER_INGEST_ATTEMPT" in 1/*) echo '{"ledger":"busy"}'; exec sleep 30;; esac`;
+  }
+  if (scenario.endsWith(":first-attempt-slow")) {
+    return `case "$HOOKLINESINKER_INGEST_ATTEMPT" in 1/*) sleep 0.6; echo '{"ledger":"busy"}';; esac`;
+  }
+  if (scenario.endsWith(":slow-record")) {
+    return `case "$HOOKLINESINKER_INGEST_ATTEMPT" in
+  1/*) sleep 1.2; echo '{"ledger":"busy"}'; sleep 1.2; printf '{"args":["recorded"],"stdin":null}\\n' >> ${JSON.stringify(recordLog)};;
+esac`;
+  }
+  if (scenario.endsWith(":receipt-error")) return `echo '{"ledger":"error"}'`;
+  if (scenario.endsWith(":slow-model-select")) {
+    return `if [[ "$*" == *model_select* ]]; then sleep 0.6; fi; case "$HOOKLINESINKER_INGEST_ATTEMPT" in 1/*) echo '{"ledger":"busy"}';; esac`;
+  }
+  if (scenario.endsWith(":blocked-hook")) {
+    return `if [[ "$*" == *model_select* ]]; then sleep 1.5; fi; case "$HOOKLINESINKER_INGEST_ATTEMPT" in 1/*) sleep 1.2; echo '{"ledger":"busy"}';; esac`;
+  }
+  if (scenario.endsWith(":receipt-garbled")) return `echo '{"ledger":"bu'`;
+  if (scenario.endsWith(":retry-hangs")) {
+    return `case "$HOOKLINESINKER_INGEST_ATTEMPT" in 1/*) echo '{"ledger":"busy"}';; 2/*) exec sleep 10;; esac`;
+  }
   if (scenario.endsWith(":deletion-slow")) return 'if [[ "$*" == *session.deleted* ]]; then trap "" TERM; sleep 3600; fi';
   if (scenario.endsWith(":dispose-slow")) return 'if [[ "$*" == *session.status.busy* ]]; then trap "" TERM; sleep 3600; fi';
   if (scenario.endsWith(":pi-quit-slow")) return 'if [[ "$*" == *permission_prompt* ]]; then trap "" TERM; sleep 3600; fi';
@@ -117,8 +154,8 @@ printf '%s\\n' "$$" >> ${JSON.stringify(pidLog)}
 IFS= read -r stdin || true
 args=""
 for arg in "$@"; do args="$args\${args:+,}\\"$arg\\""; done
-printf '{"args":[%s],"stdin":%s}\\n' "$args" "\${stdin:-null}" >> ${JSON.stringify(recordLog)}
-${block ?? recorderTail(scenario)}
+printf '{"args":[%s],"stdin":%s,"attempt":"%s"}\\n' "$args" "\${stdin:-null}" "$HOOKLINESINKER_INGEST_ATTEMPT" >> ${JSON.stringify(recordLog)}
+${block ?? recorderTail(scenario, recordLog)}
 `;
   const agent = assetPath === PI_ADAPTER ? "pi" : scenario.startsWith("kilo:") ? "kilo" : "opencode";
   const home = scenario.endsWith(HOME_RELATIVE_SUFFIX) ? dir : undefined;
@@ -157,6 +194,14 @@ ${block ?? recorderTail(scenario)}
       throw new Error(`${assetPath} has no HOOK_TIMEOUT_MS declaration to relax`);
     }
     staged = relaxed;
+  }
+  if (agent === "pi" && scenario.startsWith("pi:idle_") && !scenario.startsWith("pi:idle_retry_handler")) {
+    const fast = staged.replace(
+      /^const IDLE_RETRY_DELAYS_MS = \[.*\];$/m,
+      `const IDLE_RETRY_DELAYS_MS = ${JSON.stringify(FAST_IDLE_RETRY_DELAYS_MS)};`,
+    );
+    if (fast === staged) throw new Error(`${assetPath} has no IDLE_RETRY_DELAYS_MS to shorten`);
+    staged = fast;
   }
 
   const adapterPath = join(dir, "adapter.ts");
@@ -231,6 +276,7 @@ async function runPi(scenario, adapterPath, invocations) {
   const module = await import(pathToFileURL(adapterPath).href);
   const { pi, lifecycle, events, registeredChannels } = makePi();
   module.default(pi);
+  let handlerMs;
 
   const ctx = {
     hasUI: true,
@@ -260,7 +306,269 @@ async function runPi(scenario, adapterPath, invocations) {
     }
   }
 
+  const retriesOver = () =>
+    new Promise((resolve) => setTimeout(resolve, 3 * Math.max(...FAST_IDLE_RETRY_DELAYS_MS)));
+  const abortedTurn = async (c = ctx) => {
+    await start(c);
+    await lifecycle.get("agent_start")({}, c);
+    await lifecycle.get("agent_settled")({ aborted: true }, c);
+  };
+
   switch (scenario) {
+    case "pi:idle_retry_recovers:busy-2":
+      await abortedTurn();
+      await waitForInvocationCount(5);
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_exhausts:busy-99":
+      await abortedTurn();
+      await waitForInvocationCount(6);
+      await retriesOver();
+      break;
+
+    case "pi:idle_no_retry:receipt-accepted":
+    case "pi:idle_no_retry:receipt-error":
+    case "pi:idle_no_retry:receipt-none":
+    case "pi:idle_no_retry:receipt-garbled":
+      await abortedTurn();
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_new_turn:busy-99":
+      await abortedTurn();
+      await lifecycle.get("agent_start")({}, ctx);
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_compaction:busy-99":
+      await abortedTurn();
+      await lifecycle.get("session_before_compact")({}, ctx);
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_quit:busy-99":
+      await abortedTurn();
+      await shutdown("quit");
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_reload:busy-99":
+      await abortedTurn();
+      await shutdown("reload");
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_switch:busy-99": {
+      const next = { hasUI: true, sessionManager: { getSessionId: () => "pi-next" } };
+      await abortedTurn();
+      await start(next, "new");
+      await retriesOver();
+      break;
+    }
+
+    case "pi:idle_retry_in_flight:retry-hangs":
+      await abortedTurn();
+      await waitForInvocationCount(4);
+      await lifecycle.get("agent_start")({}, ctx);
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_async_run:busy-1":
+      await abortedTurn();
+      asyncStarted({ id: "run-1", pid: process.pid, sessionId: "/sessions/pi-parent.jsonl" });
+      await waitForInvocationCount(4);
+      asyncComplete({ runId: "run-1", triggerTurn: false });
+      await waitForInvocationCount(6);
+      await retriesOver();
+      break;
+
+    case "pi:idle_slow_failure_record:slow-record":
+      await abortedTurn();
+      await shutdown("reload");
+      await waitForInvocationCount(4, 5000);
+      break;
+
+    case "pi:idle_retry_full_queue":
+      await start();
+      for (let index = 0; index < 32; index += 1) prompt(`request-${index}`);
+      await settle();
+      await waitForInvocationCount(34);
+      break;
+
+    case "pi:idle_retry_async_run_in_flight:retry-hangs":
+      await abortedTurn();
+      await waitForInvocationCount(4);
+      asyncStarted({ id: "run-1", pid: process.pid, sessionId: "/sessions/pi-parent.jsonl" });
+      await waitForInvocationCount(5);
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_async_run_queued:slow-model-select":
+      await abortedTurn();
+      void lifecycle.get("model_select")({ model: { id: "new-model" } }, ctx);
+      await new Promise((resolve) => setTimeout(resolve, 2 * FAST_IDLE_RETRY_DELAYS_MS[0]));
+      asyncStarted({ id: "run-1", pid: process.pid, sessionId: "/sessions/pi-parent.jsonl" });
+      await waitForInvocationCount(5);
+      await retriesOver();
+      break;
+
+    case "pi:idle_behind_blocked_hook:blocked-hook": {
+      await start();
+      await lifecycle.get("agent_start")({}, ctx);
+      void lifecycle.get("model_select")({ model: { id: "new-model" } }, ctx);
+      const settling = Date.now();
+      await settle();
+      handlerMs = Date.now() - settling;
+      await waitForInvocationCount(5);
+      await retriesOver();
+      break;
+    }
+
+    case "pi:idle_clean_turn_after_problem:busy-99":
+      await abortedTurn();
+      await lifecycle.get("agent_start")({}, ctx);
+      await settle();
+      break;
+
+    case "pi:idle_async_run_during_first_attempt:first-attempt-slow":
+      await start();
+      await lifecycle.get("agent_start")({}, ctx);
+      void lifecycle.get("agent_settled")({}, ctx);
+      await waitForInvocationCount(3);
+      asyncStarted({ id: "run-1", pid: process.pid, sessionId: "/sessions/pi-parent.jsonl" });
+      await waitForInvocationCount(4);
+      await retriesOver();
+      break;
+
+    case "pi:idle_queued_hold_new_turn:slow-model-select":
+      await abortedTurn();
+      void lifecycle.get("model_select")({ model: { id: "new-model" } }, ctx);
+      asyncStarted({ id: "run-1", pid: process.pid, sessionId: "/sessions/pi-parent.jsonl" });
+      await lifecycle.get("agent_start")({}, ctx);
+      break;
+
+    case "pi:idle_hung_failure_record:busy-hangs":
+      await abortedTurn();
+      await shutdown("reload");
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      break;
+
+    case "pi:idle_queued_async_run:blocked-hook":
+      await start();
+      await lifecycle.get("agent_start")({}, ctx);
+      void lifecycle.get("model_select")({ model: { id: "new-model" } }, ctx);
+      void lifecycle.get("agent_settled")({}, ctx);
+      asyncStarted({ id: "run-1", pid: process.pid, sessionId: "/sessions/pi-parent.jsonl" });
+      await waitForInvocationCount(4);
+      await retriesOver();
+      break;
+
+    case "pi:idle_blocked_then_name:blocked-hook": {
+      await start();
+      await lifecycle.get("agent_start")({}, ctx);
+      void lifecycle.get("model_select")({ model: { id: "new-model" } }, ctx);
+      void lifecycle.get("agent_settled")({}, ctx);
+      const naming = Date.now();
+      await lifecycle.get("session_info_changed")({ name: "New name" }, ctx);
+      handlerMs = Date.now() - naming;
+      await waitForInvocationCount(6, 5000);
+      await retriesOver();
+      break;
+    }
+
+    case "pi:idle_blocked_then_reload:blocked-hook": {
+      await start();
+      await lifecycle.get("agent_start")({}, ctx);
+      void lifecycle.get("model_select")({ model: { id: "new-model" } }, ctx);
+      void lifecycle.get("agent_settled")({}, ctx);
+      void lifecycle.get("model_select")({ model: { id: "newer-model" } }, ctx);
+      const reloading = Date.now();
+      await shutdown("reload");
+      handlerMs = Date.now() - reloading;
+      break;
+    }
+
+    case "pi:switch_after_drain_deadline":
+      await start();
+      await shutdown("new");
+      await new Promise((resolve) => setTimeout(resolve, 2100));
+      await start(ctx, "new");
+      await lifecycle.get("agent_start")({}, ctx);
+      break;
+
+    case "pi:idle_hold_keeps_problem:busy-1":
+      await start();
+      await lifecycle.get("agent_start")({}, ctx);
+      asyncStarted({ id: "run-1", pid: process.pid, sessionId: "/sessions/pi-parent.jsonl" });
+      await lifecycle.get("agent_settled")({ aborted: true }, ctx);
+      asyncComplete({ runId: "run-1", triggerTurn: false });
+      await waitForInvocationCount(5);
+      await retriesOver();
+      break;
+
+    case "pi:idle_error_keeps_problem:receipt-error":
+      await abortedTurn();
+      await lifecycle.get("session_compact")({ reason: "manual" }, ctx);
+      break;
+
+    case "pi:idle_retry_committed:accepted-slow":
+      await abortedTurn();
+      await waitForInvocationCount(4);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      await lifecycle.get("agent_start")({}, ctx);
+      break;
+
+    case "pi:idle_retry_manual_compaction:busy-1":
+      await abortedTurn();
+      await lifecycle.get("session_before_compact")({}, ctx);
+      await lifecycle.get("session_compact")({ reason: "manual" }, ctx);
+      await retriesOver();
+      break;
+
+    case "pi:spawn_without_streams": {
+      await start();
+      const childProcess = createRequire(import.meta.url)("node:child_process");
+      const realSpawn = childProcess.spawn;
+      childProcess.spawn = () => {
+        const child = new EventEmitter();
+        process.nextTick(() => child.emit("error", new Error("spawn EMFILE")));
+        return child;
+      };
+      syncBuiltinESMExports();
+      try {
+        await lifecycle.get("agent_start")({}, ctx);
+      } finally {
+        childProcess.spawn = realSpawn;
+        syncBuiltinESMExports();
+      }
+      await settle();
+      break;
+    }
+
+    case "pi:idle_retry_async_completion:busy-1":
+      await start();
+      await lifecycle.get("agent_start")({}, ctx);
+      asyncStarted({ id: "run-1", pid: process.pid, sessionId: "/sessions/pi-parent.jsonl" });
+      await settle();
+      asyncComplete({ runId: "run-1", triggerTurn: false });
+      await waitForInvocationCount(5);
+      await retriesOver();
+      break;
+
+    case "pi:idle_retry_details:busy-1": {
+      const detailed = { ...ctx, model: { id: "old-model" } };
+      await abortedTurn(detailed);
+      await lifecycle.get("model_select")({ model: { id: "new-model" } }, detailed);
+      await waitForInvocationCount(5);
+      await retriesOver();
+      break;
+    }
+
+    case "pi:idle_retry_handler:busy-99":
+      await abortedTurn();
+      break;
+
     case "pi:session_switches":
       await start();
       for (const reason of ["new", "resume", "fork", "reload"]) {
@@ -901,7 +1209,7 @@ async function runPi(scenario, adapterPath, invocations) {
       throw new Error(`unknown pi scenario ${scenario}`);
   }
 
-  return { registeredChannels, subscribedChannels: [...events.keys()] };
+  return { handlerMs, registeredChannels, subscribedChannels: [...events.keys()] };
 }
 
 // MARK: - OpenCode
@@ -1768,6 +2076,40 @@ const SCENARIOS = [
   [PI_ADAPTER, "pi:unknown_completion_keeps_the_hold"],
   [PI_ADAPTER, "pi:manual_compaction_with_live_runs_holds_working"],
   [PI_ADAPTER, "pi:shutdown_quit"],
+  [PI_ADAPTER, "pi:idle_retry_recovers:busy-2"],
+  [PI_ADAPTER, "pi:idle_retry_exhausts:busy-99"],
+  [PI_ADAPTER, "pi:idle_no_retry:receipt-accepted"],
+  [PI_ADAPTER, "pi:idle_no_retry:receipt-error"],
+  [PI_ADAPTER, "pi:idle_no_retry:receipt-none"],
+  [PI_ADAPTER, "pi:idle_no_retry:receipt-garbled"],
+  [PI_ADAPTER, "pi:idle_retry_new_turn:busy-99"],
+  [PI_ADAPTER, "pi:idle_retry_compaction:busy-99"],
+  [PI_ADAPTER, "pi:idle_retry_quit:busy-99"],
+  [PI_ADAPTER, "pi:idle_retry_reload:busy-99"],
+  [PI_ADAPTER, "pi:idle_retry_switch:busy-99"],
+  [PI_ADAPTER, "pi:idle_retry_in_flight:retry-hangs"],
+  [PI_ADAPTER, "pi:idle_retry_async_run:busy-1"],
+  [PI_ADAPTER, "pi:idle_retry_async_completion:busy-1"],
+  [PI_ADAPTER, "pi:idle_retry_details:busy-1"],
+  [PI_ADAPTER, "pi:idle_retry_handler:busy-99"],
+  [PI_ADAPTER, "pi:idle_retry_async_run_in_flight:retry-hangs"],
+  [PI_ADAPTER, "pi:idle_retry_async_run_queued:slow-model-select"],
+  [PI_ADAPTER, "pi:idle_behind_blocked_hook:blocked-hook"],
+  [PI_ADAPTER, "pi:idle_retry_committed:accepted-slow"],
+  [PI_ADAPTER, "pi:idle_queued_async_run:blocked-hook"],
+  [PI_ADAPTER, "pi:idle_clean_turn_after_problem:busy-99"],
+  [PI_ADAPTER, "pi:idle_async_run_during_first_attempt:first-attempt-slow"],
+  [PI_ADAPTER, "pi:idle_queued_hold_new_turn:slow-model-select"],
+  [PI_ADAPTER, "pi:idle_hung_failure_record:busy-hangs"],
+  [PI_ADAPTER, "pi:idle_blocked_then_name:blocked-hook"],
+  [PI_ADAPTER, "pi:idle_hold_keeps_problem:busy-1"],
+  [PI_ADAPTER, "pi:switch_after_drain_deadline"],
+  [PI_ADAPTER, "pi:idle_blocked_then_reload:blocked-hook"],
+  [PI_ADAPTER, "pi:idle_error_keeps_problem:receipt-error"],
+  [PI_ADAPTER, "pi:idle_retry_manual_compaction:busy-1"],
+  [PI_ADAPTER, "pi:spawn_without_streams"],
+  [PI_ADAPTER, "pi:idle_retry_full_queue"],
+  [PI_ADAPTER, "pi:idle_slow_failure_record:slow-record"],
   [PI_ADAPTER, "pi:shutdown_quit_full_queue"],
   [PI_ADAPTER, "pi:shutdown_quit_after_stalled_hook:pi-quit-slow"],
   [PI_ADAPTER, "pi:shutdown_reload"],

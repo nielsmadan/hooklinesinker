@@ -4302,6 +4302,7 @@ fn an_identical_repeated_problem_refreshes_its_entry_instead_of_evicting_others(
             HealthKind::Ingest {
                 agent: None,
                 event: None,
+                failure: None,
             },
             "a recurring fault",
         ))
@@ -4315,6 +4316,7 @@ fn an_identical_repeated_problem_refreshes_its_entry_instead_of_evicting_others(
                 HealthKind::Ingest {
                     agent: None,
                     event: None,
+                    failure: None,
                 },
                 "a recurring fault",
             ))
@@ -4334,6 +4336,7 @@ fn the_same_message_under_a_different_kind_is_a_separate_problem() {
             HealthKind::Ingest {
                 agent: None,
                 event: None,
+                failure: None,
             },
             "same words",
         ))
@@ -4378,6 +4381,7 @@ fn a_sink_failure_is_classified_by_kind_not_by_its_message_wording() {
             HealthKind::Ingest {
                 agent: None,
                 event: None,
+                failure: None,
             },
             "sink juggler failed: a message that only looks like one",
         ))

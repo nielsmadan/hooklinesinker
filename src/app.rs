@@ -16,7 +16,10 @@ use crate::protocol::{
     SessionsRetainResponse, VersionResponse,
 };
 use crate::sinks::UreqHttpClient;
-use crate::state::{HealthKind, HealthProblem, ResetOutcome, SessionsEnvelope, StatusStore};
+use crate::state::{
+    AttemptNumber, HealthKind, HealthProblem, LedgerFailureCause, ResetOutcome, SessionsEnvelope,
+    StatusStore,
+};
 use clap::Parser;
 use cli::{Cli, Command, HooksCommand, SessionsCommand};
 use std::io::{self, Write};
@@ -99,6 +102,32 @@ fn print_version(json: bool) {
     }
 }
 
+// Older binaries ignore this variable, which a flag would not allow.
+const INGEST_ATTEMPT_ENV: &str = "HOOKLINESINKER_INGEST_ATTEMPT";
+
+fn print_ledger_receipt(receipt: ingest::LedgerReceipt) {
+    let ledger = match receipt {
+        Ok(()) => "accepted",
+        Err(LedgerFailureCause::Busy) => "busy",
+        Err(LedgerFailureCause::Error) => "error",
+    };
+    let mut stdout = io::stdout();
+    let _ = writeln!(stdout, "{{\"ledger\":\"{ledger}\"}}");
+    let _ = stdout.flush();
+}
+
+// Other hosts read hook stdout as their own protocol, so an inherited variable must not reach them.
+fn numbered_attempt(agent: Agent, event: &str) -> Option<ingest::NumberedAttempt<'static>> {
+    if agent != Agent::Pi || !matches!(event, "agent_settled" | "session_compact_idle") {
+        return None;
+    }
+    let value = std::env::var(INGEST_ATTEMPT_ENV).ok()?;
+    Some(ingest::NumberedAttempt {
+        number: AttemptNumber::parse(&value)?,
+        send_receipt: &print_ledger_receipt,
+    })
+}
+
 fn run_ingest(agent: Agent, event: &str) {
     let deadline = std::time::Instant::now() + ingest::INGEST_BUDGET;
     ingest_telemetry(agent, event, deadline);
@@ -132,6 +161,7 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
                 HealthKind::Ingest {
                     agent: Some(agent),
                     event: known_event.map(str::to_string),
+                    failure: None,
                 },
                 message.clone(),
             ));
@@ -171,6 +201,7 @@ fn ingest_telemetry(agent: Agent, event: &str, deadline: std::time::Instant) {
         event,
         &input,
         hook_pid,
+        numbered_attempt(agent, event),
         |native, probe_deadline| {
             crate::normalize::opencode_server_cwd_value(agent, native).map_or_else(
                 || {
@@ -1132,6 +1163,7 @@ fn doctor_recent_ingest_problems(status_store: &io::Result<StatusStore>) -> Doct
                         (p.is_ingest_failure()
                             || matches!(p.kind, HealthKind::Sweep | HealthKind::Other))
                             && p.is_recent_problem(now)
+                            && !p.is_retried()
                     })
                     .map(|p| p.message.as_str())
                     .collect();
