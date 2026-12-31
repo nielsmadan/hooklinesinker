@@ -4877,6 +4877,10 @@ fn claude_subagent_events_keep_session_details_but_feed_the_tool() {
             ),
         ],
     );
+    assert_eq!(bodies[1]["event"], "child:PreToolUse");
+    // The root rests after SessionStart, so this pins the child's phase joining that
+    // event's aggregate alone: working, with nothing stored.
+    assert_eq!(bodies[1]["phase"], "working");
     assert_eq!(bodies[1]["activity"]["tool"], "Grep");
     assert_eq!(bodies[1]["session"]["effort"], "high");
     assert!(bodies[1]["session"].get("permissionMode").is_none());

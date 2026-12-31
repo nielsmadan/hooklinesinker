@@ -6,7 +6,7 @@ use crate::children::{
 use crate::consumers::ConsumerRegistration;
 use crate::details::{
     DetailKind, Details, EventTraits, HookScope, Transition, child_activity, kept_session,
-    merged_activity, merged_session, running_children, subagent_count,
+    merged_activity, merged_session, subagent_count,
 };
 use crate::lifecycle::{
     ChildClaim, OPENCODE_PLUGIN_UNLOADED, SessionContext, UserWaitResolution, is_prompt_event,
@@ -517,14 +517,7 @@ impl LockedLedger<'_> {
         {
             let root = root.clone();
             let stray = previous.cloned();
-            let update = attach_child(
-                &root,
-                event,
-                child_key,
-                Phase::Working,
-                true,
-                signals.details,
-            );
+            let update = attach_child(&root, event, child_key, Phase::Working, true, signals);
             return self.ingest_spawned_child(
                 event,
                 &root,
@@ -576,7 +569,7 @@ impl LockedLedger<'_> {
         let (own_phase, children) = rootless.unwrap_or_else(|| {
             (
                 resolve_root_own_phase(event, previous, signals),
-                root_children(event, previous, signals.clears_children),
+                root_children(event, previous, signals),
             )
         });
         event.phase = aggregate_phase(own_phase, &children, false);
@@ -1413,7 +1406,7 @@ fn child_update(
         child_key,
         child_phase(child_stop, signals.child),
         starts,
-        signals.details,
+        signals,
     )
 }
 
@@ -1434,7 +1427,7 @@ fn refreshed_target(
         Some((root, child_key)) if !root.retired => root
             .children
             .get(child_key)
-            .and_then(|&phase| attach_child(root, event, child_key, phase, false, signals.details)),
+            .and_then(|&phase| attach_child(root, event, child_key, phase, false, signals)),
         Some(_) => None,
         None => previous
             .filter(|stored| !stored.retired)
@@ -1475,29 +1468,48 @@ fn attach_child(
     child_key: &str,
     phase: Phase,
     create: bool,
-    details: &Details,
+    signals: &IngestSignals<'_>,
 ) -> Option<ChildUpdate> {
-    let children = with_child(&root.children, child_key, phase, create)?;
-    let tracking = profile(event.agent).child_tracking;
+    let agent = profile(event.agent);
+    // tracks_child_entries owns the waits-only rule: an agent counting work from its
+    // payload stores waits only, while its child events — tracked or not — still report
+    // through this event's aggregate alone.
+    let tracks_entries = agent.subagent_source.tracks_child_entries();
+    let create = create && tracks_entries;
+    let stored = with_child(&root.children, child_key, phase, create);
+    if stored.is_none() && tracks_entries {
+        return None;
+    }
+    let stored_children = stored.unwrap_or_else(|| root.children.clone());
+    let mut aggregated = stored_children.clone();
+    if !tracks_entries {
+        aggregated.insert(child_key.to_string(), phase);
+    }
     let held = root.held
-        || tracking.completion_wakes_root()
-            && tracking.child_stop() == Some(event.event.as_str())
+        || agent.child_tracking.completion_wakes_root()
+            && agent.child_tracking.child_stop() == Some(event.event.as_str())
             && completion_holds_root(
                 root.own_phase,
                 root.children.get(child_key).copied(),
                 phase,
-                &children,
+                &aggregated,
             );
     let mut status = root.status.clone();
-    status.phase = aggregate_phase(root.own_phase, &children, held);
+    status.phase = aggregate_phase(root.own_phase, &aggregated, held);
     status.activity = child_activity(
         &root.status.activity,
-        details,
+        signals.details,
         Transition {
             before: Some(root.status.phase),
             after: status.phase,
         },
-        running_children(&children),
+        &signals.traits,
+        subagent_count(
+            agent.subagent_source,
+            &aggregated,
+            Some(&root.status.activity),
+            &signals.traits,
+        ),
     );
     if same_process(event.process.as_ref(), root.status.process.as_ref()) {
         status.terminal.clone_from(&event.terminal);
@@ -1506,7 +1518,7 @@ fn attach_child(
         status.remote_host.clone_from(&event.remote_host);
     }
     let visible = status != root.status;
-    if !visible && children == root.children && held == root.held {
+    if !visible && stored_children == root.children && held == root.held {
         return None;
     }
     Some(ChildUpdate {
@@ -1514,7 +1526,7 @@ fn attach_child(
             status: child_labelled(&status, event),
             own_phase: root.own_phase,
             move_seq: root.move_seq,
-            children,
+            children: stored_children,
             held,
             parallel: root.parallel,
             retired: root.retired,
@@ -1590,6 +1602,7 @@ fn recorded_details(
                 &earlier_activity.cloned().unwrap_or_default(),
                 signals.details,
                 aggregate,
+                &signals.traits,
                 subagents,
             ),
         );
@@ -1707,11 +1720,15 @@ fn rootless_child(
     let ChildClaim::Agent { child_key, .. } = claim else {
         return None;
     };
-    let child_stop = profile(event.agent).child_tracking.child_stop()?;
+    let agent = profile(event.agent);
+    let child_stop = agent.child_tracking.child_stop()?;
     let phase = child_phase(child_stop, child);
+    // A waits-only agent's rootless non-permission child event reports through its own
+    // record: returning None lets ingest treat it as that record's own root event.
+    let create = agent.subagent_source.tracks_child_entries();
     Some((
         Phase::Idle,
-        with_child(&Children::new(), child_key, phase, true)?,
+        with_child(&Children::new(), child_key, phase, create)?,
     ))
 }
 
@@ -1746,19 +1763,31 @@ fn resolve_root_own_phase(
 fn root_children(
     event: &StatusEvent,
     previous: Option<&StoredStatus>,
-    clears_children: bool,
+    signals: &IngestSignals<'_>,
 ) -> Children {
     let Some(previous) = previous else {
         return Children::new();
     };
-    if clears_children {
+    if signals.clears_children {
         Children::new()
     } else if !event.running
         || profile(event.agent).child_tracking.root_interrupt() == Some(event.event.as_str())
     {
         all_idle(&previous.children)
     } else {
-        previous.children.clone()
+        let liveness = signals.traits.child_liveness.as_ref();
+        previous
+            .children
+            .iter()
+            .map(|(key, phase)| {
+                let phase = if liveness.is_some_and(|liveness| liveness.shows_gone(key)) {
+                    Phase::Idle
+                } else {
+                    *phase
+                };
+                (key.clone(), phase)
+            })
+            .collect()
     }
 }
 
@@ -2275,6 +2304,24 @@ mod tests {
     use crate::details::Field;
     use serde_json::{Value, json};
 
+    fn attach_signals(details: &Details) -> IngestSignals<'_> {
+        IngestSignals {
+            context: SessionContext::Foreground,
+            claim: ChildClaim::Root,
+            child: ChildEvent {
+                event: "",
+                mapped: Phase::Working,
+                running: true,
+                awaiting_user: false,
+            },
+            awaiting_user_tool_use_id: None,
+            resolves_user_wait: UserWaitResolution::None,
+            clears_children: false,
+            details,
+            traits: EventTraits::default(),
+        }
+    }
+
     fn legacy_record() -> Value {
         json!({
             "protocol": 1,
@@ -2462,13 +2509,14 @@ mod tests {
         });
         let event: StatusEvent = serde_json::from_value(event_value).unwrap();
 
+        let details = Details::default();
         let update = attach_child(
             &root,
             &event,
             "k",
             Phase::Working,
             true,
-            &Details::default(),
+            &attach_signals(&details),
         )
         .unwrap();
         let terminal = update.stored.status.terminal.unwrap();
@@ -2513,13 +2561,14 @@ mod tests {
         });
         let event: StatusEvent = serde_json::from_value(event_value).unwrap();
 
+        let details = Details::default();
         let update = attach_child(
             &root,
             &event,
             "k",
             Phase::Permission,
             true,
-            &Details::default(),
+            &attach_signals(&details),
         )
         .unwrap();
         assert_eq!(
@@ -2767,7 +2816,7 @@ mod tests {
                 "unknown",
                 Phase::Working,
                 false,
-                &details
+                &attach_signals(&details),
             )
             .is_none()
         );
@@ -2786,7 +2835,7 @@ mod tests {
                 "overflow",
                 Phase::Working,
                 true,
-                &details
+                &attach_signals(&details),
             )
             .is_none()
         );
@@ -2797,7 +2846,7 @@ mod tests {
                 "overflow",
                 Phase::Permission,
                 false,
-                &details
+                &attach_signals(&details),
             )
             .is_none()
         );

@@ -65,7 +65,8 @@ pub(crate) enum ChildTracking {
     SharedSession {
         child_start: &'static str,
         child_stop: &'static str,
-        root_interrupt: &'static str,
+        // None when the agent's root interrupt does not release tracked children.
+        root_interrupt: Option<&'static str>,
     },
     LinkedSessions {
         child_stop: &'static str,
@@ -98,7 +99,7 @@ impl ChildTracking {
     pub(crate) const fn root_interrupt(self) -> Option<&'static str> {
         match self {
             Self::Untracked | Self::LinkedSessions { .. } => None,
-            Self::SharedSession { root_interrupt, .. } => Some(root_interrupt),
+            Self::SharedSession { root_interrupt, .. } => root_interrupt,
         }
     }
 
@@ -118,6 +119,14 @@ pub(crate) enum SubagentSource {
     Unreported,
     BackgroundTasks,
     TrackedChildren,
+}
+
+impl SubagentSource {
+    // An agent counting work from its own payload tracks waits only: a created working
+    // entry could never be cleared without a child stop event (decision 0010).
+    pub(crate) const fn tracks_child_entries(self) -> bool {
+        matches!(self, Self::TrackedChildren)
+    }
 }
 
 #[allow(
@@ -167,7 +176,11 @@ pub(crate) const PROFILES: [AgentProfile; 13] = [
         retains_phase_on_selection: false,
         attributed_sessions_share_process: false,
         ambiguous_sessions_share_process: false,
-        child_tracking: ChildTracking::Untracked,
+        child_tracking: ChildTracking::SharedSession {
+            child_start: "SubagentStart",
+            child_stop: "SubagentStop",
+            root_interrupt: None,
+        },
         subagent_source: SubagentSource::BackgroundTasks,
     },
     AgentProfile {
@@ -184,7 +197,7 @@ pub(crate) const PROFILES: [AgentProfile; 13] = [
         child_tracking: ChildTracking::SharedSession {
             child_start: "SubagentStart",
             child_stop: "SubagentStop",
-            root_interrupt: "Interrupt",
+            root_interrupt: Some("Interrupt"),
         },
         subagent_source: SubagentSource::TrackedChildren,
     },
@@ -417,13 +430,36 @@ mod tests {
     #[test]
     fn only_tracked_agents_count_their_children() {
         for profile in &PROFILES {
-            assert_eq!(
-                profile.subagent_source == SubagentSource::TrackedChildren,
-                profile.child_tracking != ChildTracking::Untracked,
-                "{}",
-                profile.agent.as_str()
-            );
+            if profile.subagent_source == SubagentSource::TrackedChildren {
+                assert_ne!(
+                    profile.child_tracking,
+                    ChildTracking::Untracked,
+                    "{}",
+                    profile.agent.as_str()
+                );
+            }
         }
+    }
+
+    #[test]
+    fn claude_tracks_child_waits_but_counts_subagents_from_background_tasks() {
+        let claude = profile(Agent::Claude);
+        assert_eq!(
+            claude.child_tracking,
+            ChildTracking::SharedSession {
+                child_start: "SubagentStart",
+                child_stop: "SubagentStop",
+                root_interrupt: None,
+            }
+        );
+        assert_eq!(claude.child_tracking.root_interrupt(), None);
+        assert_eq!(claude.subagent_source, SubagentSource::BackgroundTasks);
+        // The waits-only rule: an agent whose children map holds only waits never lets a
+        // start event create an entry, whatever its call sites pass.
+        assert!(!claude.subagent_source.tracks_child_entries());
+        let codex = profile(Agent::Codex);
+        assert!(codex.subagent_source.tracks_child_entries());
+        assert_eq!(codex.child_tracking.root_interrupt(), Some("Interrupt"));
     }
 
     #[test]
