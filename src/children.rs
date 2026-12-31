@@ -1,6 +1,6 @@
 use crate::protocol::Phase;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 pub(crate) type Children = BTreeMap<String, Phase>;
@@ -73,6 +73,34 @@ fn provisional_key(key: &str) -> String {
     format!("{PROVISIONAL_PREFIX}{key}")
 }
 
+// The child a map entry tracks, without its provisional marker.
+fn native_child_key(entry: &str) -> &str {
+    entry.strip_prefix(PROVISIONAL_PREFIX).unwrap_or(entry)
+}
+
+// Evidence from a root turn-end payload about which tracked children are still live.
+// Every key is a child-key digest; raw task IDs never reach storage, diagnostics, or sinks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ChildLiveness {
+    // Live child-type entries that carry an ID.
+    pub(crate) live: BTreeSet<String>,
+    // Child-type entries carrying an ID, live or not.
+    pub(crate) listed: BTreeSet<String>,
+    // A live child-type entry without a usable ID, which could be any tracked child.
+    pub(crate) anonymous_live: bool,
+}
+
+impl ChildLiveness {
+    // Takes a stored entry key, provisional marker included. A listed entry no longer
+    // live is gone, as is an unlisted child once every live entry is identified and none
+    // is that child; anything the list cannot identify keeps its wait.
+    pub(crate) fn shows_gone(&self, entry: &str) -> bool {
+        let key = native_child_key(entry);
+        (self.listed.contains(key) && !self.live.contains(key))
+            || (!self.anonymous_live && !self.live.contains(key))
+    }
+}
+
 fn insert_with_eviction(mut children: Children, key: &str, phase: Phase) -> Option<Children> {
     if children.len() >= MAX_CHILDREN {
         let finished = children.iter().find_map(|(candidate, existing)| {
@@ -90,28 +118,28 @@ pub(crate) fn with_child(
     phase: Phase,
     create: bool,
 ) -> Option<Children> {
-    let mut updated = children.clone();
-    if updated.contains_key(key) {
+    if children.contains_key(key) {
+        let mut updated = children.clone();
         updated.insert(key.to_string(), phase);
         return Some(updated);
     }
     let provisional = provisional_key(key);
     if create {
+        let mut updated = children.clone();
         updated.remove(&provisional);
         return insert_with_eviction(updated, key, phase);
     }
-    if let std::collections::btree_map::Entry::Occupied(mut entry) =
-        updated.entry(provisional.clone())
-    {
+    if children.contains_key(&provisional) {
+        let mut updated = children.clone();
         if phase == Phase::Permission {
-            entry.insert(phase);
+            updated.insert(provisional, phase);
         } else {
-            entry.remove();
+            updated.remove(&provisional);
         }
         return Some(updated);
     }
     if phase == Phase::Permission {
-        return insert_with_eviction(updated, &provisional, phase);
+        return insert_with_eviction(children.clone(), &provisional, phase);
     }
     None
 }

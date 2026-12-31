@@ -176,10 +176,11 @@ Preserving a marked child prevents it from replacing another conversation. For C
 it now does more than that: child activity is aggregated onto the parent's phase rather than
 only being kept from replacing it — see [child agents](../status-lifecycle.md#child-agents). Pi,
 OpenCode, and Kilo aggregate child and async-run activity inside their own adapters instead of the
-shared ledger. Claude, Qwen and Kimi still get only the isolation half: a recognized child cannot
+shared ledger. Qwen and Kimi still get only the isolation half: a recognized child cannot
 replace the parent, but when parent and child hooks share one session ID a child's hook still
-overwrites the parent's phase. Claude alone also keeps its own `Stop` at `working` while
-`background_tasks[]` names live child work; its children are not tracked.
+overwrites the parent's phase. Claude tracks its children's open permission waits on the root
+(never their ordinary work) and keeps its own `Stop` at `working` while `background_tasks[]`
+names live child work.
 
 ## OpenCode selection is navigation
 
@@ -224,7 +225,8 @@ The external lifecycle comparison constrains normalization:
   `notification_type`, and whether `background_tasks[]` still names live child work; on a
   Claude root `Stop`/`StopFailure` it also derives the live non-child count, the
   `session_crons[]` length, and the two permitted ID kinds (live `shell` task and
-  `session_crons` entry IDs) for the activity fields; it does
+  `session_crons` entry IDs) for the activity fields, plus which tracked children the list
+  still shows live (the disappearance evidence that clears tracked permission waits); it does
   not combine them with the event name.
 - Child-agent phase arithmetic is canonical in [`src/children.rs`](../../src/children.rs);
   [`src/lifecycle.rs`](../../src/lifecycle.rs) classifies each event as a root or child claim,

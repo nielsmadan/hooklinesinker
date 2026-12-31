@@ -1245,7 +1245,26 @@ fn claude_ask_user_question_waits_and_answer_resumes_work() {
                     fixture.store.running(&fixture.owner).unwrap()[0].phase,
                     Phase::Permission
                 );
-                assert_eq!(fixture.record("a")["ownPhase"], "permission");
+                // The root's own wait is its own phase; a child's wait is tracked on
+                // the root without overwriting it.
+                let record = fixture.record("a");
+                let wait = child.map_or_else(
+                    || record["ownPhase"].clone(),
+                    |id| {
+                        let key = format!("prov:{}", crate::children::child_key(id));
+                        record["children"][&key].clone()
+                    },
+                );
+                assert_eq!(wait, "permission", "{event} {child:?}");
+                assert_eq!(
+                    record["ownPhase"],
+                    if child.is_some() {
+                        "working"
+                    } else {
+                        "permission"
+                    },
+                    "{event} {child:?}"
+                );
             }
             fixture.send(Agent::Claude, resumed, &question);
             assert_eq!(
@@ -1258,6 +1277,9 @@ fn claude_ask_user_question_waits_and_answer_resumes_work() {
                 Phase::Working
             );
             assert!(last_body(&fixture)["activity"].get("tool").is_none());
+            if child.is_some() {
+                assert!(fixture.record("a").get("children").is_none());
+            }
             fixture.send(
                 Agent::Claude,
                 "PermissionRequest",
@@ -1330,6 +1352,504 @@ fn claude_interrupt_settles_tool_dialogs() {
             Phase::Idle,
         );
     }
+}
+
+#[test]
+fn claude_child_permission_survives_root_activity_until_the_childs_next_event() {
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &start(Agent::Claude, "a", "startup"),
+    );
+    fixture.send(
+        Agent::Claude,
+        "UserPromptSubmit",
+        &json!({"session_id": "a"}),
+    );
+    // The child asks with no observed start, so the wait is tracked provisionally.
+    fixture.send(
+        Agent::Claude,
+        "PermissionRequest",
+        &json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash"}),
+    );
+    assert_eq!(last_body(&fixture)["event"], "child:PermissionRequest");
+    assert_eq!(fixture.record("a")["ownPhase"], "working");
+
+    // A root turn, a root tool, and a root Stop that still lists the child live each
+    // keep the open prompt reported.
+    for (event, payload) in [
+        ("UserPromptSubmit", json!({"session_id": "a"})),
+        (
+            "PreToolUse",
+            json!({"session_id": "a", "tool_name": "Read"}),
+        ),
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": [
+                {"id": "w1", "type": "subagent", "status": "running"}
+            ]}),
+        ),
+    ] {
+        fixture.send(Agent::Claude, event, &payload);
+        let body = last_body(&fixture);
+        assert_eq!(body["phase"], "permission", "{event}");
+        assert_eq!(body["event"], event);
+        assert_eq!(fixture.record("a")["phase"], "permission", "{event}");
+    }
+    assert_eq!(last_body(&fixture)["activity"]["subagents"], 1);
+
+    // The child's next tool event restores working and clears the wait.
+    fixture.send(
+        Agent::Claude,
+        "PostToolUseFailure",
+        &json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash", "error": "x"}),
+    );
+    let resumed = last_body(&fixture);
+    assert_eq!(resumed["event"], "child:PostToolUseFailure");
+    assert_eq!(resumed["phase"], "working");
+    assert!(fixture.record("a").get("children").is_none());
+}
+
+#[test]
+fn claude_child_waits_clear_on_reliable_evidence_only() {
+    // Each row starts from the same open child wait, then sends one settling event.
+    for (event, payload, expected) in [
+        // A Stop with no live child work, or one that names the child finished, clears it.
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": []}),
+            "idle",
+        ),
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": [
+                {"id": "w1", "type": "subagent", "status": "completed"}
+            ]}),
+            "idle",
+        ),
+        // Only different identified live children: the wait clears and the remaining
+        // live background work keeps a Stop working.
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": [
+                {"id": "other", "type": "subagent", "status": "running"}
+            ]}),
+            "working",
+        ),
+        // A live entry without an ID could be the tracked child, so the wait stays.
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": [
+                {"type": "subagent", "status": "running"}
+            ]}),
+            "permission",
+        ),
+        // A non-object entry cannot be identified, so it keeps the wait too.
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": [1]}),
+            "permission",
+        ),
+        // Non-child background work does not hold the session, and a list with no
+        // live child work at all clears the wait.
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": [
+                {"id": "sh1", "type": "shell", "status": "running"}
+            ]}),
+            "idle",
+        ),
+        // A pending subagent is still live.
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": [
+                {"id": "w1", "type": "subagent", "status": "pending"}
+            ]}),
+            "permission",
+        ),
+        // An entry naming the child finished clears its wait even beside a live
+        // entry without an ID.
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": [
+                {"id": "w1", "type": "subagent", "status": "completed"},
+                {"type": "subagent", "status": "running"}
+            ]}),
+            "working",
+        ),
+        // Absent or malformed lists carry no evidence either way.
+        ("Stop", json!({"session_id": "a"}), "permission"),
+        (
+            "Stop",
+            json!({"session_id": "a", "background_tasks": "x"}),
+            "permission",
+        ),
+        // A StopFailure keeps its idle mapping, and its explicit list is the same
+        // disappearance evidence.
+        (
+            "StopFailure",
+            json!({"session_id": "a", "error": "rate limited", "background_tasks": []}),
+            "idle",
+        ),
+        (
+            "StopFailure",
+            json!({"session_id": "a", "error": "rate limited", "background_tasks": [
+                {"id": "other", "type": "subagent", "status": "running"}
+            ]}),
+            "idle",
+        ),
+        (
+            "StopFailure",
+            json!({"session_id": "a", "error": "rate limited", "background_tasks": [
+                {"type": "subagent", "status": "running"}
+            ]}),
+            "permission",
+        ),
+        (
+            "StopFailure",
+            json!({"session_id": "a", "error": "rate limited"}),
+            "permission",
+        ),
+        // The child's own next tool event clears its wait.
+        (
+            "PostToolUse",
+            json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash"}),
+            "working",
+        ),
+    ] {
+        let (body, record) = after_open_wait(event, &payload);
+        assert_eq!(body["phase"], expected, "{event} {payload}");
+        assert_eq!(record["phase"], expected, "{event} {payload}");
+    }
+}
+
+// Opens one child wait from a working root, then sends the settling event.
+fn after_open_wait(event: &str, payload: &Value) -> (Value, Value) {
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &start(Agent::Claude, "a", "startup"),
+    );
+    fixture.send(
+        Agent::Claude,
+        "UserPromptSubmit",
+        &json!({"session_id": "a"}),
+    );
+    fixture.send(
+        Agent::Claude,
+        "PermissionRequest",
+        &json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash"}),
+    );
+    fixture.send(Agent::Claude, event, payload);
+    (last_body(&fixture), fixture.record("a"))
+}
+
+#[test]
+fn claude_child_waits_stay_independent_of_each_other_and_the_root() {
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &start(Agent::Claude, "a", "startup"),
+    );
+    fixture.send(
+        Agent::Claude,
+        "UserPromptSubmit",
+        &json!({"session_id": "a"}),
+    );
+    // Two children waiting: one child's next event clears only its own wait.
+    for id in ["w1", "w2"] {
+        fixture.send(
+            Agent::Claude,
+            "PermissionRequest",
+            &json!({"session_id": "a", "agent_id": id, "tool_name": "Bash"}),
+        );
+    }
+    fixture.send(
+        Agent::Claude,
+        "PostToolUse",
+        &json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash"}),
+    );
+    assert_eq!(last_body(&fixture)["phase"], "permission");
+
+    // The root's own wait survives another child's activity and settles on its own
+    // interrupt, which leaves the child's wait untouched.
+    fixture.send(
+        Agent::Claude,
+        "PermissionRequest",
+        &json!({"session_id": "a", "tool_name": "Bash"}),
+    );
+    fixture.send(
+        Agent::Claude,
+        "PreToolUse",
+        &json!({"session_id": "a", "agent_id": "w3", "tool_name": "Grep"}),
+    );
+    assert_eq!(last_body(&fixture)["phase"], "permission");
+    assert_eq!(fixture.record("a")["ownPhase"], "permission");
+    fixture.send(
+        Agent::Claude,
+        "Interrupt",
+        &json!({"session_id": "a", "source": "user", "reason": "permission_denied"}),
+    );
+    let interrupted = last_body(&fixture);
+    assert_eq!(interrupted["event"], "Interrupt");
+    assert_eq!(interrupted["phase"], "permission");
+    assert_eq!(fixture.record("a")["ownPhase"], "idle");
+
+    // The child that answers its prompt reports through the session for that event,
+    // and the next root stop settles from the root's own phase.
+    fixture.send(
+        Agent::Claude,
+        "PostToolUse",
+        &json!({"session_id": "a", "agent_id": "w2", "tool_name": "Bash"}),
+    );
+    assert_eq!(last_body(&fixture)["event"], "child:PostToolUse");
+    assert_eq!(last_body(&fixture)["phase"], "working");
+    assert!(fixture.record("a").get("children").is_none());
+    fixture.send(Agent::Claude, "Stop", &json!({"session_id": "a"}));
+    assert_eq!(last_body(&fixture)["phase"], "idle");
+    assert_eq!(
+        fixture.store.running(&fixture.owner).unwrap()[0].phase,
+        Phase::Idle
+    );
+}
+
+#[test]
+fn claude_child_events_keep_the_background_task_count() {
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &start(Agent::Claude, "a", "startup"),
+    );
+    fixture.send(
+        Agent::Claude,
+        "UserPromptSubmit",
+        &json!({"session_id": "a"}),
+    );
+    fixture.send(
+        Agent::Claude,
+        "Stop",
+        &json!({"session_id": "a", "background_tasks": [
+                {"id": "w1", "type": "subagent", "status": "running"},
+                {"id": "w2", "type": "subagent", "status": "running"}
+        ]}),
+    );
+    assert_eq!(last_body(&fixture)["activity"]["subagents"], 2);
+    // A child event keeps the reported count instead of replacing it with its prompt.
+    fixture.send(
+        Agent::Claude,
+        "PermissionRequest",
+        &json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash"}),
+    );
+    let asked = last_body(&fixture);
+    assert_eq!(asked["phase"], "permission");
+    assert_eq!(asked["activity"]["subagents"], 2);
+}
+
+#[test]
+fn claude_stopped_roots_settle_idle_unless_a_child_waits() {
+    // A started child's ordinary work never holds the session, so a StopFailure or
+    // Interrupt with live listed children settles idle with its problem, as on main —
+    // and a synchronous Stop with an empty list settles idle the same way.
+    for (event, tasks, problem) in [
+        (
+            "StopFailure",
+            json!([{"id": "w1", "type": "subagent", "status": "running"}]),
+            json!("rate_limited"),
+        ),
+        (
+            "Interrupt",
+            json!([{"id": "w1", "type": "subagent", "status": "running"}]),
+            Value::Null,
+        ),
+        ("Stop", json!([]), Value::Null),
+    ] {
+        let fixture = Fixture::new();
+        fixture.send(
+            Agent::Claude,
+            "SessionStart",
+            &start(Agent::Claude, "a", "startup"),
+        );
+        fixture.send(
+            Agent::Claude,
+            "UserPromptSubmit",
+            &json!({"session_id": "a"}),
+        );
+        fixture.send(
+            Agent::Claude,
+            "SubagentStart",
+            &json!({"session_id": "a", "agent_id": "w1"}),
+        );
+        fixture.send(
+            Agent::Claude,
+            event,
+            &json!({"session_id": "a", "error": "rate limited", "background_tasks": tasks}),
+        );
+        let settled = last_body(&fixture);
+        assert_eq!(settled["event"], event);
+        assert_eq!(settled["phase"], "idle", "{event}");
+        assert_eq!(settled["activity"]["problem"], problem, "{event}");
+        assert!(fixture.record("a").get("children").is_none(), "{event}");
+    }
+
+    // A stopped root still reports permission while a child waits, and a StopFailure
+    // keeps its problem token while doing so.
+    for (event, problem) in [
+        ("Stop", Value::Null),
+        ("StopFailure", json!("rate_limited")),
+        ("Interrupt", Value::Null),
+    ] {
+        let fixture = Fixture::new();
+        fixture.send(
+            Agent::Claude,
+            "SessionStart",
+            &start(Agent::Claude, "a", "startup"),
+        );
+        fixture.send(
+            Agent::Claude,
+            "UserPromptSubmit",
+            &json!({"session_id": "a"}),
+        );
+        fixture.send(
+            Agent::Claude,
+            "PermissionRequest",
+            &json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash"}),
+        );
+        fixture.send(
+            Agent::Claude,
+            event,
+            &json!({"session_id": "a", "error": "rate limited", "background_tasks": [
+                {"id": "w1", "type": "subagent", "status": "running"}
+            ]}),
+        );
+        let stopped = last_body(&fixture);
+        assert_eq!(stopped["event"], event);
+        assert_eq!(stopped["phase"], "permission", "{event}");
+        assert_eq!(stopped["activity"]["problem"], problem, "{event}");
+    }
+}
+
+#[test]
+fn claude_stop_clears_only_the_waits_its_list_shows_gone() {
+    // Two children wait while the root rests; a Stop that names one finished and the
+    // other live clears exactly the named one.
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &start(Agent::Claude, "a", "startup"),
+    );
+    for id in ["w1", "w2"] {
+        fixture.send(
+            Agent::Claude,
+            "PermissionRequest",
+            &json!({"session_id": "a", "agent_id": id, "tool_name": "Bash"}),
+        );
+    }
+    fixture.send(
+        Agent::Claude,
+        "Stop",
+        &json!({"session_id": "a", "background_tasks": [
+            {"id": "w1", "type": "subagent", "status": "completed"},
+            {"id": "w2", "type": "subagent", "status": "running"}
+        ]}),
+    );
+    let stopped = last_body(&fixture);
+    assert_eq!(stopped["event"], "Stop");
+    assert_eq!(stopped["phase"], "permission");
+    // The still-listed child's wait survives the Stop and settles on its own next
+    // event; the named-finished child's wait is gone, so the session then rests.
+    fixture.send(
+        Agent::Claude,
+        "PostToolUse",
+        &json!({"session_id": "a", "agent_id": "w2", "tool_name": "Bash"}),
+    );
+    let answered = last_body(&fixture);
+    assert_eq!(answered["event"], "child:PostToolUse");
+    assert_eq!(answered["phase"], "working");
+    fixture.send(Agent::Claude, "Stop", &json!({"session_id": "a"}));
+    let settled = last_body(&fixture);
+    assert_eq!(settled["event"], "Stop");
+    assert_eq!(settled["phase"], "idle");
+}
+
+#[test]
+fn claude_child_events_before_any_root_record_leave_no_working_hold() {
+    // Hooks can be installed mid-session, so a child's event can be the first one seen.
+    // Its ordinary work reports through the record's own phase and never enters the
+    // children map, so an interrupt settles as on main.
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "PreToolUse",
+        &json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash"}),
+    );
+    let started = last_body(&fixture);
+    assert_eq!(started["phase"], "working");
+    assert!(fixture.record("a").get("children").is_none());
+    fixture.send(
+        Agent::Claude,
+        "Interrupt",
+        &json!({"session_id": "a", "source": "user", "reason": "permission_denied"}),
+    );
+    assert_eq!(last_body(&fixture)["phase"], "idle");
+
+    // A child's permission prompt as the first event opens a tracked wait that survives
+    // the root's own first activity.
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "PermissionRequest",
+        &json!({"session_id": "a", "agent_id": "w1", "tool_name": "Bash"}),
+    );
+    assert_eq!(last_body(&fixture)["phase"], "permission");
+    fixture.send(
+        Agent::Claude,
+        "UserPromptSubmit",
+        &json!({"session_id": "a"}),
+    );
+    assert_eq!(last_body(&fixture)["phase"], "permission");
+}
+
+#[test]
+fn claude_child_ids_stay_out_of_storage_sinks_and_diagnostics() {
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &start(Agent::Claude, "a", "startup"),
+    );
+    fixture.send(
+        Agent::Claude,
+        "UserPromptSubmit",
+        &json!({"session_id": "a"}),
+    );
+    fixture.send(
+        Agent::Claude,
+        "PermissionRequest",
+        &json!({"session_id": "a", "agent_id": "worker-w1", "tool_name": "Bash"}),
+    );
+    fixture.send(
+        Agent::Claude,
+        "Stop",
+        &json!({"session_id": "a", "background_tasks": [
+            {"id": "worker-w1", "type": "subagent", "status": "running"}
+        ]}),
+    );
+    assert_eq!(last_body(&fixture)["phase"], "permission");
+    let key = format!("prov:{}", crate::children::child_key("worker-w1"));
+    assert_eq!(fixture.record("a")["children"][&key], "permission");
+    let mut outputs = fixture.bodies();
+    outputs.extend(fixture.records().into_iter().map(|(_, record)| record));
+    for output in &outputs {
+        let encoded = output.to_string();
+        assert!(!encoded.contains("worker-w1"), "leaked: {encoded}");
+    }
+    let health = serde_json::to_string(&fixture.store.health_problems().unwrap()).unwrap();
+    assert!(!health.contains("worker-w1"), "leaked: {health}");
 }
 
 #[test]
@@ -2020,6 +2540,44 @@ fn delivery_converges_on_the_stored_aggregate() {
     assert_eq!(bodies[2]["phase"], "idle");
     assert_eq!(bodies[3]["event"], "resend:child:SubagentStart");
     assert_eq!(bodies[3]["phase"], "working");
+    assert_eq!(bodies[3]["bindingId"], bodies[2]["bindingId"]);
+}
+
+#[test]
+fn claude_delivery_converges_on_a_stored_child_permission_wait() {
+    let fixture = Fixture::new();
+    fixture.send(
+        Agent::Claude,
+        "SessionStart",
+        &start(Agent::Claude, "a", "startup"),
+    );
+    fixture.send(
+        Agent::Claude,
+        "UserPromptSubmit",
+        &json!({"session_id": "a"}),
+    );
+    let (path, _) = fixture
+        .records()
+        .into_iter()
+        .find(|(_, value)| value["session"]["id"] == "a")
+        .unwrap();
+    // Stands in for a concurrent child permission request stored during our fan-out.
+    *fixture.sink.1.lock().unwrap() = Some(Box::new(move || {
+        let mut record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        record["event"] = json!("child:PermissionRequest");
+        record["phase"] = json!("permission");
+        let key = format!("prov:{}", crate::children::child_key("w1"));
+        record["children"] = json!({ key: "permission" });
+        record["ownPhase"] = json!("working");
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    }));
+    fixture.send(Agent::Claude, "Stop", &json!({"session_id": "a"}));
+    let bodies = fixture.bodies();
+    assert_eq!(bodies.len(), 4);
+    assert_eq!(bodies[2]["event"], "Stop");
+    assert_eq!(bodies[2]["phase"], "idle");
+    assert_eq!(bodies[3]["event"], "resend:child:PermissionRequest");
+    assert_eq!(bodies[3]["phase"], "permission");
     assert_eq!(bodies[3]["bindingId"], bodies[2]["bindingId"]);
 }
 
@@ -3140,6 +3698,7 @@ fn a_subagent_event_keeps_the_root_settings_but_reports_its_tool() {
     );
 
     let last = last_body(&fixture);
+    assert_eq!(last["event"], "child:PreToolUse");
     assert_eq!(last["session"]["effort"], "high");
     assert_eq!(last["session"]["permissionMode"], "default");
     assert_eq!(last["activity"]["tool"], "Grep");

@@ -1,5 +1,5 @@
 use crate::agents::SubagentSource;
-use crate::children::Children;
+use crate::children::{ChildLiveness, Children};
 use crate::protocol::{Activity, Phase, SessionIdentity};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -56,6 +56,9 @@ pub(crate) struct EventTraits {
     pub subagent_origin: bool,
     pub live_background_children: Option<u32>,
     pub stop_activity: Option<StopActivity>,
+    // Which tracked children a root turn-end payload still reports live; None unless the
+    // payload carried a well-formed list.
+    pub child_liveness: Option<ChildLiveness>,
 }
 
 // What a Claude root Stop or StopFailure reported about non-child background work and
@@ -328,13 +331,14 @@ pub(crate) fn child_activity(
     root: &Activity,
     details: &Details,
     aggregate: Transition,
+    traits: &EventTraits,
     subagents: u32,
 ) -> Activity {
     Activity {
-        tool: if is_active(aggregate.after) {
-            details.tool.apply(root.tool.clone())
-        } else {
+        tool: if traits.turn_start || !is_active(aggregate.after) {
             None
+        } else {
+            details.tool.apply(root.tool.clone())
         },
         subagents,
         ..root.clone()
@@ -350,7 +354,7 @@ pub(crate) fn subagent_count(
     match source {
         SubagentSource::Unreported => 0,
         SubagentSource::BackgroundTasks => traits.live_background_children.unwrap_or_else(|| {
-            if traits.turn_start {
+            if traits.turn_start && !traits.subagent_origin {
                 0
             } else {
                 previous.map_or(0, |activity| activity.subagents)
@@ -761,6 +765,16 @@ mod tests {
             subagent_count(tasks, &Children::new(), Some(&previous), &turn()),
             0
         );
+        // A child's own turn start keeps the root's reported count.
+        let child_turn = EventTraits {
+            turn_start: true,
+            subagent_origin: true,
+            ..EventTraits::default()
+        };
+        assert_eq!(
+            subagent_count(tasks, &Children::new(), Some(&previous), &child_turn),
+            3
+        );
         assert_eq!(subagent_count(tasks, &Children::new(), None, &none), 0);
         assert_eq!(
             subagent_count(
@@ -781,7 +795,13 @@ mod tests {
             problem: set("overloaded"),
             ..Details::default()
         };
-        let fed = child_activity(&root, &details, Transition::steady(Phase::Working), 1);
+        let fed = child_activity(
+            &root,
+            &details,
+            Transition::steady(Phase::Working),
+            &EventTraits::default(),
+            1,
+        );
         assert_eq!(
             fed,
             Activity {
@@ -790,7 +810,13 @@ mod tests {
                 ..root
             }
         );
-        let settled = child_activity(&fed, &Details::default(), working_to(Phase::Idle), 0);
+        let settled = child_activity(
+            &fed,
+            &Details::default(),
+            working_to(Phase::Idle),
+            &EventTraits::default(),
+            0,
+        );
         assert_eq!(settled.tool, None);
     }
 
@@ -823,8 +849,13 @@ mod tests {
             );
             assert_eq!(root_result.tool, None, "{transition:?}");
 
-            let child_result =
-                child_activity(&activity(Some("Bash"), None), &input_req, transition, 0);
+            let child_result = child_activity(
+                &activity(Some("Bash"), None),
+                &input_req,
+                transition,
+                &EventTraits::default(),
+                0,
+            );
             assert_eq!(child_result.tool, None, "{transition:?}");
         }
 

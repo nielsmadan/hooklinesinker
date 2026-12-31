@@ -1,6 +1,6 @@
 # 0003 — Aggregate child agents onto the root's record
 
-**Status:** accepted
+**Status:** accepted; Claude's child tracking is superseded by [0010](0010-claude-child-permission-waits.md), which tracks only permission waits.
 **Recorded:** 2026-10-08, with the child-agent phase tracking implementation.
 
 ## Context

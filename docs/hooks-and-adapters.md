@@ -109,10 +109,12 @@ it idle; `request_user_input` also maps to idle for its own binding while latchi
 without setting `awaitingUser`.
 Codex's `SubagentStart`/`SubagentStop` map to working/idle like any other event, but only ever
 have a visible effect through a root's tracked children — a subagent event with no known root
-starts a parallel binding that tracks that one child, so it still reports working, then idle. Claude's `Stop` stays `working` instead of
-settling `idle` when `background_tasks[]` still names a live subagent, workflow, teammate, MCP
-task, or cloud session; Claude's `SubagentStop` is left unsubscribed so a child finishing still
-cannot mark its still-working parent idle on its own. Qwen's `SessionDelete` is also left
+starts a parallel binding that tracks that one child, so it still reports working, then idle.
+Claude tracks its children's open permission waits on the root's record (a start never creates
+an entry; a child's ordinary work reports through the event alone), and its `Stop` stays
+`working` instead of settling `idle` when `background_tasks[]` still names a live subagent,
+workflow, teammate, MCP task, or cloud session; Claude's `SubagentStop` is left unsubscribed so
+a child finishing still cannot mark its still-working parent idle on its own. Qwen's `SessionDelete` is also left
 unsubscribed because it names a different conversation (invoking `ingest` directly with either
 unsubscribed event records an unrecognized-event diagnostic rather than silently ignoring it).
 

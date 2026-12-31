@@ -55,6 +55,8 @@ macro_rules! event {
 use DetailRole::{ToolEnd, ToolStart, TurnStart};
 use EventAction::{Annotate, Refresh, Remove, Update};
 
+// SubagentStop stays deliberately unsubscribed (decision 0010): a child finishing must
+// not settle its still-working parent.
 pub(crate) const CLAUDE: &[EventSpec] = &[
     event!("SessionStart", None, 5, Update(Phase::Idle)),
     event!("SessionEnd", None, 5, Remove),

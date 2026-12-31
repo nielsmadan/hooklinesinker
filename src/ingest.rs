@@ -1074,7 +1074,7 @@ mod tests {
     fn convergence_applies_to_hosts_that_can_deliver_out_of_order() {
         for (agent, scope, expected) in [
             (Agent::Droid, HookScope::Standard, true),
-            (Agent::Claude, HookScope::Standard, false),
+            (Agent::Claude, HookScope::Standard, true),
             (Agent::Cursor, HookScope::Standard, true),
             (Agent::Opencode, HookScope::Standard, false),
             (Agent::Opencode, HookScope::OpenCodeServer, true),

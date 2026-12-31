@@ -1,4 +1,5 @@
 use crate::agents::{EventSource, SubagentSource, profile};
+use crate::children::{ChildLiveness, child_key};
 use crate::details::{
     DetailKind, Details, EventTraits, Field, HookScope, StopActivity, effort_field, percent_field,
     problem_field, text_field,
@@ -69,6 +70,12 @@ where
     })
 }
 
+fn is_child_work_entry(task: &serde_json::Map<String, serde_json::Value>) -> bool {
+    task.get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|task_type| CHILD_WORK_TYPES.contains(&task_type))
+}
+
 fn live_child_count(value: &serde_json::Value) -> usize {
     let Some(tasks) = value.as_array() else {
         return 0;
@@ -79,11 +86,7 @@ fn live_child_count(value: &serde_json::Value) -> usize {
             let Some(task) = task.as_object() else {
                 return false;
             };
-            let is_child_type = task
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|t| CHILD_WORK_TYPES.contains(&t));
-            is_child_type && task_is_live(task)
+            is_child_work_entry(task) && task_is_live(task)
         })
         .count()
 }
@@ -121,6 +124,42 @@ fn claude_stop_activity(native: &serde_json::Value) -> StopActivity {
         background_task_ids,
         scheduled_wakeup_ids,
     }
+}
+
+// A root Claude turn-end's background task list is the only reliable evidence that a
+// tracked child disappeared; absent or malformed lists carry none, and a non-object
+// entry counts as anonymous live work because it cannot be identified.
+fn child_liveness_value(native: &serde_json::Value) -> Option<ChildLiveness> {
+    let tasks = native
+        .get("background_tasks")
+        .and_then(serde_json::Value::as_array)?;
+    let mut liveness = ChildLiveness::default();
+    for task in tasks {
+        let Some(object) = task.as_object() else {
+            liveness.anonymous_live = true;
+            continue;
+        };
+        if !is_child_work_entry(object) {
+            continue;
+        }
+        let id = object
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        match (id, task_is_live(object)) {
+            (Some(id), true) => {
+                let key = child_key(id);
+                liveness.listed.insert(key.clone());
+                liveness.live.insert(key);
+            }
+            (Some(id), false) => {
+                liveness.listed.insert(child_key(id));
+            }
+            (None, true) => liveness.anonymous_live = true,
+            (None, false) => {}
+        }
+    }
+    Some(liveness)
 }
 
 fn count_live_background_tasks(tasks: &[serde_json::Value]) -> u32 {
@@ -361,6 +400,10 @@ fn read_traits(
     let reports_tasks = profile(agent).subagent_source == SubagentSource::BackgroundTasks;
     let subagent_origin = !matches!(agent, Agent::Devin | Agent::Copilot | Agent::Cursor)
         && subagent_id(native).is_some();
+    // The Stop-payload derivations below share this gate so counts and liveness cannot
+    // drift apart.
+    let claude_turn_end =
+        agent == Agent::Claude && matches!(event, "Stop" | "StopFailure") && !subagent_origin;
     EventTraits {
         kind,
         turn_start: role == DetailRole::TurnStart,
@@ -376,10 +419,10 @@ fn read_traits(
             .get("background_tasks")
             .filter(|tasks| reports_tasks && tasks.is_array())
             .map(|tasks| u32::try_from(live_child_count(tasks)).unwrap_or(u32::MAX)),
-        stop_activity: (agent == Agent::Claude
-            && matches!(event, "Stop" | "StopFailure")
-            && !subagent_origin)
-            .then(|| claude_stop_activity(native)),
+        stop_activity: claude_turn_end.then(|| claude_stop_activity(native)),
+        child_liveness: claude_turn_end
+            .then(|| child_liveness_value(native))
+            .flatten(),
     }
 }
 

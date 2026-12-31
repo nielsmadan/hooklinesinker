@@ -85,7 +85,7 @@ ledger transaction in `state.rs`:
 
 | Agent | Foreground selection and replacement | Parallel protection |
 |---|---|---|
-| Claude | Ordinary activity; `SessionStart source: resume` reactivates a retired binding | `source: fork` starts parallel; `agent_id` identifies child activity |
+| Claude | Ordinary activity; `SessionStart source: resume` reactivates a retired binding | `source: fork` starts parallel; `agent_id` attaches to the root's tracked children, where a child's open permission wait is kept and cleared (only waits are tracked — a child's ordinary work holds the session through the `Stop` background list, not the map) |
 | Codex | Ordinary activity, including a root `source: fork`; `source: resume` reactivates | Any event carrying `agent_id` attaches to the root's tracked children instead of starting its own binding (only `SubagentStart` creates a new entry there); an `agent_id` with no known root starts a parallel binding that tracks that one child; app-server and legacy mcp-server modes stay independent |
 | Droid | Ordinary activity; `SessionStart source: resume` reactivates | A child `SessionStart` naming its parent's (or grandparent's) `calling_session_id` attaches to that root instead of starting its own session; distinct owner processes stay independent; ambiguous same-process sessions are retained conservatively |
 | Qwen | Ordinary activity, including `source: branch`; `source: resume` reactivates | ACP/serve modes and attributed `source_type`/`source_id` sessions stay independent |
@@ -175,7 +175,7 @@ and a fresh `observedAt`. Sweeping preserves the last phase, so consumers must
 honor `running: false` independently of phase. When a superseded foreground
 binding is retired instead, its emitted `swept` event recomputes `phase` from
 `ownPhase` with all tracked children set `idle` and clears `activity.subagents`
-(for tracked-child agents) and `activity.tool` (when the resulting phase is no
+(for Codex and Droid, whose count comes from the children map) and `activity.tool` (when the resulting phase is no
 longer `working` or `permission`).
 
 Keeping deletion inside ingest preserves the removal event for push consumers.
@@ -196,9 +196,13 @@ actually waits; it never sends an approval to the host.
 Claude reports `permission` while waiting for an answer to a question or for tool
 approval. The binding stays running. Tool completion, tool failure, or a new user
 prompt reports `working`. A Claude Code `Interrupt` reports `idle` when
-the turn ends. Marked child events use the same mapping within their session.
+the turn ends. A marked child event keeps the root's own phase and other children's waits
+intact: its phase joins that one event's aggregate and its tool feeds `activity.tool`, the
+child's own open wait is cleared by that same event, and a child's own permission request
+opens a tracked wait (below) instead of overwriting the root.
 
-A session can track child agents (Codex subagents, Droid Task children) on its own ledger
+A session can track child agents (Codex subagents, Claude subagents' permission waits,
+Droid Task children) on its own ledger
 record. The aggregate rule: `permission` if the session's own phase or any tracked child is
 `permission`; else `working` if the session's own phase is `idle` or `unknown` and any child is
 `working` or `compacting` or the session is held for a wake (below); else the session's own
@@ -220,7 +224,10 @@ entry — an idle one may be reopened — and otherwise changes nothing, with on
 child's own permission request, seen before its start event (or without one ever arriving),
 creates a provisional entry so the approval prompt is not lost. A provisional entry is promoted
 to a normal one by the child's start event, is otherwise cleared by that child's next
-non-permission event, and never holds the session `working` on its own.
+non-permission event, and never holds the session `working` on its own. Claude's start never
+creates an entry — its children map holds a child only while a permission wait is open, so
+every Claude wait is provisional and cleared by the child's next non-permission event or by
+disappearance evidence from a root turn-end payload.
 
 A child's phase follows its own event: its stop event or `running: false` sets it `idle`; a
 mapped `permission` sets it `permission` (this includes Codex `PreToolUse` for
@@ -284,15 +291,29 @@ Each agent sources child tracking differently:
   events do not, and a child's `permission` still outranks it. If the wake never comes, the
   parent reads `working` until its next own event. Codex completions do not wake the parent,
   so Codex never holds (`completion_wakes_root` in [`agents.rs`](../src/agents.rs)).
-- **Claude Code** is stateless here: `Stop` stays `working` instead of settling `idle` when
-  `background_tasks[]` still lists an entry of type `subagent`, `workflow`, `teammate`,
-  `MCP task`, or `cloud session` with no `status` field or a `status` of `running`/`pending`; no
-  `children` map is kept, and Claude's `SubagentStop` stays outside the installed vocabulary.
+- **Claude Code** tracks only waits: a child's permission request (with or without a seen
+  `SubagentStart`) holds a provisional entry that keeps the aggregate `permission` across the
+  root's own prompts, tools, `Stop` and `StopFailure`, and another child's activity. The
+  child's next non-permission event clears its wait; a root `Stop` or `StopFailure` whose
+  `background_tasks[]` is a well-formed array clears every wait the list cannot still show
+  live — an entry that names the child finished, an empty list, or only different identified
+  live children. A live entry without an ID, or an absent or malformed list, keeps every
+  wait the list does not itself name finished. `Stop` stays `working` instead of settling `idle` when `background_tasks[]` still
+  lists an entry of type `subagent`, `workflow`, `teammate`, `MCP task`, or `cloud session`
+  with no `status` field or a `status` of `running`/`pending`; a child's ordinary work never
+  enters the map, so `StopFailure` and `Interrupt` settle `idle` with their problem unless a
+  child waits, and Claude's `SubagentStop` stays outside the installed vocabulary. A root
+  `Interrupt` settles only the root's own dialog; child waits are independent of it.
   Non-child background work (a live `shell`, `monitor`, or future-type task) and
   session-scoped scheduled wakeups do **not** hold the session `working`: a root `Stop` with
   only those settles `idle` while `activity.backgroundTasks` and `activity.scheduledWakeups`
   (with their ID lists) explain what will wake it again — see
-  [session details](#session-details).
+  [session details](#session-details). An untracked child event still reports through the
+  root — its phase joins that one event's aggregate and its tool feeds `activity.tool` —
+  with no entry stored. A child's next non-permission event clears its own wait and leaves
+  every other wait open, and a root `Stop` or `StopFailure` reports `permission` while any
+  wait remains. A list entry's `id` is matched against the tracked child keys by the same
+  digest, so the payload's raw id is never stored.
 - **Pi** and **OpenCode** track children inside their adapters instead of this ledger — see
   [hooks and adapters](hooks-and-adapters.md).
 
