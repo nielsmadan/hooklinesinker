@@ -107,7 +107,7 @@ hooklinesinker sessions --json
 3. Check `doctor` for a broken active executable, invalid records, recent non-sink health
    problems, and sink status. It exits nonzero on a failing check. `sink_state` and
    `last_sink_error` remain informational (`ok: true`) when a sink is failing, while unreadable
-   or corrupt `sinks.json` or `health.json` fails its check. `ingest_problems` surfaces recent
+   or corrupt `sinks.json`, `health.json` or `ingest-failures.json` fails its check. `ingest_problems` surfaces recent
    non-sink health problems (`ingest`, `sweep`, and `other`) from the last ten minutes.
    `dead_records` is a count, not a cleanup action. If a webhook consumer is missing rows but
    `sessions --json` shows them, inspect `sink_state` in `doctor` and have the consumer
@@ -185,6 +185,7 @@ these roots:
 | State | `status.lock` | Lock serializing ledger, revision clock, health, and sink-state updates |
 | State | `consumers/` | Registered consumers |
 | State | `consumers.lock` | Lock serializing consumer registry reads and writes |
+| State | `ingest-failures.json`, `ingest-failures.lock` | Pi idle writes that missed the ledger, and their own lock, usable while `status.lock` is held |
 | State | `health.json`, `sinks.json` | Recent problems and sink backoff |
 | State | `revisions.json`, `revisions.initialized` | Status revision clock and initialization marker |
 | State | `executable.json` | Declared executable path and its recorded owner UID, if set |

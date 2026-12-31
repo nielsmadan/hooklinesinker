@@ -43,6 +43,7 @@ in `hooklinesinker sessions`.
 - [0008: Sink backoff](decisions/0008-sink-backoff.md)
 - [0009: Status revisions, retention, and tmux refresh](decisions/0009-status-revisions.md)
 - [0010: Claude child permission waits](decisions/0010-claude-child-permission-waits.md)
+- [0011: Repeated Pi idle writes](decisions/0011-repeated-pi-idle-writes.md)
 
 Guides track current behavior. Decision records and dated test observations describe the
 conditions under which they were recorded.

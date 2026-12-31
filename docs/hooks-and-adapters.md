@@ -85,10 +85,11 @@ seconds. Codex includes the timeout in its trust computation.
 [`agents.rs`](../src/agents.rs) (`HookTarget::timeout_value`) converts them to the host's units
 when rendering configuration.
 
-Both TypeScript adapters spawn with argument arrays, discard child output, and
-resolve failures. Each invocation runs in its own process group and escalates from
+Both TypeScript adapters spawn with argument arrays, discard child output (Pi reads one
+[ledger receipt](#pi) from stdout), and resolve failures. Each invocation runs in its own process group and escalates from
 TERM to KILL within two seconds. Queued work uses the same deadline from enqueue time,
-so stale calls are dropped rather than starting late. Ingest shares a 1.5-second
+so stale calls are dropped rather than starting late. Pi's idle writes and what queues behind
+them are the exception, see [Pi](#pi). Ingest shares a 1.5-second
 cooperative deadline across storage locks, consumer lookup, sink delivery, convergence
 and best-effort health recording. Host timeouts and adapter timers remain the outer
 bound for stalled stdin or filesystem operations; handled errors exit zero.
@@ -385,6 +386,41 @@ whose `completionOwnerId` names another Pi process (for example one started befo
 `asyncRunsDir()` reads `PI_SUBAGENTS_TEMP_ROOT` when set, mirroring `pi-subagents`' own
 temp-root layout, and otherwise falls back to its default per-UID temp directory.
 `session_shutdown` forgets every live run.
+
+A settled status can miss the ledger while another process holds `status.lock`. For each write
+that reports idle (`agent_settled`, or `session_compact_idle` after a manual compaction), the
+adapter sets `HOOKLINESINKER_INGEST_ATTEMPT` to `<attempt>/<max attempts>`. For those two Pi
+events, `ingest` then prints one line on stdout once the ledger step ends and before any sink
+delivery:
+
+| Receipt | Meaning | Adapter |
+|---|---|---|
+| `{"ledger":"accepted"}` | The ledger handled the event, whatever happens to delivery | Done |
+| `{"ledger":"busy"}` | The lock stayed held until the deadline, so nothing was written | Tries again |
+| `{"ledger":"error"}` | The lock could not be opened, or the update failed after it was taken | Done |
+| none | An older binary, a helper that was killed or did not start, a failure before the ledger step, or an event without a session ID | Done, since the write may have landed |
+
+The adapter also tries again when its queue was full. It makes at most four attempts, the later
+ones 0.5, 2 and 8 seconds after the previous one ended. Pi's handler waits at most two seconds,
+even while the first attempt is still queued behind other hooks. Each attempt gets its own two
+seconds once it starts, so its helper can report a busy ledger before the adapter stops it. Hooks
+queued behind it are not charged for that time, and their handlers also wait at most two seconds.
+`session_shutdown` gives everything still queued two seconds in total; a `quit` then sends its own
+event with the usual limit.
+After `busy` the adapter moves on at once and gives the helper up to two more seconds to record the failure.
+Pending attempts do not keep Pi from exiting.
+
+A later status event, `session_start` or `session_shutdown` ends the retries. A newly started
+async run also takes the place of a first attempt still in the queue, and is reported as the
+usual hold. If the pending write was already running in the background, its helper is stopped,
+unless its receipt shows that it is past the lock and may be announcing removed sessions. A hold already running is left
+to finish. Name, model and effort changes are merged into the pending write. A `problem` that has
+not reached the ledger is carried into the next hold or idle write of the same turn.
+
+An adapter from an older release sends no attempt number and its `ingest` calls behave as before.
+Attempts that end in `busy` or `error` are recorded in
+[`ingest-failures.json`](status-lifecycle.md#privacy-and-failures). Only Pi's idle writes are
+repeated. See [decision 0011](decisions/0011-repeated-pi-idle-writes.md).
 
 ## Validation
 

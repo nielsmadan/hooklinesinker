@@ -9,6 +9,8 @@ const HOOK_TIMEOUT_MS = 2000;
 // Reports working without starting a turn, so a held session keeps its tool, problem and turn count.
 const HELD_WORKING_EVENT = "session_compact_working";
 const MAX_PENDING_HOOKS = 32;
+const IDLE_RETRY_DELAYS_MS = [500, 2000, 8000];
+const MAX_RECEIPT_CHARS = 256;
 const MAX_ASYNC_RUN_ENTRIES = 256;
 const MAX_STATUS_FILE_BYTES = 64 * 1024;
 const RATE_LIMIT_ERRORS = [
@@ -39,8 +41,30 @@ interface HookRequest {
   fields?: PiHookFields;
 }
 
-interface HookOptions extends HookRequest {
+// `retry` means the ledger is known not to hold the event; every doubtful case is `done`.
+type HookOutcome = "retry" | "failed" | "done";
+
+interface IdleAttempt {
+  number: number;
+  cancelled: AbortSignal;
+}
+
+interface QueuedHook extends HookRequest {
+  idleAttempt?: IdleAttempt;
+}
+
+interface HookOptions extends QueuedHook {
   timeoutMs?: number;
+}
+
+interface PendingWrite {
+  request: HookRequest;
+  abort: AbortController;
+  // Set once no Pi handler waits for this write, so later activity may stop it.
+  background: boolean;
+  // Until its helper is launched, a hold can still take its place.
+  started: boolean;
+  timer?: NodeJS.Timeout;
 }
 
 interface PiContext {
@@ -273,29 +297,49 @@ async function liveAsyncRuns(runOwner: string): Promise<Map<string, number>> {
   }
 }
 
+function hookEnv(idleAttempt: IdleAttempt | undefined): NodeJS.ProcessEnv {
+  return idleAttempt === undefined
+    ? process.env
+    : {
+        ...process.env,
+        HOOKLINESINKER_INGEST_ATTEMPT: `${idleAttempt.number}/${IDLE_RETRY_DELAYS_MS.length + 1}`,
+      };
+}
+
+function receiptOutcome(receipt: string): HookOutcome {
+  const parsed: unknown = attempt(() => JSON.parse(receipt));
+  if (!isRecord(parsed)) return "done";
+  if (parsed.ledger === "busy") return "retry";
+  return parsed.ledger === "error" ? "failed" : "done";
+}
+
 function runHook({
   event,
   sessionId,
   fields,
+  idleAttempt,
   timeoutMs = HOOK_TIMEOUT_MS,
-}: HookOptions): Promise<void> {
+}: HookOptions): Promise<HookOutcome> {
   return new Promise((resolve) => {
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
     let forceTimer: NodeJS.Timeout | undefined;
+    let receipt = "";
+    let onAbort: (() => void) | undefined;
     const finish = () => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(forceTimer);
-      resolve();
+      if (onAbort) idleAttempt?.cancelled.removeEventListener("abort", onAbort);
+      resolve(receiptOutcome(receipt));
     };
 
     try {
       const child = spawn(
         HOOKLINESINKER_BIN,
         ["ingest", "--agent", "pi", "--event", event],
-        { detached: process.platform !== "win32", stdio: ["pipe", "ignore", "ignore"] }
+        { detached: process.platform !== "win32", stdio: ["pipe", "pipe", "ignore"], env: hookEnv(idleAttempt) }
       );
 
       const kill = (signal: NodeJS.Signals) => {
@@ -322,8 +366,33 @@ function runHook({
       }, timeoutMs);
       timer.unref?.();
 
+      onAbort = () => {
+        // A receipt means the helper is past the lock and may be announcing removed sessions.
+        if (receipt) return;
+        try {
+          kill("SIGKILL");
+        } catch {}
+        finish();
+      };
+      idleAttempt?.cancelled.addEventListener("abort", onAbort, { once: true });
+
       child.on("error", finish);
       child.on("close", finish);
+      // A failed spawn can leave no streams, so these stay below the error listener.
+      child.stdout.on("data", (chunk: Buffer) => {
+        receipt = (receipt + chunk.toString("utf8")).slice(0, MAX_RECEIPT_CHARS);
+        // Only the failure record is left to write, and killing the helper would lose it.
+        if (settled || receiptOutcome(receipt) !== "retry") return;
+        finish();
+        const recordTimer = setTimeout(() => {
+          try {
+            kill("SIGKILL");
+          } catch {}
+        }, HOOK_TIMEOUT_MS);
+        recordTimer.unref?.();
+        child.on("close", () => clearTimeout(recordTimer));
+      });
+      child.stdout.on("error", () => {});
       child.stdin.on("error", () => {});
 
       const native: NativeEvent = {};
@@ -333,6 +402,16 @@ function runHook({
     } catch {
       finish();
     }
+  });
+}
+
+function withinHookBudget(hook: Promise<unknown>): Promise<void> {
+  return new Promise((resolve) => {
+    const release = setTimeout(resolve, HOOK_TIMEOUT_MS);
+    void hook.finally(() => {
+      clearTimeout(release);
+      resolve();
+    });
   });
 }
 
@@ -362,6 +441,11 @@ export default function (pi: PiHost) {
   let pendingTurnProblem: TurnProblem | undefined;
   let epoch = 0;
   let completedDuringScan: Set<string> | undefined;
+  let pendingWrite: PendingWrite | undefined;
+  let unwrittenProblem: PiHookFields["problem"];
+  let lastWriteEndedAt = 0;
+  // Set while a session shuts down, so the whole queue drains within one hook budget.
+  let drainDeadline = Infinity;
 
   function pruneDeadRuns(): void {
     for (const [id, pid] of liveRuns) {
@@ -389,7 +473,8 @@ export default function (pi: PiHost) {
     }
   }
 
-  async function settleOrHold({ event, sessionId, fields }: HookRequest): Promise<void> {
+  async function settleOrHold({ event, sessionId, fields: reported }: HookRequest): Promise<void> {
+    const fields = withUnwrittenProblem(reported);
     pruneDeadRuns();
     if (liveRuns.size > 0) {
       heldWorking = true;
@@ -399,15 +484,88 @@ export default function (pi: PiHost) {
     }
     heldWorking = false;
     midTurn = false;
-    await queueHook({ event, sessionId, fields });
+    await writeIdle({ event, sessionId, fields });
+  }
+
+  // Kept until an idle write lands, so whichever status follows still reports it.
+  function withUnwrittenProblem(fields: PiHookFields | undefined): PiHookFields | undefined {
+    unwrittenProblem = fields?.problem ?? unwrittenProblem;
+    return unwrittenProblem ? { ...fields, problem: unwrittenProblem } : fields;
+  }
+
+  function supersedePendingWrite(): void {
+    if (!pendingWrite) return;
+    clearTimeout(pendingWrite.timer);
+    if (pendingWrite.background) pendingWrite.abort.abort();
+    pendingWrite = undefined;
+  }
+
+  // Returns within the usual hook budget even when the write is still queued behind others.
+  function writeIdle(request: HookRequest): Promise<void> {
+    supersedePendingWrite();
+    const write: PendingWrite = {
+      request: { ...request, fields: withUnwrittenProblem(request.fields) },
+      abort: new AbortController(),
+      background: false,
+      started: false,
+    };
+    pendingWrite = write;
+    return new Promise((resolve) => {
+      const release = setTimeout(() => {
+        write.background = true;
+        resolve();
+      }, HOOK_TIMEOUT_MS);
+      void tryIdleWrite(write, 1).finally(() => {
+        clearTimeout(release);
+        resolve();
+      });
+    });
+  }
+
+  async function tryIdleWrite(write: PendingWrite, number: number): Promise<void> {
+    const outcome = await enqueueHook({
+      ...write.request,
+      idleAttempt: { number, cancelled: write.abort.signal },
+    }, write);
+    if (pendingWrite !== write) return;
+    if (outcome === "done") unwrittenProblem = undefined;
+    const delay = outcome === "retry" ? IDLE_RETRY_DELAYS_MS[number - 1] : undefined;
+    if (delay === undefined) {
+      pendingWrite = undefined;
+      return;
+    }
+    write.background = true;
+    write.timer = setTimeout(() => void tryIdleWrite(write, number + 1), delay);
+    write.timer.unref?.();
+  }
+
+  function holdInsteadOf(write: PendingWrite): void {
+    if (!write.started) write.abort.abort();
+    supersedePendingWrite();
+    heldWorking = true;
+    midTurn = true;
+    const hold: PendingWrite = {
+      request: { ...write.request, event: HELD_WORKING_EVENT },
+      abort: new AbortController(),
+      background: true,
+      started: false,
+    };
+    pendingWrite = hold;
+    void enqueueHook(hold.request, hold).finally(() => {
+      if (pendingWrite === hold) pendingWrite = undefined;
+    });
   }
 
   function detailsFrom(ctx: PiContext): PiHookFields {
     return contextFields(ctx, attempt(() => pi.getSessionName?.()));
   }
 
-  function annotate(event: string, ctx: PiContext, fields: PiHookFields | undefined): Promise<void> {
-    return queueHook({ event, sessionId: rememberSessionId(ctx), fields });
+  async function annotate(event: string, ctx: PiContext, fields: PiHookFields | undefined): Promise<void> {
+    if (pendingWrite) {
+      const { request } = pendingWrite;
+      pendingWrite.request = { ...request, fields: { ...request.fields, ...fields } };
+    }
+    await withinHookBudget(enqueueHook({ event, sessionId: rememberSessionId(ctx), fields }));
   }
 
   function drainShutdownHook(request: HookRequest): Promise<void> {
@@ -420,23 +578,32 @@ export default function (pi: PiHost) {
     return settled;
   }
 
-  function queueHook(request: HookRequest): Promise<void> {
-    if (pendingHooks >= MAX_PENDING_HOOKS) return Promise.resolve();
+  // For events that report a status, which make a pending idle write obsolete.
+  async function queueHook(request: HookRequest): Promise<void> {
+    supersedePendingWrite();
+    await withinHookBudget(enqueueHook(request));
+  }
+
+  // A pending write gets its whole budget once it starts, or the helper is killed before it can
+  // report a busy ledger. Hooks queued behind it are not charged for that time.
+  function enqueueHook(request: QueuedHook, write?: PendingWrite): Promise<HookOutcome> {
+    if (pendingHooks >= MAX_PENDING_HOOKS) return Promise.resolve("retry");
     const queuedAt = Date.now();
     pendingHooks += 1;
-    const queued = hookQueue.then(() => {
-      const remaining = HOOK_TIMEOUT_MS - (Date.now() - queuedAt);
-      return remaining > 0
-        ? runHook({ ...request, timeoutMs: remaining })
-        : Promise.resolve();
+    const queued = hookQueue.then((): Promise<HookOutcome> | HookOutcome => {
+      const waited = write ? 0 : Date.now() - Math.max(queuedAt, lastWriteEndedAt);
+      const remaining = Math.min(HOOK_TIMEOUT_MS - waited, drainDeadline - Date.now());
+      if (remaining <= 0 || write?.abort.signal.aborted) return "retry";
+      if (!write) return runHook({ ...request, timeoutMs: remaining });
+      write.started = true;
+      return runHook({ ...request, timeoutMs: remaining }).finally(() => {
+        lastWriteEndedAt = Date.now();
+      });
     });
-    const settledQueue = queued.then(
-      () => {},
-      () => {},
-    ).finally(() => {
+    const settledQueue = queued.catch((): HookOutcome => "done").finally(() => {
       pendingHooks -= 1;
     });
-    hookQueue = settledQueue;
+    hookQueue = settledQueue.then(() => {});
     return settledQueue;
   }
 
@@ -474,6 +641,7 @@ export default function (pi: PiHost) {
     if (typeof payload.sessionId !== "string" || payload.sessionId !== session.runOwner) return;
     if (typeof payload.id !== "string" || !isValidPid(payload.pid)) return;
     liveRuns.set(payload.id, payload.pid);
+    if (pendingWrite && !heldWorking) holdInsteadOf(pendingWrite);
   });
   pi.events.on("subagent:async-complete", (payload) => {
     if (!session.ui) return;
@@ -491,11 +659,14 @@ export default function (pi: PiHost) {
     if (wasLive && liveRuns.size === 0 && heldWorking && payload.triggerTurn === false) {
       heldWorking = false;
       midTurn = false;
-      void queueHook({ event: "agent_settled", sessionId: session.id });
+      void writeIdle({ event: "agent_settled", sessionId: session.id });
     }
   });
 
   pi.on("session_start", async (event, ctx) => {
+    supersedePendingWrite();
+    drainDeadline = Infinity;
+    unwrittenProblem = undefined;
     pendingPermissionRequestIds.clear();
     pendingTurnProblem = undefined;
     if (ctx?.hasUI === false) {
@@ -532,6 +703,7 @@ export default function (pi: PiHost) {
     heldWorking = false;
     midTurn = true;
     pendingTurnProblem = undefined;
+    unwrittenProblem = undefined;
     await queueHook({
       event: "agent_start",
       sessionId: rememberSessionId(ctx),
@@ -596,6 +768,9 @@ export default function (pi: PiHost) {
 
   // Session switches are reconciled by the next session_start.
   pi.on("session_shutdown", async (event, ctx) => {
+    supersedePendingWrite();
+    drainDeadline = Date.now() + HOOK_TIMEOUT_MS;
+    unwrittenProblem = undefined;
     const wasUI = session.ui;
     const id = rememberSessionId(ctx);
     pendingPermissionRequestIds.clear();

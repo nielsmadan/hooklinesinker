@@ -15,8 +15,8 @@ use crate::processes::{ProcessLiveness, ProcessLookup, Timestamp};
 use crate::protocol::{Agent, StatusEvent};
 use crate::sinks::{HttpClient, SinkFanout, SinkStates, sink_backing_off, status_sink};
 use crate::state::{
-    CurrentStatus, HealthKind, HealthProblem, IngestSessionOutcome, IngestSignals, ResetOutcome,
-    StatusStore, SweepOutcome,
+    AttemptNumber, CurrentStatus, HealthKind, HealthProblem, IngestSessionOutcome, IngestSignals,
+    LedgerError, LedgerFailure, LedgerFailureCause, ResetOutcome, StatusStore, SweepOutcome,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Read};
@@ -31,6 +31,8 @@ const ENV_PROBE_BUDGET: Duration = Duration::from_millis(350);
 const ENV_PROBE_RESERVE: Duration = Duration::from_millis(1_000);
 const STATE_WRITE_RESERVE: Duration = Duration::from_millis(100);
 const HEALTH_WRITE_RESERVE: Duration = Duration::from_millis(50);
+// A busy ledger has used up the ingest budget, so recording that gets a little time of its own.
+const INGEST_FAILURE_BUDGET: Duration = Duration::from_millis(50);
 
 pub(crate) fn read_capped(reader: &mut impl Read, limit: u64) -> io::Result<String> {
     let mut buf = Vec::new();
@@ -48,11 +50,49 @@ pub(crate) struct IngestOutcome {
     pub problem: Option<String>,
 }
 
-// Ingest diagnostics other than the stdin read failure report without source provenance.
+// Ingest diagnostics other than stdin read failures and numbered attempts report without source provenance.
 const fn ingest_kind() -> HealthKind {
     HealthKind::Ingest {
         agent: None,
         event: None,
+        failure: None,
+    }
+}
+
+// What a caller that repeats missed writes learns about one attempt.
+pub(crate) type LedgerReceipt = Result<(), LedgerFailureCause>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct NumberedAttempt<'a> {
+    pub number: AttemptNumber,
+    pub send_receipt: &'a dyn Fn(LedgerReceipt),
+}
+
+impl NumberedAttempt<'_> {
+    // Sent before delivery, so a caller never repeats a write whose sink send was cut short.
+    fn finish(
+        self,
+        store: &StatusStore,
+        agent: Agent,
+        event: &str,
+        outcome: Result<(), &LedgerError>,
+    ) -> io::Result<()> {
+        let receipt = outcome.map_err(|e| e.cause);
+        (self.send_receipt)(receipt);
+        let Err(cause) = receipt else {
+            return Ok(());
+        };
+        store.record_ingest_failure(
+            HealthProblem::missed_ledger(
+                agent,
+                crate::normalize::known_hook_event(agent, event),
+                LedgerFailure {
+                    cause,
+                    number: self.number,
+                },
+            ),
+            Instant::now() + INGEST_FAILURE_BUDGET,
+        )
     }
 }
 
@@ -186,6 +226,7 @@ pub(crate) fn handle_ingest_with_env(
     event: &str,
     input: &str,
     hook_pid: u32,
+    attempt: Option<NumberedAttempt<'_>>,
     resolve_env: impl FnOnce(&serde_json::Value, Option<Instant>) -> HookEnvironment,
 ) -> IngestOutcome {
     let mut known_process = None;
@@ -235,13 +276,20 @@ pub(crate) fn handle_ingest_with_env(
     let prepared = match prepared {
         Ok(PreNormalize::Ready(prepared)) => prepared,
         Ok(PreNormalize::Ignored) => {
-            return handle_normalized_with(ctx, agent, event, Ok(Normalized::Ignored), None);
+            return handle_normalized_with(ctx, agent, event, Ok(Normalized::Ignored), None, None);
         }
         Ok(PreNormalize::Unrecognized) => {
-            return handle_normalized_with(ctx, agent, event, Ok(Normalized::Unrecognized), None);
+            return handle_normalized_with(
+                ctx,
+                agent,
+                event,
+                Ok(Normalized::Unrecognized),
+                None,
+                None,
+            );
         }
         Err(error) => {
-            return handle_normalized_with(ctx, agent, event, Err(error), None);
+            return handle_normalized_with(ctx, agent, event, Err(error), None, None);
         }
     };
 
@@ -250,7 +298,7 @@ pub(crate) fn handle_ingest_with_env(
     } else {
         match RecordLifecycle::from_value(agent, event, prepared.native(), prepared.session_id()) {
             Ok(lifecycle) => Some(lifecycle),
-            Err(error) => return handle_normalized_with(ctx, agent, event, Err(error), None),
+            Err(error) => return handle_normalized_with(ctx, agent, event, Err(error), None, None),
         }
     };
 
@@ -267,7 +315,7 @@ pub(crate) fn handle_ingest_with_env(
     {
         details.title = crate::details::Field::Set(title);
     }
-    handle_normalized_with(ctx, agent, event, Ok(normalized), lifecycle)
+    handle_normalized_with(ctx, agent, event, Ok(normalized), lifecycle, attempt)
 }
 
 #[cfg(test)]
@@ -279,7 +327,7 @@ pub(crate) fn handle_ingest(
     env: &HookEnvironment,
     hook_pid: u32,
 ) -> IngestOutcome {
-    handle_ingest_with_env(ctx, agent, event, input, hook_pid, |_, _| env.clone())
+    handle_ingest_with_env(ctx, agent, event, input, hook_pid, None, |_, _| env.clone())
 }
 
 #[cfg(test)]
@@ -302,7 +350,7 @@ pub(crate) fn handle_normalized(
         }
         other => (other, None),
     };
-    handle_normalized_with(ctx, agent, event, normalized, lifecycle)
+    handle_normalized_with(ctx, agent, event, normalized, lifecycle, None)
 }
 
 fn require_lifecycle(lifecycle: Option<RecordLifecycle>) -> io::Result<RecordLifecycle> {
@@ -320,6 +368,7 @@ fn handle_normalized_with(
     event: &str,
     normalized: io::Result<Normalized>,
     lifecycle: Option<RecordLifecycle>,
+    attempt: Option<NumberedAttempt<'_>>,
 ) -> IngestOutcome {
     let store = ctx.store;
     let mut forwarded: Option<StatusEvent> = None;
@@ -327,6 +376,7 @@ fn handle_normalized_with(
     let mut problems: Vec<HealthProblem> = Vec::new();
     let mut retired = SweepOutcome::default();
     let mut swept_with_ingest = false;
+    let mut recorded_apart = false;
 
     let outcome = normalized.and_then(|normalized| match normalized {
         Normalized::Ignored => Ok(()),
@@ -357,7 +407,12 @@ fn handle_normalized_with(
                 &details,
                 traits,
                 lifecycle,
-            )?;
+            );
+            recorded_apart = attempt.is_some_and(|attempt| {
+                let outcome = session_outcome.as_ref().map(|_| ());
+                attempt.finish(store, agent, event, outcome).is_ok()
+            });
+            let session_outcome = session_outcome.map_err(|e| e.source)?;
             if session_outcome.forward {
                 forwarded = Some(status_event);
             }
@@ -367,28 +422,23 @@ fn handle_normalized_with(
         }
     });
 
-    let ingest_failed = outcome.is_err();
-    if let Err(e) = outcome {
-        problems.push(HealthProblem::new(ingest_kind(), e.to_string()));
+    let ingest_problem = outcome.err().map(|e| e.to_string());
+    let ingest_failed = ingest_problem.is_some();
+    if !recorded_apart {
+        problems.extend(
+            ingest_problem
+                .iter()
+                .map(|message| HealthProblem::new(ingest_kind(), message)),
+        );
     }
-    problems.extend(
-        retired
-            .problems
-            .into_iter()
-            .map(|message| HealthProblem::new(HealthKind::Sweep, message)),
-    );
+    problems.extend(sweep_problems(retired.problems));
     let mut swept = retired.events;
     // A failed ingest has usually just timed out on the store lock; retrying the sweep would
     // wait on the same lock a second time and blow the host's hook budget.
     if !swept_with_ingest && !ingest_failed {
         match store.sweep(ctx.liveness) {
             Ok(outcome) => {
-                problems.extend(
-                    outcome
-                        .problems
-                        .into_iter()
-                        .map(|message| HealthProblem::new(HealthKind::Sweep, message)),
-                );
+                problems.extend(sweep_problems(outcome.problems));
                 swept.extend(outcome.events);
             }
             Err(e) => {
@@ -416,6 +466,18 @@ fn handle_normalized_with(
     {
         problems.extend(converge_status(ctx, sent, deadline, &fan_out.failed));
     }
+    IngestOutcome {
+        problem: record_problems(store, problems).or(ingest_problem),
+    }
+}
+
+fn sweep_problems(messages: Vec<String>) -> impl Iterator<Item = HealthProblem> {
+    messages
+        .into_iter()
+        .map(|message| HealthProblem::new(HealthKind::Sweep, message))
+}
+
+fn record_problems(store: &StatusStore, problems: Vec<HealthProblem>) -> Option<String> {
     let messages: Vec<String> = problems.iter().map(|p| p.message.clone()).collect();
     let mut problem = (!messages.is_empty()).then(|| messages.join("; "));
     if !problems.is_empty()
@@ -427,8 +489,7 @@ fn handle_normalized_with(
             None => health_error,
         });
     }
-
-    IngestOutcome { problem }
+    problem
 }
 
 // A consumer whose sink is down must not turn a completed reset into a failed one.
@@ -666,7 +727,7 @@ fn record_session_value(
     details: &Details,
     traits: EventTraits,
     mut lifecycle: RecordLifecycle,
-) -> io::Result<IngestSessionOutcome> {
+) -> Result<IngestSessionOutcome, LedgerError> {
     if status_event
         .process
         .as_ref()
@@ -1581,7 +1642,7 @@ mod tests {
             now,
         };
         let env_called = std::sync::atomic::AtomicBool::new(false);
-        let outcome = handle_ingest_with_env(&ctx, agent, event, input, 42, |_, _| {
+        let outcome = handle_ingest_with_env(&ctx, agent, event, input, 42, None, |_, _| {
             env_called.store(true, std::sync::atomic::Ordering::Relaxed);
             HookEnvironment::default()
         });
@@ -1834,15 +1895,22 @@ mod tests {
                 now,
             };
             let mut saw_deadline = false;
-            let outcome =
-                handle_ingest_with_env(&ctx, agent, event, payload, 42, |_, probe_deadline| {
+            let outcome = handle_ingest_with_env(
+                &ctx,
+                agent,
+                event,
+                payload,
+                42,
+                None,
+                |_, probe_deadline| {
                     saw_deadline = probe_deadline.is_some();
                     HookEnvironment {
                         cwd: "/tmp".into(),
                         host: "host".into(),
                         ..HookEnvironment::default()
                     }
-                });
+                },
+            );
             assert_eq!(outcome.problem, None, "{agent:?}");
             assert!(saw_deadline, "{agent:?}");
             assert_eq!(
@@ -1860,5 +1928,49 @@ mod tests {
                 "{agent:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_accepted_receipt_precedes_sink_delivery() {
+        let dir = TempDir::new("receipt-order");
+        let store = StatusStore::open(&dir.0).unwrap();
+        let consumers = ConsumerStore::open(&dir.0).unwrap();
+        consumers
+            .register(&crate::protocol::Consumer {
+                name: "sink".into(),
+                protocol: crate::protocol::PROTOCOL_VERSION,
+                capabilities: vec![crate::protocol::Capability::Status],
+                sink: Some("http://127.0.0.1:7483/hook".into()),
+            })
+            .unwrap();
+        let client = RecordingClient::default();
+        let ctx = IngestContext {
+            store: &store,
+            liveness: &NoProcessLookup,
+            consumers: Some(&consumers),
+            http_client: &client,
+            now: Timestamp::parse("2026-10-30T00:00:00Z").unwrap(),
+        };
+        let reports = std::cell::RefCell::new(Vec::new());
+        let report = |receipt| {
+            let delivered = client.bodies.lock().unwrap().len();
+            reports.borrow_mut().push((receipt, delivered));
+        };
+
+        handle_ingest_with_env(
+            &ctx,
+            Agent::Pi,
+            "agent_settled",
+            r#"{"session_id":"s"}"#,
+            1,
+            Some(NumberedAttempt {
+                number: AttemptNumber::parse("1/4").unwrap(),
+                send_receipt: &report,
+            }),
+            |_, _| HookEnvironment::default(),
+        );
+
+        assert_eq!(*reports.borrow(), [(Ok(()), 0)]);
+        assert_eq!(client.bodies.lock().unwrap().len(), 1);
     }
 }

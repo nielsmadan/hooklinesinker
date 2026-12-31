@@ -19,6 +19,8 @@ const MIN_NODE: (u32, u32) = (22, 6);
 const ADAPTER_HOOK_TIMEOUT_MS: u64 = 2_000;
 // The adapter's own timeout plus process spawn and kill on a loaded CI box.
 const HANG_BUDGET_MS: u64 = ADAPTER_HOOK_TIMEOUT_MS + 3_000;
+// Below the 2.7 s that the blocked hook and the delayed settlement take together.
+const HANDLER_BUDGET_MS: u64 = ADAPTER_HOOK_TIMEOUT_MS + 500;
 
 const PI_ADAPTER: &str = "adapters/pi-hooklinesinker.ts";
 const OPENCODE_ADAPTER: &str = "adapters/opencode-hooklinesinker.ts";
@@ -52,6 +54,7 @@ struct Run {
     registered_channels: Vec<String>,
     subscribed_channels: Vec<String>,
     elapsed_ms: u64,
+    handler_ms: Option<u64>,
     pulls_before_release: Option<u64>,
     warnings: Vec<String>,
 }
@@ -179,6 +182,7 @@ fn run_harness() -> Option<HashMap<String, Run>> {
                         registered_channels: string_list(&result["registeredChannels"]),
                         subscribed_channels: string_list(&result["subscribedChannels"]),
                         elapsed_ms: result["elapsedMs"].as_u64().unwrap_or_default(),
+                        handler_ms: result["handlerMs"].as_u64(),
                         pulls_before_release: result["pullsBeforeRelease"].as_u64(),
                         warnings: string_list(&result["warnings"]),
                     },
@@ -250,6 +254,37 @@ fn both_adapters_share_one_hook_budget() {
     );
 }
 
+// The ledger receipt and the cancellation of a superseded idle write.
+const PI_RUN_HOOK_ADDITIONS: &str = r#"idleAttempt,
+let receipt = "";
+let onAbort: (() => void) | undefined;
+if (onAbort) idleAttempt?.cancelled.removeEventListener("abort", onAbort);
+onAbort = () => {
+// A receipt means the helper is past the lock and may be announcing removed sessions.
+if (receipt) return;
+try {
+kill("SIGKILL");
+} catch {}
+finish();
+};
+idleAttempt?.cancelled.addEventListener("abort", onAbort, { once: true });
+
+// A failed spawn can leave no streams, so these stay below the error listener.
+child.stdout.on("data", (chunk: Buffer) => {
+receipt = (receipt + chunk.toString("utf8")).slice(0, MAX_RECEIPT_CHARS);
+// Only the failure record is left to write, and killing the helper would lose it.
+if (settled || receiptOutcome(receipt) !== "retry") return;
+finish();
+const recordTimer = setTimeout(() => {
+try {
+kill("SIGKILL");
+} catch {}
+}, HOOK_TIMEOUT_MS);
+recordTimer.unref?.();
+child.on("close", () => clearTimeout(recordTimer));
+});
+child.stdout.on("error", () => {});"#;
+
 #[test]
 fn both_adapters_share_one_run_hook_implementation() {
     // The two files cannot import a common module, so drift is only caught by comparing them.
@@ -257,14 +292,390 @@ fn both_adapters_share_one_run_hook_implementation() {
         run_hook_body(&std::fs::read_to_string(repo_root().join(OPENCODE_ADAPTER)).unwrap());
     let pi = run_hook_body(&std::fs::read_to_string(repo_root().join(PI_ADAPTER)).unwrap());
 
+    let expected = opencode
+        .replace("HOST_CONFIG.agent", "\"pi\"")
+        .replace("Promise<void>", "Promise<HookOutcome>")
+        .replace("resolve();", "resolve(receiptOutcome(receipt));")
+        .replace(
+            r#"stdio: ["pipe", "ignore", "ignore"] }"#,
+            r#"stdio: ["pipe", "pipe", "ignore"], env: hookEnv(idleAttempt) }"#,
+        );
+    let mut shared = expected.lines().peekable();
+    let additions: Vec<&str> = pi
+        .lines()
+        .filter(|line| shared.next_if_eq(line).is_none())
+        .map(str::trim)
+        .collect();
+    assert_eq!(shared.next(), None, "Pi's runHook lost this shared line");
     assert_eq!(
-        opencode.replace("HOST_CONFIG.agent", "\"pi\""),
-        pi,
-        "runHook bodies diverge beyond the agent name"
+        additions.join("\n"),
+        PI_RUN_HOOK_ADDITIONS,
+        "Pi's runHook gained a line the other adapter lacks"
     );
 }
 
 // MARK: - Pi
+
+const TURN_EVENTS: [&str; 3] = ["session_start", "agent_start", "agent_settled"];
+
+fn attempts(run: &Run) -> Vec<&str> {
+    run.invocations
+        .iter()
+        .filter_map(|invocation| invocation["attempt"].as_str())
+        .filter(|attempt| !attempt.is_empty())
+        .collect()
+}
+
+fn events_after_the_failed_settlement(run: &Run) -> Vec<String> {
+    let events = run.events();
+    assert_eq!(events[..3], TURN_EVENTS);
+    events[3..].to_vec()
+}
+
+#[test]
+fn pi_retries_a_settlement_the_ledger_never_took() {
+    let Some(run) = run("pi:idle_retry_recovers:busy-2") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["agent_settled", "agent_settled"]
+    );
+    assert_eq!(attempts(run), ["1/4", "2/4", "3/4"]);
+    for index in 2..5 {
+        assert_eq!(run.stdin(index)["session_id"], "pi-parent");
+        assert_eq!(run.stdin(index)["problem"], "interrupted");
+    }
+}
+
+#[test]
+fn pi_stops_retrying_a_settlement_after_the_fourth_attempt() {
+    let Some(run) = run("pi:idle_retry_exhausts:busy-99") else {
+        return;
+    };
+    assert_eq!(attempts(run), ["1/4", "2/4", "3/4", "4/4"]);
+}
+
+#[test]
+fn pi_does_not_repeat_a_settlement_without_a_busy_receipt() {
+    for scenario in [
+        "pi:idle_no_retry:receipt-accepted",
+        "pi:idle_no_retry:receipt-error",
+        "pi:idle_no_retry:receipt-none",
+        "pi:idle_no_retry:receipt-garbled",
+    ] {
+        let Some(run) = run(scenario) else {
+            return;
+        };
+        assert_eq!(run.events(), TURN_EVENTS, "{scenario}");
+    }
+}
+
+#[test]
+fn pi_later_activity_replaces_a_pending_settlement() {
+    for (scenario, later) in [
+        ("pi:idle_retry_new_turn:busy-99", vec!["agent_start"]),
+        (
+            "pi:idle_retry_compaction:busy-99",
+            vec!["session_before_compact"],
+        ),
+        ("pi:idle_retry_quit:busy-99", vec!["session_shutdown"]),
+        ("pi:idle_retry_reload:busy-99", vec![]),
+        ("pi:idle_retry_switch:busy-99", vec!["session_start"]),
+    ] {
+        let Some(run) = run(scenario) else {
+            return;
+        };
+        assert_eq!(events_after_the_failed_settlement(run), later, "{scenario}");
+    }
+}
+
+#[test]
+fn pi_a_new_turn_stops_a_settlement_retry_in_flight() {
+    let Some(run) = run("pi:idle_retry_in_flight:retry-hangs") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["agent_settled", "agent_start"]
+    );
+    assert!(run.running_pids.is_empty(), "{:?}", run.running_pids);
+    assert!(run.elapsed_ms < HANG_BUDGET_MS, "{}", run.elapsed_ms);
+}
+
+#[test]
+fn pi_a_settlement_retry_becomes_a_hold_when_an_async_run_started() {
+    let Some(run) = run("pi:idle_retry_async_run:busy-1") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["session_compact_working", "agent_settled", "agent_settled"]
+    );
+    for index in 3..6 {
+        assert_eq!(run.stdin(index)["problem"], "interrupted", "{index}");
+    }
+}
+
+#[test]
+fn pi_lets_a_busy_helper_finish_its_failure_record() {
+    let Some(run) = run("pi:idle_slow_failure_record:slow-record") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        ["session_start", "agent_start", "agent_settled", "recorded"]
+    );
+}
+
+#[test]
+fn pi_retries_a_settlement_that_found_the_queue_full() {
+    let Some(run) = run("pi:idle_retry_full_queue") else {
+        return;
+    };
+    assert_eq!(run.invocations.len(), 34);
+    assert_eq!(run.events().last().unwrap(), "agent_settled");
+    assert_eq!(attempts(run), ["2/4"]);
+}
+
+#[test]
+fn pi_an_async_run_replaces_a_settlement_retry_in_flight() {
+    let Some(run) = run("pi:idle_retry_async_run_in_flight:retry-hangs") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["agent_settled", "session_compact_working"]
+    );
+    assert!(run.running_pids.is_empty(), "{:?}", run.running_pids);
+    assert!(run.elapsed_ms < HANG_BUDGET_MS, "{}", run.elapsed_ms);
+}
+
+#[test]
+fn pi_an_async_run_replaces_a_queued_settlement_retry() {
+    let Some(run) = run("pi:idle_retry_async_run_queued:slow-model-select") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["model_select", "session_compact_working"]
+    );
+}
+
+#[test]
+fn pi_retries_a_settlement_that_waited_behind_a_blocked_hook() {
+    let Some(run) = run("pi:idle_behind_blocked_hook:blocked-hook") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session_start",
+            "agent_start",
+            "model_select",
+            "agent_settled",
+            "agent_settled"
+        ]
+    );
+    assert_eq!(attempts(run), ["1/4", "2/4"]);
+    assert!(
+        run.handler_ms.unwrap() < HANDLER_BUDGET_MS,
+        "{:?}",
+        run.handler_ms
+    );
+}
+
+#[test]
+fn pi_a_shutdown_drains_a_delayed_settlement_within_one_budget() {
+    let Some(run) = run("pi:idle_blocked_then_reload:blocked-hook") else {
+        return;
+    };
+    assert!(
+        run.handler_ms.unwrap() < HANDLER_BUDGET_MS,
+        "{:?}",
+        run.handler_ms
+    );
+}
+
+#[test]
+fn pi_reports_the_next_session_after_the_drain_deadline() {
+    let Some(run) = run("pi:switch_after_drain_deadline") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        ["session_start", "session_start", "agent_start"]
+    );
+}
+
+#[test]
+fn pi_a_new_turn_drops_the_problem_of_the_one_before() {
+    let Some(run) = run("pi:idle_clean_turn_after_problem:busy-99") else {
+        return;
+    };
+    assert_eq!(run.events()[4], "agent_settled");
+    assert_eq!(run.stdin(4).get("problem"), None);
+}
+
+#[test]
+fn pi_an_async_run_replaces_a_first_settlement_in_flight() {
+    let Some(run) = run("pi:idle_async_run_during_first_attempt:first-attempt-slow") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["session_compact_working"]
+    );
+}
+
+#[test]
+fn pi_a_new_turn_drops_a_queued_hold() {
+    let Some(run) = run("pi:idle_queued_hold_new_turn:slow-model-select") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["model_select", "agent_start"]
+    );
+}
+
+#[test]
+fn pi_stops_a_helper_that_hangs_on_its_failure_record() {
+    let Some(run) = run("pi:idle_hung_failure_record:busy-hangs") else {
+        return;
+    };
+    assert_eq!(attempts(run), ["1/4"]);
+    assert!(run.running_pids.is_empty(), "{:?}", run.running_pids);
+}
+
+#[test]
+fn pi_an_async_run_replaces_a_first_settlement_still_queued() {
+    let Some(run) = run("pi:idle_queued_async_run:blocked-hook") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session_start",
+            "agent_start",
+            "model_select",
+            "session_compact_working"
+        ]
+    );
+}
+
+#[test]
+fn pi_a_detail_change_behind_a_delayed_settlement_is_still_sent() {
+    let Some(run) = run("pi:idle_blocked_then_name:blocked-hook") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session_start",
+            "agent_start",
+            "model_select",
+            "agent_settled",
+            "session_info_changed",
+            "agent_settled"
+        ]
+    );
+    assert_eq!(run.stdin(5)["session_title"], "New name");
+    assert!(
+        run.handler_ms.unwrap() < HANDLER_BUDGET_MS,
+        "{:?}",
+        run.handler_ms
+    );
+}
+
+#[test]
+fn pi_a_completed_hold_keeps_the_problem_of_its_turn() {
+    let Some(run) = run("pi:idle_hold_keeps_problem:busy-1") else {
+        return;
+    };
+    assert_eq!(run.events()[4], "agent_settled");
+    assert_eq!(run.stdin(4)["problem"], "interrupted");
+}
+
+#[test]
+fn pi_a_ledger_error_keeps_the_problem_for_the_next_idle_write() {
+    let Some(run) = run("pi:idle_error_keeps_problem:receipt-error") else {
+        return;
+    };
+    assert_eq!(run.events()[3], "session_compact_idle");
+    assert_eq!(run.stdin(3)["problem"], "interrupted");
+}
+
+#[test]
+fn pi_a_new_turn_waits_for_a_retry_that_already_committed() {
+    let Some(run) = run("pi:idle_retry_committed:accepted-slow") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["agent_settled", "delivered", "agent_start"]
+    );
+}
+
+#[test]
+fn pi_compaction_keeps_the_problem_of_an_unwritten_settlement() {
+    let Some(run) = run("pi:idle_retry_manual_compaction:busy-1") else {
+        return;
+    };
+    let compacted = run
+        .events()
+        .iter()
+        .position(|event| event == "session_compact_idle")
+        .unwrap();
+    assert_eq!(run.stdin(compacted)["problem"], "interrupted");
+}
+
+#[test]
+fn pi_survives_a_spawn_that_fails_without_streams() {
+    let Some(run) = run("pi:spawn_without_streams") else {
+        return;
+    };
+    assert_eq!(run.events(), ["session_start", "agent_settled"]);
+}
+
+#[test]
+fn pi_retries_the_settlement_of_a_run_that_completed_without_a_wake() {
+    let Some(run) = run("pi:idle_retry_async_completion:busy-1") else {
+        return;
+    };
+    assert_eq!(
+        run.events(),
+        [
+            "session_start",
+            "agent_start",
+            "session_compact_working",
+            "agent_settled",
+            "agent_settled"
+        ]
+    );
+}
+
+#[test]
+fn pi_a_settlement_retry_keeps_details_changed_meanwhile() {
+    let Some(run) = run("pi:idle_retry_details:busy-1") else {
+        return;
+    };
+    assert_eq!(
+        events_after_the_failed_settlement(run),
+        ["model_select", "agent_settled"]
+    );
+    assert_eq!(run.stdin(2)["model"], "old-model");
+    assert_eq!(run.stdin(4)["model"], "new-model");
+    assert_eq!(run.stdin(4)["problem"], "interrupted");
+}
+
+#[test]
+fn pi_settlement_handler_returns_before_the_retries_do() {
+    let Some(run) = run("pi:idle_retry_handler:busy-99") else {
+        return;
+    };
+    assert_eq!(run.events(), TURN_EVENTS);
+}
 
 #[test]
 fn pi_session_starts_forward_the_native_switch_reason() {

@@ -3609,6 +3609,187 @@ console.log(JSON.stringify({{...result, elapsed:Date.now()-started}}));
     drop(lock);
 }
 
+fn pi_ingest(temp: &std::path::Path, event: &str, attempt: Option<&str>) -> std::process::Output {
+    let mut command = hooklinesinker_isolated(temp);
+    command.args(["ingest", "--agent", "pi", "--event", event]);
+    if let Some(attempt) = attempt {
+        command.env("HOOKLINESINKER_INGEST_ATTEMPT", attempt);
+    }
+    let output = command
+        .write_stdin(r#"{"session_id":"pi-private-id"}"#)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    output
+}
+
+fn session_problems(temp: &std::path::Path) -> Vec<Value> {
+    let output = hooklinesinker_isolated(temp)
+        .args(["sessions", "--json"])
+        .output()
+        .unwrap();
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    response["problems"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_reported_attempt_that_commits_prints_an_accepted_receipt() {
+    let (temp, _temp_dir) = unique_temp_dir("ingest-attempt-accepted");
+    let output = pi_ingest(&temp, "agent_settled", Some("1/4"));
+    assert_eq!(output.stdout, b"{\"ledger\":\"accepted\"}\n");
+}
+
+#[test]
+fn a_ledger_error_other_than_a_held_lock_is_reported_once_as_an_error() {
+    let (temp, _temp_dir) = unique_temp_dir("ingest-attempt-failed");
+    let state = temp.join("hooklinesinker");
+    pi_ingest(&temp, "session_start", None);
+    std::fs::write(state.join("revisions.json"), "{").unwrap();
+
+    let output = pi_ingest(&temp, "agent_settled", Some("1/4"));
+
+    assert_eq!(output.stdout, b"{\"ledger\":\"error\"}\n");
+    let problems = session_problems(&temp);
+    let ingest: Vec<&Value> = problems
+        .iter()
+        .filter(|problem| problem["kind"]["type"] == "ingest")
+        .collect();
+    assert_eq!(ingest.len(), 1, "{problems:?}");
+    assert_eq!(ingest[0]["kind"]["failure"]["cause"], "error");
+}
+
+#[test]
+fn an_inherited_attempt_number_prints_nothing_for_other_events() {
+    let (temp, _temp_dir) = unique_temp_dir("ingest-attempt-inherited");
+    assert_eq!(pi_ingest(&temp, "agent_start", Some("1/4")).stdout, b"");
+    hooklinesinker_isolated(&temp)
+        .args(["ingest", "--agent", "droid", "--event", "Stop"])
+        .env("HOOKLINESINKER_INGEST_ATTEMPT", "1/4")
+        .write_stdin(r#"{"session_id":"s"}"#)
+        .assert()
+        .success()
+        .stdout("");
+}
+
+fn write_ingest_failure(temp: &std::path::Path, cause: &str, attempt: u8) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let failures = serde_json::json!([{
+        "observedAt": rfc3339(now),
+        "message": "missed",
+        "kind": {
+            "type": "ingest", "agent": "pi", "event": "agent_settled",
+            "failure": {"cause": cause, "attempt": attempt, "maxAttempts": 4}
+        }
+    }]);
+    std::fs::write(
+        private_state_dir(temp).join("ingest-failures.json"),
+        failures.to_string(),
+    )
+    .unwrap();
+}
+
+fn ingest_problems_check(temp: &std::path::Path) -> Value {
+    let output = hooklinesinker_isolated(temp)
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "ingest_problems")
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn doctor_passes_a_missed_attempt_that_another_one_follows() {
+    let (temp, _temp_dir) = unique_temp_dir("doctor-retried-attempt");
+    write_ingest_failure(&temp, "busy", 3);
+    assert_eq!(ingest_problems_check(&temp)["ok"], true);
+}
+
+#[test]
+fn doctor_fails_on_a_ledger_error_at_any_attempt() {
+    let (temp, _temp_dir) = unique_temp_dir("doctor-ledger-error");
+    write_ingest_failure(&temp, "error", 1);
+    assert_eq!(ingest_problems_check(&temp)["ok"], false);
+}
+
+#[test]
+fn doctor_fails_on_the_last_missed_attempt() {
+    let (temp, _temp_dir) = unique_temp_dir("doctor-last-attempt");
+    write_ingest_failure(&temp, "busy", 4);
+    assert_eq!(ingest_problems_check(&temp)["ok"], false);
+}
+
+#[test]
+fn a_corrupt_ingest_failures_file_keeps_the_health_log_readable() {
+    let (temp, _temp_dir) = unique_temp_dir("corrupt-ingest-failures");
+    hooklinesinker_isolated(&temp)
+        .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
+        .write_stdin("{not json")
+        .assert()
+        .success();
+    std::fs::write(private_state_dir(&temp).join("ingest-failures.json"), "{").unwrap();
+
+    let messages: Vec<String> = session_problems(&temp)
+        .iter()
+        .map(|problem| problem["message"].as_str().unwrap().to_string())
+        .collect();
+
+    for expected in [
+        "invalid native event JSON",
+        "failed to read ingest failures",
+    ] {
+        assert!(
+            messages.iter().any(|message| message.contains(expected)),
+            "{messages:?}"
+        );
+    }
+}
+
+#[test]
+fn a_held_ledger_lock_leaves_fixed_field_evidence_of_a_reported_attempt() {
+    let (temp, _temp_dir) = unique_temp_dir("ingest-attempt-busy");
+    let state = temp.join("hooklinesinker");
+    pi_ingest(&temp, "session_start", None);
+    let lock = std::fs::File::open(state.join("status.lock")).unwrap();
+    lock.lock().unwrap();
+    let attempted = std::thread::scope(|scope| {
+        let silent = scope.spawn(|| pi_ingest(&temp, "agent_settled", None));
+        let attempted = pi_ingest(&temp, "agent_settled", Some("4/4"));
+        assert_eq!(silent.join().unwrap().stdout, b"");
+        attempted
+    });
+    assert_eq!(attempted.stdout, b"{\"ledger\":\"busy\"}\n");
+    lock.unlock().unwrap();
+
+    let stored = std::fs::read(state.join("ingest-failures.json")).unwrap();
+    let mut recorded: Value = serde_json::from_slice(&stored).unwrap();
+    assert!(recorded[0]["observedAt"].take().is_string());
+    assert_eq!(
+        recorded,
+        serde_json::json!([{
+            "observedAt": null,
+            "message": "pi agent_settled: status ledger stayed locked (attempt 4 of at most 4)",
+            "kind": {
+                "type": "ingest", "agent": "pi", "event": "agent_settled",
+                "failure": {"cause": "busy", "attempt": 4, "maxAttempts": 4}
+            }
+        }])
+    );
+    assert!(
+        session_problems(&temp)
+            .iter()
+            .any(|problem| problem["kind"]["failure"]["cause"] == "busy")
+    );
+}
+
 fn rfc3339(epoch_seconds: u64) -> String {
     let output = std::process::Command::new("python3")
         .args([

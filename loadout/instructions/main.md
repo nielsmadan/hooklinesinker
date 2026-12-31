@@ -70,7 +70,7 @@ Never narrow these 10 load-bearing invariants:
    (converted via `HookTarget::timeout_value` in `src/agents.rs`), ingest's 1.5s cooperative
    budget and 1s fan-out budget live in `src/ingest.rs`, and the TypeScript adapters enforce
    2s kill timers and bounded queues in `adapters/*.ts`. Handled failures go to `health.json`
-   and stderr, never as a nonzero exit into the host.
+   (numbered Pi attempts to `ingest-failures.json`, under its own lock) and stderr, never as a nonzero exit into the host.
 2. **Status-only privacy boundary.** No daemon, no event history, no transcripts, prompts, or
    tool I/O persisted or forwarded. JSON errors report position only; sink URLs (userinfo
    rejected) and TOML parse errors are redacted before hitting `health.json` or stderr.
