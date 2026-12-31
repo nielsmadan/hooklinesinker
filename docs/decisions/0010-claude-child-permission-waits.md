@@ -10,9 +10,10 @@ child opened a permission prompt, ingest classified Claude as untracked and wrot
 `PermissionRequest` straight onto the root's own phase: the next root `UserPromptSubmit` or a
 `Stop` that still listed the subagent live reported `working`, and the open prompt disappeared
 from the session's status (verified with installed 1.9.1). Claude's ordinary child work already
-holds the session `working` through the `background_tasks[]` list on `Stop`, so a full Codex-style
-children map — whose working entries would outlive a `Stop` whose payload lacks the list, with no
-`SubagentStop` to clear them — would add a sticking hold, not a fix.
+holds the session `working` through the `background_tasks[]` list on `Stop`. Claude emits a
+`SubagentStop`, but the installed hooks omit it, so a full Codex-style children map's working
+entries would outlive a `Stop` whose payload lacks the list with nothing to clear them — a
+sticking hold, not a fix.
 
 ## Decision
 
@@ -32,11 +33,11 @@ children. A live entry without an ID, and absent or malformed lists, keep every 
 does not itself name finished. `StopFailure` keeps its idle mapping and problem token; a
 stopped root still reports `permission` while a child waits.
 
-Rejected: tracking Claude children's working phases (no subscribed `SubagentStop` would clear
-them, and `Stop` payloads without the array would leave them stuck at `working`); a separate
-waits-only record shape (the existing children map and provisional entries already carry it);
-clearing waits on a root prompt or interrupt (the user can prompt or interrupt while a
-background child still waits).
+Rejected: tracking Claude children's working phases (the emitted `SubagentStop` is not
+installed, so nothing would clear working entries, and `Stop` payloads without the array would
+leave them stuck at `working`); a separate waits-only record shape (the existing children map
+and provisional entries already carry it); clearing waits on a root prompt or interrupt (the
+user can prompt or interrupt while a background child still waits).
 
 ## Consequences
 

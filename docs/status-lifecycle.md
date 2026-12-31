@@ -214,7 +214,9 @@ The private record carries `ownPhase` (the session's own latest mapped phase), `
 reads as not held); none of them reaches the wire. `sessions --json` and sink
 bodies only ever see the resolved `phase`. A child key is the first 8 bytes of a SHA-256 digest
 of the child's native session or agent ID, hex-encoded (a provisional entry, below, prefixes it
-with `prov:`) — raw child IDs are never stored. At
+with `prov:`) — raw child IDs are never stored, and a root turn-end's `background_tasks[]`
+entries of the child types have their ids matched against these keys by the same digest, so a
+child's list id is never stored raw either. At
 most 64 children are tracked per session; a new child past that cap first evicts an idle entry,
 and is not tracked at all if none is idle.
 
@@ -312,8 +314,7 @@ Each agent sources child tracking differently:
   root — its phase joins that one event's aggregate and its tool feeds `activity.tool` —
   with no entry stored. A child's next non-permission event clears its own wait and leaves
   every other wait open, and a root `Stop` or `StopFailure` reports `permission` while any
-  wait remains. A list entry's `id` is matched against the tracked child keys by the same
-  digest, so the payload's raw id is never stored.
+  wait remains.
 - **Pi** and **OpenCode** track children inside their adapters instead of this ledger — see
   [hooks and adapters](hooks-and-adapters.md).
 
