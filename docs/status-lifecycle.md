@@ -654,16 +654,21 @@ non-sink problems (`ingest`/`sweep`/`other`), so a burst of sink failures cannot
 ingest or sweep diagnostics; a repeat of an identical `(kind, message)` problem refreshes its
 entry instead of consuming another slot. Numbered Pi attempts that miss the ledger go to
 `ingest-failures.json` instead, under `ingest-failures.lock`, so they can be recorded while
-`status.lock` is held. That file keeps the newest 50, one entry per attempt, with fixed fields and
-no session ID, path or event content. `sessions --json` and `doctor` read both files, and
-`doctor` does not fail on an attempt that another one was due to follow. Each problem carries a `kind`. A `sink` failure
-identifies an individual consumer. `sinkFanout` covers consumer store open and lookup, retry state,
-the delivery budget, and post-delivery convergence failures. The remaining kinds are `ingest`,
-`sweep`, and `other`. Records written before the field read back as `other`.
+`status.lock` is held. The file keeps the newest 50 entries, one per attempt. Each entry has
+a `kind.failure` with `cause`, `attempt`, and `maxAttempts`. A `busy` attempt can be retried
+until `maxAttempts` or until newer activity takes its place. An `error` ends retries.
+The entries carry no session ID, path or event content. `doctor` reads both files. Among
+numbered attempts, final misses and non-retriable errors fail its ingest check.
+
+A `sink` failure identifies an individual consumer. `sinkFanout` covers consumer store open
+and lookup, retry state, the delivery budget, and post-delivery convergence failures. The
+remaining kinds are `ingest`, `sweep`, and `other`. Records written before the `kind` field
+read back as `other`.
 `observedAt` is parsed once, at deserialization, so an unparseable timestamp fails the
 health read and is reported rather than replaying forever as a current fault.
-`sessions --json` includes problems from the last ten minutes except `sink` and `sinkFanout`
-failures. `doctor` reports each sink's state and shows the most recent sink failure in
+`sessions --json` includes `sweep` and `other` problems from the last ten minutes of
+`health.json`. A missed hook can leave a session absent or stale until its next update.
+`doctor` reports ingest failures, each sink's state, and the most recent sink failure in
 `last_sink_error`.
 Ledger writes use a lock and atomic replacement, with private state permissions.
 Session envelopes retain valid records and report unreadable or malformed records in
