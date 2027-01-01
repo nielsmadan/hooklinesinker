@@ -4345,6 +4345,10 @@ fn the_same_message_under_a_different_kind_is_a_separate_problem() {
         .record_health(HealthProblem::new(HealthKind::Sweep, "same words"))
         .unwrap();
     assert_eq!(store.health_problems().unwrap().len(), 2);
+
+    let envelope = store.sessions_envelope(&all_alive());
+    let kinds: Vec<_> = envelope.problems.into_iter().map(|p| p.kind).collect();
+    assert_eq!(kinds, [HealthKind::Sweep]);
 }
 
 #[test]

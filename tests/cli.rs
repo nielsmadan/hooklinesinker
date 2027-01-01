@@ -2757,9 +2757,7 @@ fn oversized_ingest_stdin_exits_zero_and_records_identified_health() {
         .unwrap();
     assert!(sessions_run.status.success());
     let sessions: Value = serde_json::from_slice(&sessions_run.stdout).unwrap();
-    let shown = &sessions["problems"].as_array().unwrap()[0];
-    assert_eq!(shown["kind"]["agent"], "claude");
-    assert_eq!(shown["kind"]["event"], "SessionStart");
+    assert_eq!(sessions["problems"], serde_json::json!([]));
 
     // The hook payload is caller data and never reaches a diagnostic.
     let sessions_json = String::from_utf8(sessions_run.stdout).unwrap();
@@ -2902,7 +2900,7 @@ fn stdin_at_exactly_the_cap_is_not_a_read_failure() {
 }
 
 #[test]
-fn legacy_ingest_health_records_still_read_back_as_identified_problems() {
+fn doctor_reports_an_ingest_record_without_provenance_fields() {
     let (temp, _temp_dir) = unique_temp_dir("ingest-legacy-health-record");
     hooklinesinker_isolated(&temp)
         .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
@@ -2916,17 +2914,11 @@ fn legacy_ingest_health_records_still_read_back_as_identified_problems() {
     health[0]["kind"] = serde_json::json!({ "type": "ingest" });
     std::fs::write(&health_path, serde_json::to_vec(&health).unwrap()).unwrap();
 
-    let sessions = hooklinesinker_isolated(&temp)
-        .args(["sessions", "--json"])
-        .output()
-        .unwrap();
-    assert!(sessions.status.success());
-    let sessions: Value = serde_json::from_slice(&sessions.stdout).unwrap();
-    let problem = &sessions["problems"].as_array().unwrap()[0];
-    assert_eq!(problem["kind"]["type"], "ingest");
-    assert!(problem["kind"].get("agent").is_none());
+    assert_eq!(session_problems(&temp), [] as [Value; 0]);
+    let check = ingest_problems_check(&temp);
+    assert_eq!(check["ok"], false);
     assert!(
-        problem["message"]
+        check["detail"]
             .as_str()
             .unwrap()
             .contains("stdin exceeded the 1048576-byte cap")
@@ -3553,16 +3545,7 @@ console.log(JSON.stringify({{pid:process.pid, valid, malformed, sessions:JSON.pa
             .unwrap()
             .contains("invalid native event JSON")
     );
-    assert!(
-        result["sessions"]["problems"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|problem| problem["message"]
-                .as_str()
-                .unwrap()
-                .contains("invalid native event JSON"))
-    );
+    assert_eq!(result["sessions"]["problems"], serde_json::json!([]));
 }
 
 #[test]
@@ -3649,13 +3632,10 @@ fn a_ledger_error_other_than_a_held_lock_is_reported_once_as_an_error() {
     let output = pi_ingest(&temp, "agent_settled", Some("1/4"));
 
     assert_eq!(output.stdout, b"{\"ledger\":\"error\"}\n");
-    let problems = session_problems(&temp);
-    let ingest: Vec<&Value> = problems
-        .iter()
-        .filter(|problem| problem["kind"]["type"] == "ingest")
-        .collect();
-    assert_eq!(ingest.len(), 1, "{problems:?}");
-    assert_eq!(ingest[0]["kind"]["failure"]["cause"], "error");
+    let failures = std::fs::read(state.join("ingest-failures.json")).unwrap();
+    let failures: Vec<Value> = serde_json::from_slice(&failures).unwrap();
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0]["kind"]["failure"]["cause"], "error");
 }
 
 #[test]
@@ -3728,7 +3708,7 @@ fn doctor_fails_on_the_last_missed_attempt() {
 }
 
 #[test]
-fn a_corrupt_ingest_failures_file_keeps_the_health_log_readable() {
+fn a_corrupt_ingest_failures_file_only_affects_doctor() {
     let (temp, _temp_dir) = unique_temp_dir("corrupt-ingest-failures");
     hooklinesinker_isolated(&temp)
         .args(["ingest", "--agent", "claude", "--event", "SessionStart"])
@@ -3737,20 +3717,15 @@ fn a_corrupt_ingest_failures_file_keeps_the_health_log_readable() {
         .success();
     std::fs::write(private_state_dir(&temp).join("ingest-failures.json"), "{").unwrap();
 
-    let messages: Vec<String> = session_problems(&temp)
-        .iter()
-        .map(|problem| problem["message"].as_str().unwrap().to_string())
-        .collect();
-
-    for expected in [
-        "invalid native event JSON",
-        "failed to read ingest failures",
-    ] {
-        assert!(
-            messages.iter().any(|message| message.contains(expected)),
-            "{messages:?}"
-        );
-    }
+    assert_eq!(session_problems(&temp), [] as [Value; 0]);
+    let check = ingest_problems_check(&temp);
+    assert_eq!(check["ok"], false);
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains("invalid native event JSON"), "{detail}");
+    assert!(
+        detail.contains("failed to read ingest failures"),
+        "{detail}"
+    );
 }
 
 #[test]
@@ -3783,10 +3758,14 @@ fn a_held_ledger_lock_leaves_fixed_field_evidence_of_a_reported_attempt() {
             }
         }])
     );
+    assert_eq!(session_problems(&temp), [] as [Value; 0]);
+    let check = ingest_problems_check(&temp);
+    assert_eq!(check["ok"], false);
     assert!(
-        session_problems(&temp)
-            .iter()
-            .any(|problem| problem["kind"]["failure"]["cause"] == "busy")
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("status ledger stayed locked (attempt 4 of at most 4)")
     );
 }
 

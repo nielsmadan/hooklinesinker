@@ -204,8 +204,11 @@ Nested optional identity objects inside `StatusEvent` (each field is `string | n
 `problems` uses structured `HealthProblem` objects in `sessions --json`, and plain `string[]`
 in every other JSON envelope:
 
-- **`HealthProblem`** (`sessions --json` `problems[]`): `{ "observedAt": "<RFC3339 UTC>", "message": "<string>", "kind": { "type": "ingest"[, "agent": "<agent>"][, "event": "<event>"] } | { "type": "sweep" | "other" | "sinkFanout" } | { "type": "sink", "consumer": "<name>" } }`. Sink kinds are filtered out of `sessions --json` and reported by `doctor` instead. On the `ingest` kind the optional `agent` names the emitting harness. The optional `event` names the hook event and is recorded only alongside a known harness and only when the event is in that harness's known vocabulary. `ingest` records written before these fields existed carry neither.
-  On a Pi idle write that did not reach the ledger, the `ingest` kind also carries `"failure": { "cause": "busy" | "error", "attempt": <n>, "maxAttempts": <n> }`. `busy` means the ledger lock stayed held. Below `maxAttempts`, another attempt followed unless newer activity replaced it; at `maxAttempts`, the adapter gave up. `error` is not repeated. Problems are listed for ten minutes. If Pi became stuck on `working` within that time without such an entry, no failed write was recorded: an async run is still held as `working`, Pi did not report the settlement, the adapter or binary is older than this field, or the helper was stopped or never started.
+- **`HealthProblem`** entries in `sessions --json` have `observedAt` (RFC3339 UTC), `message`
+  (a string), and `kind` (`{ "type": "sweep" | "other" }`). They report failures to read the store
+  or individual records and recent `sweep` and `other` entries from the health log. Use `doctor`
+  for [hook ingestion and sink delivery failures](status-lifecycle.md#privacy-and-failures).
+  Older binaries may also return `ingest` problems with optional `agent`, `event`, and `failure` fields.
 
 CLI `--json` envelopes and exit contracts (every envelope starts with `"protocol": 1`):
 

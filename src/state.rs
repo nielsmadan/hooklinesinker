@@ -1303,7 +1303,15 @@ impl StatusStore {
 
     pub(crate) fn health_problems(&self) -> io::Result<Vec<HealthProblem>> {
         let _guard = self.lock()?;
-        Ok(self.with_ingest_failures(self.read_health_locked()?))
+        let mut problems = self.read_health_locked()?;
+        problems.extend(self.read_ingest_failures().unwrap_or_else(|e| {
+            vec![HealthProblem::new(
+                HealthKind::Other,
+                format!("failed to read ingest failures: {e}"),
+            )]
+        }));
+        problems.sort_by_key(|problem| problem.observed_at);
+        Ok(problems)
     }
 
     // Kept apart from health.json, which every released binary updates under the ledger lock.
@@ -1321,17 +1329,6 @@ impl StatusStore {
 
     fn read_ingest_failures(&self) -> io::Result<Vec<HealthProblem>> {
         read_json_file(&self.ingest_failures_path).map(Option::unwrap_or_default)
-    }
-
-    fn with_ingest_failures(&self, mut problems: Vec<HealthProblem>) -> Vec<HealthProblem> {
-        problems.extend(self.read_ingest_failures().unwrap_or_else(|e| {
-            vec![HealthProblem::new(
-                HealthKind::Other,
-                format!("failed to read ingest failures: {e}"),
-            )]
-        }));
-        problems.sort_by_key(|problem| problem.observed_at);
-        problems
     }
 
     fn read_health_locked(&self) -> io::Result<Vec<HealthProblem>> {
@@ -1502,18 +1499,13 @@ impl StatusStore {
             .into_iter()
             .map(|message| HealthProblem::new(HealthKind::Other, message))
             .collect();
-        // Sink failures belong to doctor's sink checks, not to every sessions caller.
         let now = Timestamp::now();
-        match self
-            .read_health_locked()
-            .map(|problems| self.with_ingest_failures(problems))
-        {
-            Ok(recorded) => {
-                problems.extend(
-                    recorded
-                        .into_iter()
-                        .filter(|p| p.is_recent(now) && !p.is_sink_failure()),
-                );
+        match self.read_health_locked() {
+            Ok(mut recorded) => {
+                recorded.sort_by_key(|p| p.observed_at);
+                problems.extend(recorded.into_iter().filter(|p| {
+                    p.is_recent(now) && matches!(p.kind, HealthKind::Sweep | HealthKind::Other)
+                }));
             }
             Err(e) => problems.push(HealthProblem::new(
                 HealthKind::Other,
