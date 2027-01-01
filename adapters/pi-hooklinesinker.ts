@@ -33,11 +33,13 @@ interface PiHookFields {
 
 interface NativeEvent extends PiHookFields {
   session_id?: string;
+  transcript_path?: string;
 }
 
 interface HookRequest {
   event: string;
   sessionId?: string;
+  transcriptPath?: string;
   fields?: PiHookFields;
 }
 
@@ -104,7 +106,12 @@ interface PiHost {
 
 type Session =
   | { ui: false }
-  | { ui: true; id: string | undefined; runOwner: string | undefined };
+  | {
+      ui: true;
+      id: string | undefined;
+      runOwner: string | undefined;
+      transcriptPath: string | undefined;
+    };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -131,6 +138,15 @@ function finalTurnProblem(event: PiEvents["agent_before_settle"]): TurnProblem |
 function sessionIdFromContext(ctx: PiContext): string | undefined {
   try {
     return ctx?.sessionManager?.getSessionId?.() ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function transcriptPathFromContext(ctx: PiContext): string | undefined {
+  try {
+    const path = ctx?.sessionManager?.getSessionFile?.();
+    return typeof path === "string" && path.length > 0 ? path : undefined;
   } catch {
     return undefined;
   }
@@ -316,6 +332,7 @@ function receiptOutcome(receipt: string): HookOutcome {
 function runHook({
   event,
   sessionId,
+  transcriptPath,
   fields,
   idleAttempt,
   timeoutMs = HOOK_TIMEOUT_MS,
@@ -397,6 +414,7 @@ function runHook({
 
       const native: NativeEvent = {};
       if (sessionId) native.session_id = sessionId;
+      if (transcriptPath) native.transcript_path = transcriptPath;
       Object.assign(native, fields);
       child.stdin.end(JSON.stringify(native));
     } catch {
@@ -469,22 +487,28 @@ export default function (pi: PiHost) {
       await queueHook({
         event: HELD_WORKING_EVENT,
         sessionId: session.ui ? session.id : undefined,
+        transcriptPath: session.ui ? session.transcriptPath : undefined,
       });
     }
   }
 
-  async function settleOrHold({ event, sessionId, fields: reported }: HookRequest): Promise<void> {
+  async function settleOrHold({
+    event,
+    sessionId,
+    transcriptPath,
+    fields: reported,
+  }: HookRequest): Promise<void> {
     const fields = withUnwrittenProblem(reported);
     pruneDeadRuns();
     if (liveRuns.size > 0) {
       heldWorking = true;
       midTurn = true;
-      await queueHook({ event: HELD_WORKING_EVENT, sessionId, fields });
+      await queueHook({ event: HELD_WORKING_EVENT, sessionId, transcriptPath, fields });
       return;
     }
     heldWorking = false;
     midTurn = false;
-    await writeIdle({ event, sessionId, fields });
+    await writeIdle({ event, sessionId, transcriptPath, fields });
   }
 
   // Kept until an idle write lands, so whichever status follows still reports it.
@@ -565,7 +589,7 @@ export default function (pi: PiHost) {
       const { request } = pendingWrite;
       pendingWrite.request = { ...request, fields: { ...request.fields, ...fields } };
     }
-    await withinHookBudget(enqueueHook({ event, sessionId: rememberSessionId(ctx), fields }));
+    await withinHookBudget(enqueueHook({ event, ...rememberSession(ctx), fields }));
   }
 
   function drainShutdownHook(request: HookRequest): Promise<void> {
@@ -607,17 +631,27 @@ export default function (pi: PiHost) {
     return settledQueue;
   }
 
-  function rememberSessionId(ctx: PiContext): string | undefined {
-    if (!session.ui) return undefined;
-    const id = sessionIdFromContext(ctx) ?? session.id;
+  function rememberSession(ctx: PiContext): {
+    sessionId: string | undefined;
+    transcriptPath: string | undefined;
+  } {
+    if (!session.ui) return { sessionId: undefined, transcriptPath: undefined };
+    const nextId = sessionIdFromContext(ctx);
+    const sameSession = nextId === undefined || nextId === session.id;
+    const id = nextId ?? session.id;
     const runOwner = runOwnerFromContext(ctx) ?? session.runOwner;
-    session = { ui: true, id, runOwner };
-    return id;
+    const transcriptPath =
+      transcriptPathFromContext(ctx) ?? (sameSession ? session.transcriptPath : undefined);
+    session = { ui: true, id, runOwner, transcriptPath };
+    return { sessionId: id, transcriptPath };
   }
 
-  function queuePermissionResolvedIfNonePending(sessionId: string | undefined) {
+  function queuePermissionResolvedIfNonePending(
+    sessionId: string | undefined,
+    transcriptPath: string | undefined,
+  ) {
     if (pendingPermissionRequestIds.size === 0) {
-      void queueHook({ event: "permission_resolved", sessionId });
+      void queueHook({ event: "permission_resolved", sessionId, transcriptPath });
     }
   }
 
@@ -626,14 +660,18 @@ export default function (pi: PiHost) {
     const requestId = permissionRequestId(event);
     if (!requestId) return;
     pendingPermissionRequestIds.add(requestId);
-    void queueHook({ event: "permission_prompt", sessionId: session.id });
+    void queueHook({
+      event: "permission_prompt",
+      sessionId: session.id,
+      transcriptPath: session.transcriptPath,
+    });
   });
   pi.events.on("permissions:decision", (event) => {
     if (!session.ui || !isPromptDecision(event)) return;
     const requestId = permissionRequestId(event);
     if (!requestId || !pendingPermissionRequestIds.has(requestId)) return;
     pendingPermissionRequestIds.delete(requestId);
-    queuePermissionResolvedIfNonePending(session.id);
+    queuePermissionResolvedIfNonePending(session.id, session.transcriptPath);
   });
   pi.events.on("subagent:async-started", (payload) => {
     if (!session.ui) return;
@@ -659,7 +697,11 @@ export default function (pi: PiHost) {
     if (wasLive && liveRuns.size === 0 && heldWorking && payload.triggerTurn === false) {
       heldWorking = false;
       midTurn = false;
-      void writeIdle({ event: "agent_settled", sessionId: session.id });
+      void writeIdle({
+        event: "agent_settled",
+        sessionId: session.id,
+        transcriptPath: session.transcriptPath,
+      });
     }
   });
 
@@ -675,7 +717,8 @@ export default function (pi: PiHost) {
     }
     const id = sessionIdFromContext(ctx);
     const runOwner = runOwnerFromContext(ctx);
-    session = { ui: true, id, runOwner };
+    const transcriptPath = transcriptPathFromContext(ctx);
+    session = { ui: true, id, runOwner, transcriptPath };
     liveRuns.clear();
     heldWorking = false;
     midTurn = false;
@@ -687,6 +730,7 @@ export default function (pi: PiHost) {
     await queueHook({
       event: "session_start",
       sessionId: id,
+      transcriptPath,
       fields: {
         ...(reason === "new" || reason === "fork" ? { session_title: null } : {}),
         ...detailsFrom(ctx),
@@ -706,7 +750,7 @@ export default function (pi: PiHost) {
     unwrittenProblem = undefined;
     await queueHook({
       event: "agent_start",
-      sessionId: rememberSessionId(ctx),
+      ...rememberSession(ctx),
       fields: detailsFrom(ctx),
     });
   });
@@ -722,7 +766,7 @@ export default function (pi: PiHost) {
     pendingTurnProblem = undefined;
     await settleOrHold({
       event: "agent_settled",
-      sessionId: rememberSessionId(ctx),
+      ...rememberSession(ctx),
       fields: {
         ...detailsFrom(ctx),
         ...(problem ? { problem } : {}),
@@ -735,19 +779,19 @@ export default function (pi: PiHost) {
     if (!session.ui) return;
     await queueHook({
       event: "session_before_compact",
-      sessionId: rememberSessionId(ctx),
+      ...rememberSession(ctx),
       fields: detailsFrom(ctx),
     });
   });
   pi.on("session_compact", async (event, ctx) => {
     if (!session.ui) return;
-    const sessionId = rememberSessionId(ctx);
+    const identity = rememberSession(ctx);
     const fields = detailsFrom(ctx);
     if (event?.reason === "manual") {
-      await settleOrHold({ event: "session_compact_idle", sessionId, fields });
+      await settleOrHold({ event: "session_compact_idle", ...identity, fields });
       return;
     }
-    await queueHook({ event: "session_compact_working", sessionId, fields });
+    await queueHook({ event: "session_compact_working", ...identity, fields });
   });
 
   pi.on("session_info_changed", async (event, ctx) => {
@@ -772,7 +816,7 @@ export default function (pi: PiHost) {
     drainDeadline = Date.now() + HOOK_TIMEOUT_MS;
     unwrittenProblem = undefined;
     const wasUI = session.ui;
-    const id = rememberSessionId(ctx);
+    const { sessionId } = rememberSession(ctx);
     pendingPermissionRequestIds.clear();
     pendingTurnProblem = undefined;
     liveRuns.clear();
@@ -782,7 +826,7 @@ export default function (pi: PiHost) {
     epoch += 1;
     session = { ui: false };
     if (wasUI && event?.reason === "quit") {
-      await drainShutdownHook({ event: "session_shutdown", sessionId: id });
+      await drainShutdownHook({ event: "session_shutdown", sessionId });
     } else {
       await hookQueue;
     }

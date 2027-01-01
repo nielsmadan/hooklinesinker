@@ -579,6 +579,53 @@ async function runPi(scenario, adapterPath, invocations) {
       }
       break;
 
+    case "pi:transcript_path_lifecycle": {
+      await start();
+      await lifecycle.get("agent_start")({}, ctx);
+      prompt("prompt-1");
+      decide("prompt-1", "user_approved");
+      await settle();
+
+      const fresh = {
+        hasUI: true,
+        sessionManager: {
+          getSessionId: () => "pi-new",
+          getSessionFile: () => "/sessions/pi-new.jsonl",
+        },
+      };
+      await shutdown("new");
+      await start(fresh, "new");
+      await lifecycle.get("agent_start")({}, fresh);
+      prompt("prompt-2");
+      decide("prompt-2", "user_approved");
+
+      const resumed = {
+        hasUI: true,
+        sessionManager: {
+          getSessionId: () => "pi-resumed",
+          getSessionFile: () => "/sessions/pi-resumed.jsonl",
+        },
+      };
+      await shutdown("resume", fresh);
+      await start(resumed, "resume");
+      await lifecycle.get("agent_start")({}, resumed);
+
+      const fileless = {
+        hasUI: true,
+        sessionManager: {
+          getSessionId: () => "pi-fileless",
+          getSessionFile: () => undefined,
+        },
+      };
+      await shutdown("new", resumed);
+      await start(fileless, "new");
+      await lifecycle.get("agent_start")({}, fileless);
+      prompt("prompt-3");
+      decide("prompt-3", "user_denied");
+      await shutdown("reload", fileless);
+      break;
+    }
+
     case "pi:start_without_reason":
     case "pi:start_without_reason:home-relative":
       await lifecycle.get("session_start")({}, ctx);
@@ -2119,6 +2166,7 @@ const SCENARIOS = [
   [PI_ADAPTER, "pi:hanging_binary:hang"],
   [PI_ADAPTER, "pi:queue_bound:slow"],
   [PI_ADAPTER, "pi:queue_bound"],
+  [PI_ADAPTER, "pi:transcript_path_lifecycle"],
   [OPENCODE_ADAPTER, "opencode:load_posts_created"],
   [OPENCODE_ADAPTER, "opencode:load_posts_created:home-relative"],
   [OPENCODE_ADAPTER, "opencode:selection_and_status_are_serialized"],
