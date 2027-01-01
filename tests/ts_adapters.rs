@@ -255,7 +255,8 @@ fn both_adapters_share_one_hook_budget() {
 }
 
 // The ledger receipt and the cancellation of a superseded idle write.
-const PI_RUN_HOOK_ADDITIONS: &str = r#"idleAttempt,
+const PI_RUN_HOOK_ADDITIONS: &str = r#"transcriptPath,
+idleAttempt,
 let receipt = "";
 let onAbort: (() => void) | undefined;
 if (onAbort) idleAttempt?.cancelled.removeEventListener("abort", onAbort);
@@ -283,7 +284,8 @@ kill("SIGKILL");
 recordTimer.unref?.();
 child.on("close", () => clearTimeout(recordTimer));
 });
-child.stdout.on("error", () => {});"#;
+child.stdout.on("error", () => {});
+if (transcriptPath) native.transcript_path = transcriptPath;"#;
 
 #[test]
 fn both_adapters_share_one_run_hook_implementation() {
@@ -698,7 +700,11 @@ fn pi_session_starts_forward_the_native_switch_reason() {
     );
     assert_eq!(
         run.stdin(0),
-        &serde_json::json!({"session_id": "pi-parent", "reason": "startup"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "reason": "startup"
+        })
     );
     for (index, reason) in ["new", "resume", "fork", "reload"].iter().enumerate() {
         let id = format!("pi-{reason}");
@@ -723,7 +729,10 @@ fn pi_session_start_accepts_hosts_without_a_reason() {
     assert_eq!(run.events(), ["session_start"]);
     assert_eq!(
         run.stdin(0),
-        &serde_json::json!({"session_id": "pi-parent"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl"
+        })
     );
 }
 
@@ -784,19 +793,34 @@ fn pi_reports_only_the_final_turn_problem() {
     );
     assert_eq!(
         run.stdin(2),
-        &serde_json::json!({"session_id": "pi-parent", "problem": "rate_limit"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "problem": "rate_limit"
+        })
     );
     assert_eq!(
         run.stdin(4),
-        &serde_json::json!({"session_id": "pi-parent", "problem": "error"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "problem": "error"
+        })
     );
     assert_eq!(
         run.stdin(7),
-        &serde_json::json!({"session_id": "pi-parent"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl"
+        })
     );
     assert_eq!(
         run.stdin(9),
-        &serde_json::json!({"session_id": "pi-parent", "problem": "interrupted"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "problem": "interrupted"
+        })
     );
 }
 
@@ -808,7 +832,12 @@ fn pi_stale_context_getters_still_send_the_event() {
     assert_eq!(run.events(), ["session_start"]);
     assert_eq!(
         run.stdin(0),
-        &serde_json::json!({"session_id": "pi-parent", "reason": "startup", "session_title": "Fix login"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "reason": "startup",
+            "session_title": "Fix login"
+        })
     );
 }
 
@@ -822,6 +851,7 @@ fn pi_throwing_session_name_still_sends_the_other_details() {
         run.stdin(0),
         &serde_json::json!({
             "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
             "reason": "startup",
             "model": "claude-opus-4",
             "effort": "high"
@@ -842,6 +872,7 @@ fn pi_held_settle_carries_details_and_the_interruption() {
         run.stdin(2),
         &serde_json::json!({
             "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
             "model": "claude-opus-4",
             "effort": "high",
             "context_percent": 42,
@@ -873,11 +904,19 @@ fn pi_session_info_changes_send_the_name_or_null() {
     );
     assert_eq!(
         run.stdin(1),
-        &serde_json::json!({"session_id": "pi-parent", "session_title": "Renamed"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "session_title": "Renamed"
+        })
     );
     assert_eq!(
         run.stdin(2),
-        &serde_json::json!({"session_id": "pi-parent", "session_title": null})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "session_title": null
+        })
     );
 }
 
@@ -892,12 +931,99 @@ fn pi_model_and_thinking_level_selections_are_their_own_events() {
     );
     assert_eq!(
         run.stdin(1),
-        &serde_json::json!({"session_id": "pi-parent", "model": "gpt-5"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "model": "gpt-5"
+        })
     );
     assert_eq!(
         run.stdin(2),
-        &serde_json::json!({"session_id": "pi-parent", "effort": "low"})
+        &serde_json::json!({
+            "session_id": "pi-parent",
+            "transcript_path": "/sessions/pi-parent.jsonl",
+            "effort": "low"
+        })
     );
+}
+
+#[test]
+fn pi_context_free_events_keep_the_active_transcript_path() {
+    let Some(run) = run("pi:transcript_path_lifecycle") else {
+        return;
+    };
+    assert_eq!(
+        &run.events()[0..5],
+        [
+            "session_start",
+            "agent_start",
+            "permission_prompt",
+            "permission_resolved",
+            "agent_settled",
+        ]
+    );
+    for index in 0..5 {
+        assert_eq!(
+            run.stdin(index)["transcript_path"],
+            "/sessions/pi-parent.jsonl",
+            "index {index}"
+        );
+    }
+}
+
+#[test]
+fn pi_session_switches_update_the_transcript_path() {
+    let Some(run) = run("pi:transcript_path_lifecycle") else {
+        return;
+    };
+    assert_eq!(
+        &run.events()[5..11],
+        [
+            "session_start",
+            "agent_start",
+            "permission_prompt",
+            "permission_resolved",
+            "session_start",
+            "agent_start",
+        ]
+    );
+    for index in 5..9 {
+        assert_eq!(
+            run.stdin(index)["transcript_path"],
+            "/sessions/pi-new.jsonl",
+            "index {index}"
+        );
+    }
+    for index in 9..11 {
+        assert_eq!(
+            run.stdin(index)["transcript_path"],
+            "/sessions/pi-resumed.jsonl",
+            "index {index}"
+        );
+    }
+}
+
+#[test]
+fn pi_fileless_sessions_omit_the_transcript_path() {
+    let Some(run) = run("pi:transcript_path_lifecycle") else {
+        return;
+    };
+    assert_eq!(
+        &run.events()[11..15],
+        [
+            "session_start",
+            "agent_start",
+            "permission_prompt",
+            "permission_resolved",
+        ]
+    );
+    for index in 11..15 {
+        assert_eq!(
+            run.stdin(index).get("transcript_path"),
+            None,
+            "fileless session must omit transcript_path at index {index}"
+        );
+    }
 }
 
 #[test]
