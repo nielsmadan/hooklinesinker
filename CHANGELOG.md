@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.10.1 - 2027-01-01
+
+### Fixes
+
+- Use a small fixture for the install transaction test (#60)
+- Report Antigravity and Pi turn errors (#61)
+- Clean up test fixtures automatically (#62)
+- Keep Claude subagent permission prompts visible through root activity (#63)
+- Report Pi idle after a busy status ledger (#65)
+- Keep missed hooks out of session poll problems (#66)
+- Emit Pi session transcript path in adapter hooks (#67)
+
 ## 1.10.0 - 2026-12-29
 
 ### Features
