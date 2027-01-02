@@ -37,7 +37,8 @@ uploads those binaries and runs `just check-dist`.
 
 [`Cargo.toml`](../Cargo.toml) enables Clippy's nursery and pedantic groups with lower
 priority than individual overrides. `missing_errors_doc`, `must_use_candidate`, and
-`redundant_pub_crate` are allowed for the internal library. Rust also forbids unsafe code and warns on unreachable
+`redundant_pub_crate` are allowed for the internal library. Rust denies unsafe code (with one
+scoped macOS `sysctl` exception for process liveness) and warns on unreachable
 public items. Scoped exceptions carry reasons at their use sites;
 new nursery suggestions should be checked for false positives before applying them.
 
