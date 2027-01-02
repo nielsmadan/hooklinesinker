@@ -212,7 +212,135 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcessObservation {
+    Live(u64),
+    Absent,
+    #[cfg(any(target_os = "macos", test))]
+    Unknown,
+}
+
+impl ProcessObservation {
+    fn is_alive_for(self, expected_started_at: &str) -> bool {
+        match self {
+            Self::Live(started) => format_epoch_seconds(started) == expected_started_at,
+            Self::Absent => false,
+            #[cfg(any(target_os = "macos", test))]
+            Self::Unknown => true,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_KINFO_PROC_SIZE: usize = 648;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_KINFO_PROC_STARTTIME_SEC_OFFSET: usize = 0;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_KINFO_PROC_STAT_OFFSET: usize = 36;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_KINFO_PROC_PID_OFFSET: usize = 40;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SZOMB: u8 = 5;
+
+// Darwin LP64 `struct kinfo_proc` layout from <sys/sysctl.h> and <sys/proc.h> (arm64 and x86_64).
+#[cfg(any(target_os = "macos", test))]
+fn classify_kinfo_proc(
+    expected_pid: i32,
+    len: usize,
+    buf: &[u8; MACOS_KINFO_PROC_SIZE],
+) -> ProcessObservation {
+    if len == 0 {
+        return ProcessObservation::Absent;
+    }
+    if len != MACOS_KINFO_PROC_SIZE {
+        return ProcessObservation::Unknown;
+    }
+    let Ok(pid_bytes) =
+        <[u8; 4]>::try_from(&buf[MACOS_KINFO_PROC_PID_OFFSET..MACOS_KINFO_PROC_PID_OFFSET + 4])
+    else {
+        return ProcessObservation::Unknown;
+    };
+    if i32::from_ne_bytes(pid_bytes) != expected_pid {
+        return ProcessObservation::Unknown;
+    }
+    if buf[MACOS_KINFO_PROC_STAT_OFFSET] == MACOS_SZOMB {
+        return ProcessObservation::Absent;
+    }
+    let Ok(sec_bytes) = <[u8; 8]>::try_from(
+        &buf[MACOS_KINFO_PROC_STARTTIME_SEC_OFFSET..MACOS_KINFO_PROC_STARTTIME_SEC_OFFSET + 8],
+    ) else {
+        return ProcessObservation::Unknown;
+    };
+    let tv_sec = i64::from_ne_bytes(sec_bytes);
+    u64::try_from(tv_sec).map_or(ProcessObservation::Unknown, ProcessObservation::Live)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_liveness {
+    use super::{MACOS_KINFO_PROC_SIZE, ProcessObservation, classify_kinfo_proc};
+
+    #[allow(
+        unsafe_code,
+        reason = "macOS KERN_PROC_PID sysctl queries PID, state, and start time without proc_pidinfo"
+    )]
+    fn sysctl_kinfo_proc(pid: libc::c_int) -> Result<(usize, [u8; MACOS_KINFO_PROC_SIZE]), i32> {
+        let mut mib: [libc::c_int; 4] = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+        let mut buf = [0u8; MACOS_KINFO_PROC_SIZE];
+        let mut len: libc::size_t = buf.len();
+        let mib_len = libc::c_uint::try_from(mib.len()).expect("MIB length 4 fits c_uint");
+        // SAFETY: `mib` has `mib_len` initialized elements, `buf` is writable for `len` bytes,
+        // `len` is initialized to `buf.len()`, and `newp` is null with `newlen == 0`.
+        let rc = unsafe {
+            *libc::__error() = 0;
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib_len,
+                buf.as_mut_ptr().cast(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok((len, buf))
+        } else {
+            // SAFETY: `__error()` returns the thread-local errno pointer.
+            Err(unsafe { *libc::__error() })
+        }
+    }
+
+    pub(super) fn observe_pid(pid: u32) -> ProcessObservation {
+        if pid == 0 {
+            return ProcessObservation::Absent;
+        }
+        let Ok(pid_i32) = libc::c_int::try_from(pid) else {
+            return ProcessObservation::Absent;
+        };
+        for attempt in 0..2 {
+            match sysctl_kinfo_proc(pid_i32) {
+                Ok((len, buf)) => return classify_kinfo_proc(pid_i32, len, &buf),
+                Err(libc::ESRCH) => return ProcessObservation::Absent,
+                Err(libc::EINTR) if attempt == 0 => {}
+                Err(_) => return ProcessObservation::Unknown,
+            }
+        }
+        ProcessObservation::Unknown
+    }
+}
+
 // A PID whose start time still matches is the same process; a reused PID is not.
+#[cfg(target_os = "macos")]
+fn pid_is_alive(identity: &ProcessIdentity) -> bool {
+    let observation = macos_liveness::observe_pid(identity.pid);
+    let observation = if matches!(observation, ProcessObservation::Absent) {
+        macos_liveness::observe_pid(identity.pid)
+    } else {
+        observation
+    };
+    observation.is_alive_for(&identity.started_at)
+}
+
+#[cfg(not(target_os = "macos"))]
 fn pid_is_alive(identity: &ProcessIdentity) -> bool {
     let pid = Pid::from_u32(identity.pid);
     let refresh_kind = ProcessRefreshKind::nothing().without_tasks();
@@ -226,9 +354,9 @@ fn pid_is_alive(identity: &ProcessIdentity) -> bool {
         .is_some_and(|process| format_epoch_seconds(process.start_time()) == identity.started_at)
 }
 
-fn check_pids_alive(
+fn check_pids_observed(
     identities: &[&ProcessIdentity],
-    mut observe: impl FnMut(&[Pid]) -> Vec<Option<u64>>,
+    mut observe: impl FnMut(&[Pid]) -> Vec<ProcessObservation>,
 ) -> Vec<bool> {
     if identities.is_empty() {
         return Vec::new();
@@ -243,18 +371,17 @@ fn check_pids_alive(
         .collect();
     let mut observed = HashMap::with_capacity(pids.len());
     let mut missing = Vec::new();
-    for (&pid, started) in pids.iter().zip(observe(&pids)) {
-        match started {
-            Some(started) => {
-                observed.insert(pid, started);
-            }
-            None => missing.push(pid),
+    for (&pid, observation) in pids.iter().zip(observe(&pids)) {
+        if matches!(observation, ProcessObservation::Absent) {
+            missing.push(pid);
+        } else {
+            observed.insert(pid, observation);
         }
     }
     if !missing.is_empty() {
-        for (&pid, started) in missing.iter().zip(observe(&missing)) {
-            if let Some(started) = started {
-                observed.insert(pid, started);
+        for (&pid, observation) in missing.iter().zip(observe(&missing)) {
+            if !matches!(observation, ProcessObservation::Absent) {
+                observed.insert(pid, observation);
             }
         }
     }
@@ -263,22 +390,41 @@ fn check_pids_alive(
         .map(|identity| {
             observed
                 .get(&Pid::from_u32(identity.pid))
-                .is_some_and(|&started| format_epoch_seconds(started) == identity.started_at)
+                .copied()
+                .unwrap_or(ProcessObservation::Absent)
+                .is_alive_for(&identity.started_at)
         })
         .collect()
 }
 
+#[cfg(target_os = "macos")]
+fn pids_alive(identities: &[&ProcessIdentity]) -> Vec<bool> {
+    check_pids_observed(identities, |batch| {
+        batch
+            .iter()
+            .map(|pid| macos_liveness::observe_pid(pid.as_u32()))
+            .collect()
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 fn pids_alive(identities: &[&ProcessIdentity]) -> Vec<bool> {
     if identities.is_empty() {
         return Vec::new();
     }
     let mut current = System::new().expect("sysinfo supports every hooklinesinker target");
     let refresh_kind = ProcessRefreshKind::nothing().without_tasks();
-    check_pids_alive(identities, |batch| {
+    check_pids_observed(identities, |batch| {
         current.refresh_processes_specifics(ProcessesToUpdate::Some(batch), true, refresh_kind);
         batch
             .iter()
-            .map(|&pid| current.process(pid).map(sysinfo::Process::start_time))
+            .map(|&pid| {
+                current
+                    .process(pid)
+                    .map_or(ProcessObservation::Absent, |p| {
+                        ProcessObservation::Live(p.start_time())
+                    })
+            })
             .collect()
     })
 }
@@ -1494,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn check_pids_alive_retries_missing_once_and_skips_retry_for_present_wrong_generation() {
+    fn check_pids_observed_retries_absent_once_and_skips_retry_for_present_wrong_generation() {
         let p1 = ProcessIdentity {
             pid: 101,
             started_at: format_epoch_seconds(1_000),
@@ -1512,14 +1658,20 @@ mod tests {
         };
 
         let mut empty_then_partial_calls = Vec::new();
-        let recovered = check_pids_alive(&[&p1, &p2, &p1], |batch| {
+        let recovered = check_pids_observed(&[&p1, &p2, &p1], |batch| {
             empty_then_partial_calls.push(batch.to_vec());
             if empty_then_partial_calls.len() == 1 {
-                vec![None; batch.len()]
+                vec![ProcessObservation::Absent; batch.len()]
             } else {
                 batch
                     .iter()
-                    .map(|&pid| (pid == Pid::from_u32(101)).then_some(1_000))
+                    .map(|&pid| {
+                        if pid == Pid::from_u32(101) {
+                            ProcessObservation::Live(1_000)
+                        } else {
+                            ProcessObservation::Absent
+                        }
+                    })
                     .collect()
             }
         });
@@ -1533,12 +1685,12 @@ mod tests {
         );
 
         let mut partial_missing_calls = Vec::new();
-        let partial = check_pids_alive(&[&p1, &p2], |batch| {
+        let partial = check_pids_observed(&[&p1, &p2], |batch| {
             partial_missing_calls.push(batch.to_vec());
             if partial_missing_calls.len() == 1 {
-                vec![Some(1_000), None]
+                vec![ProcessObservation::Live(1_000), ProcessObservation::Absent]
             } else {
-                vec![Some(2_000)]
+                vec![ProcessObservation::Live(2_000)]
             }
         });
         assert_eq!(partial, vec![true, true]);
@@ -1551,15 +1703,165 @@ mod tests {
         );
 
         let mut wrong_gen_calls = Vec::new();
-        let mismatched = check_pids_alive(&[&p1, &wrong_gen], |batch| {
+        let mismatched = check_pids_observed(&[&p1, &wrong_gen], |batch| {
             wrong_gen_calls.push(batch.to_vec());
-            vec![Some(1_000), Some(9_999)]
+            vec![
+                ProcessObservation::Live(1_000),
+                ProcessObservation::Live(9_999),
+            ]
         });
         assert_eq!(mismatched, vec![true, false]);
         assert_eq!(
             wrong_gen_calls,
             vec![vec![Pid::from_u32(101), Pid::from_u32(303)]]
         );
+    }
+
+    #[test]
+    fn check_pids_observed_keeps_unknown_alive_without_retrying() {
+        let unreadable = ProcessIdentity {
+            pid: 404,
+            started_at: format_epoch_seconds(4_000),
+            host: "test".into(),
+        };
+        let reused = ProcessIdentity {
+            pid: 505,
+            started_at: format_epoch_seconds(5_000),
+            host: "test".into(),
+        };
+        let absent = ProcessIdentity {
+            pid: 606,
+            started_at: format_epoch_seconds(6_000),
+            host: "test".into(),
+        };
+        let mut calls = Vec::new();
+        let alive = check_pids_observed(&[&unreadable, &reused, &absent], |batch| {
+            calls.push(batch.to_vec());
+            if calls.len() == 1 {
+                vec![
+                    ProcessObservation::Unknown,
+                    ProcessObservation::Live(5_001),
+                    ProcessObservation::Absent,
+                ]
+            } else {
+                vec![ProcessObservation::Absent]
+            }
+        });
+        assert_eq!(alive, vec![true, false, false]);
+        assert_eq!(
+            calls,
+            vec![
+                vec![Pid::from_u32(404), Pid::from_u32(505), Pid::from_u32(606)],
+                vec![Pid::from_u32(606)],
+            ]
+        );
+    }
+
+    fn kinfo_proc_fixture(pid: i32, stat: u8, started_sec: i64) -> [u8; MACOS_KINFO_PROC_SIZE] {
+        let mut buf = [0u8; MACOS_KINFO_PROC_SIZE];
+        buf[MACOS_KINFO_PROC_STARTTIME_SEC_OFFSET..MACOS_KINFO_PROC_STARTTIME_SEC_OFFSET + 8]
+            .copy_from_slice(&started_sec.to_ne_bytes());
+        buf[MACOS_KINFO_PROC_STAT_OFFSET] = stat;
+        buf[MACOS_KINFO_PROC_PID_OFFSET..MACOS_KINFO_PROC_PID_OFFSET + 4]
+            .copy_from_slice(&pid.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn classify_kinfo_proc_distinguishes_live_absent_zombie_and_unreadable() {
+        let live = kinfo_proc_fixture(42, 2, 1_700_000_000);
+        assert_eq!(
+            classify_kinfo_proc(42, MACOS_KINFO_PROC_SIZE, &live),
+            ProcessObservation::Live(1_700_000_000)
+        );
+        assert_eq!(
+            classify_kinfo_proc(42, 0, &live),
+            ProcessObservation::Absent
+        );
+        assert_eq!(
+            classify_kinfo_proc(42, MACOS_KINFO_PROC_SIZE - 1, &live),
+            ProcessObservation::Unknown
+        );
+        assert_eq!(
+            classify_kinfo_proc(99, MACOS_KINFO_PROC_SIZE, &live),
+            ProcessObservation::Unknown
+        );
+        let zombie = kinfo_proc_fixture(42, MACOS_SZOMB, 1_700_000_000);
+        assert_eq!(
+            classify_kinfo_proc(42, MACOS_KINFO_PROC_SIZE, &zombie),
+            ProcessObservation::Absent
+        );
+        let negative_start = kinfo_proc_fixture(42, 2, -1);
+        assert_eq!(
+            classify_kinfo_proc(42, MACOS_KINFO_PROC_SIZE, &negative_start),
+            ProcessObservation::Unknown
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_observe_pid_matches_sysinfo_and_rejects_implausible_and_exited_pids() {
+        assert_eq!(macos_liveness::observe_pid(0), ProcessObservation::Absent);
+        assert_eq!(
+            macos_liveness::observe_pid(u32::MAX),
+            ProcessObservation::Absent
+        );
+        assert!(matches!(
+            macos_liveness::observe_pid(1),
+            ProcessObservation::Live(started) if started > 0
+        ));
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut system = System::new().unwrap();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let sysinfo_started = system
+            .process(Pid::from_u32(pid))
+            .expect("spawned process visible to sysinfo")
+            .start_time();
+        let observed = macos_liveness::observe_pid(pid);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(observed, ProcessObservation::Live(sysinfo_started));
+        assert_eq!(macos_liveness::observe_pid(pid), ProcessObservation::Absent);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_observe_pid_treats_zombie_process_as_absent() {
+        let mut child = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import os, sys; pid = os.fork(); \
+                 (os._exit(0) if pid == 0 else (print(pid, flush=True), sys.stdin.read(), os.waitpid(pid, 0)))",
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        let zombie_pid: u32 = line.trim().parse().unwrap();
+        let mut observed = macos_liveness::observe_pid(zombie_pid);
+        for _ in 0..200 {
+            if observed == ProcessObservation::Absent {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+            observed = macos_liveness::observe_pid(zombie_pid);
+        }
+        drop(child.stdin.take());
+        let _ = child.wait();
+        assert_eq!(observed, ProcessObservation::Absent);
     }
     #[test]
     fn timestamp_parsing_rejects_invalid_calendar_values_and_overflow() {

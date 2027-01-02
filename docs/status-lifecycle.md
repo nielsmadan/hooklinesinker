@@ -53,8 +53,15 @@ formatted as RFC 3339 in UTC to whole seconds. [`SystemProcessLookup`](../src/pr
 checks both PID and that start time. A different start second distinguishes a reused PID.
 Reuse within the same reported second produces the same process identity. `SystemProcessLookup` walks only the hook process's ancestors on demand via `sysinfo`'s targeted
 PID refreshes (`ProcessesToUpdate::Some`), caching visited ancestors across one ingest without
-reading full-table `argv`. Multi-record ledger liveness checks during `ingest` sweeps, `sessions`,
-`sessions reset`, `sessions refresh-tmux`, and `doctor` batch their distinct PIDs into targeted
+reading full-table `argv`. On macOS, liveness checks during `ingest` sweeps, `sessions`,
+`sessions reset`, `sessions refresh-tmux`, `sessions retain`, and `doctor` query
+`sysctl` (`CTL_KERN`, `KERN_PROC`, `KERN_PROC_PID`) directly for only the PID, process state,
+and whole-second start time, keeping existing `process.startedAt` identities compatible.
+Confirmed absence (including zombies and implausible PIDs) or a mismatched start second
+treats the binding as dead (excluded by reads, refused by retain, counted by doctor, and
+swept on ingest or reset), while an unreadable process (such as a refused or unexpected
+`sysctl` result) is treated conservatively as still alive and eligible. On other platforms,
+multi-record ledger liveness checks batch their distinct PIDs into targeted
 `ProcessesToUpdate::Some` refreshes without reading `argv`, while single-PID checks on
 `SystemProcessLiveness` and `SystemProcessLookup` refresh only the requested PID.
 
